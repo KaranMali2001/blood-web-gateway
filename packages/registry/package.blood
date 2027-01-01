@@ -15,5 +15,7 @@ Package {
         Dep { name: "provider_serpapi", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "provider_brightdata", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "provider_firecrawl", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "provider_parallel", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "provider_keenable", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

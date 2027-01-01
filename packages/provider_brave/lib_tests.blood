@@ -75,7 +75,7 @@ test "search_maps_the_reply" {
         assert r.value[0] == core.SearchHit {
             title: "Blood", url: "https://example.org/", snippet: "A language for ...", published_at: .Some("2026-11-02T10:00:00"), rank: 1, provider: .Brave,
         }
-        assert r.dropped == 1 && r.not_applied.is_empty() && r.post_filtered.is_empty() && r.request_id == .None && !r.maybe_provider_cached
+        assert r.dropped == 1 && r.not_applied.is_empty() && r.post_filtered.is_empty() && r.request_id == .None && r.maybe_provider_cached
     }
 }
 

@@ -7,6 +7,8 @@ Import it: `with FakeProviders() as fake:` gives `fake.url` and `fake.counts()`.
 Words in a search query or page link pick the behaviour:
   slow      the answer takes 12 seconds
   pause     the answer takes 2 seconds
+  brief     the answer takes 0.7 seconds
+  held      the answer waits until `fake.release` is set
   fail429   Exa answers 429; the others answer as usual
 GET /__counts returns the number of requests per path.
 """
@@ -23,10 +25,14 @@ ANSWERS = {
     "/exa/search": "provider_exa/fixtures/search.json",
     "/octen/search": "provider_octen/fixtures/search.json",
     "/tavily/extract": "provider_tavily/fixtures/fetch.json",
+    "/parallel/v1/search": "provider_parallel/fixtures/search.json",
+    "/parallel/v1/extract": "provider_parallel/fixtures/fetch.json",
+    "/keenable/v1/search": "provider_keenable/fixtures/search.json",
     "/brightdata/trials/free_tier": "provider_brightdata/fixtures/free_tier.json",
 }
 SLOW_SECONDS = 12
 PAUSE_SECONDS = 2
+BRIEF_SECONDS = 0.7
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -54,6 +60,10 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(SLOW_SECONDS)
         if "pause" in asked:
             time.sleep(PAUSE_SECONDS)
+        if "brief" in asked:
+            time.sleep(BRIEF_SECONDS)
+        if "held" in asked:
+            self.server.release.wait(timeout=60)
         if path == "/exa/search" and "fail429" in asked:
             return self.reply(429, {"error": "too many requests"}, [("Retry-After", "60")])
         if path not in ANSWERS:
@@ -77,10 +87,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 128
+
+
 class FakeProviders:
     def __init__(self):
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.server.daemon_threads = True
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.release = self.server.release = threading.Event()
         self.server.seen, self.server.lock = Counter(), threading.Lock()
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}"

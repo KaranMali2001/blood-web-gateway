@@ -20,7 +20,7 @@ fn Op.parse(text: str) -> Option<Op> {
 }
 
 struct Ask {
-    provider: core.ProviderId,
+    account: core.Account,
     op: Op,
     search: core.SearchRequest,
     fetch: core.FetchRequest,
@@ -37,8 +37,21 @@ fn split_root(args: Vec<str>) -> (str, Vec<str>) {
     (args[1].clone(), args[2..].to_vec())
 }
 
-fn parse_ask(args: Vec<str>) -> Ask fails { BadArgs } {
-    let .Some(provider) = core.ProviderId.parse(args.get_cloned(0) ?? "") else { fail BadArgs { message: USAGE } }
+/// Takes `--account ID` out of the arguments. A `.env` name starts with its provider, so no key goes to another one.
+priv fn split_account(args: Vec<str>, provider: core.ProviderId) -> (core.Account, Vec<str>) fails { BadArgs } {
+    let .Some(at) = args.find_index({ x => x == "--account" }) else { return (core.Account.main(provider), args.clone()) }
+    let id = args.get_cloned(at + 1) ?? ""
+    if at < 2 || core.Account.parse_id(id).is_none() || !id.starts_with("${provider.name()}-") {
+        fail BadArgs { message: "--account must be the name of an account of this provider, such as ${provider.name()}-2" }
+    }
+    let rest = args[0..at].to_vec()
+    rest.append_move(args[at + 2..].to_vec())
+    (core.Account { id, provider }, rest)
+}
+
+fn parse_ask(all: Vec<str>) -> Ask fails { BadArgs } {
+    let .Some(provider) = core.ProviderId.parse(all.get_cloned(0) ?? "") else { fail BadArgs { message: USAGE } }
+    let (account, args) = split_account(all, provider)?
     let .Some(op) = Op.parse(args.get_cloned(1) ?? "") else { fail BadArgs { message: USAGE } }
     let target = args.get_cloned(2) ?? ""
     if (op is .Quota) != target.trim().is_empty() || target.starts_with("--") {
@@ -49,7 +62,7 @@ fn parse_ask(args: Vec<str>) -> Ask fails { BadArgs } {
     let cached = op is .Search | .Fetch
     let crawling = op is .Map | .Crawl | .CrawlOnce
     let ask = Ask {
-        provider,
+        account,
         op,
         search: core.SearchRequest { query: target.clone(), num_results: 3, timeout_ms: 30_000 },
         fetch: core.FetchRequest { url: target.clone(), timeout_ms: 30_000 },
@@ -92,6 +105,10 @@ fn parse_ask(args: Vec<str>) -> Ask fails { BadArgs } {
                 let age = std.num.parse_u64(value) catch { _ => fail BadArgs { message: "--max-age must be a number of seconds" } }
                 ask.search.max_age_s = .Some(age)
                 ask.fetch.max_age_s = .Some(age)
+            }
+            "--mode" if cached => {
+                ask.search.mode = .Some(value.clone())
+                ask.fetch.mode = .Some(value)
             }
             "--pages" if crawling => { ask.crawl.max_pages = number(name, value, MAX_PAGES)? }
             "--depth" if crawling => { ask.crawl.max_depth = number(name, value, MAX_DEPTH)? }

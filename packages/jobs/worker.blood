@@ -118,8 +118,11 @@ priv fn left_to_spend(ctx: Ctx) -> Option<u64> {
     if ctx.max_cost is .Some(max) { .Some(max.saturating_sub(ctx.spent)) } else { .None }
 }
 
-priv fn choice_for(ctx: Ctx, base: core.Choice) -> core.Choice {
-    core.Choice { max_cost_micro_usd: left_to_spend(ctx), job_id: .Some(ctx.id.clone()), ..base.clone() }
+priv fn choice_for(ctx: Ctx, base: SavedChoice) -> core.Choice {
+    core.Choice {
+        level: base.level.clone(), caller: base.caller.clone(), line: .Slow, late: true, only_account: base.only_account.clone(),
+        max_cost_micro_usd: left_to_spend(ctx), job_id: .Some(ctx.id.clone()), trace_id: base.trace_id.clone(),
+    }
 }
 
 priv fn saved<T: std.Json>(ctx: Ctx, name: str) -> Option<T> {
@@ -173,7 +176,7 @@ priv fn run_job(mut ctx: Ctx, job: core.Job) -> Outcome
     needs { core.Router, core.Store, core.UrlGuard, std.sys.Clock } fails { Left }
 {
     match job.kind {
-        "research" => match try std.json.decode<core.ResearchRequest>(job.input_json) {
+        "research" => match try std.json.decode<ResearchInput>(job.input_json) {
             .Ok(req) => research(mut ctx, req)?,
             .Err(_) => failed("the saved input cannot be read"),
         },

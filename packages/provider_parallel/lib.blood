@@ -1,0 +1,225 @@
+namespace provider_parallel
+
+priv const MAX_RESULTS: u32 = 20
+priv const MAX_DOMAINS: u64 = 200
+priv const MAX_QUERY_CHARS: u64 = 200
+priv const MAX_OBJECTIVE_CHARS: u64 = 5_000
+priv const MIN_AGE_S: u64 = 600
+
+@derive(std.Json)
+priv struct Hit { url: Option<str>, title: Option<str>, publish_date: Option<str>, excerpts: Option<Vec<str>> }
+@derive(std.Json)
+priv struct Warning { message: Option<str> }
+@derive(std.Json)
+priv struct Sku { name: Option<str>, count: Option<u64> }
+@derive(std.Json)
+priv struct Found { search_id: Option<str>, results: Option<Vec<Hit>>, warnings: Option<Vec<Warning>>, usage: Option<Vec<Sku>> }
+@derive(std.Json)
+priv struct Page { title: Option<str>, publish_date: Option<str>, full_content: Option<str>, final_url: Option<str> }
+@derive(std.Json)
+priv struct PageError { error_type: Option<str>, http_status_code: Option<i64> }
+@derive(std.Json)
+priv struct Extracted { extract_id: Option<str>, results: Option<Vec<Page>>, errors: Option<Vec<PageError>>, usage: Option<Vec<Sku>> }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true,
+            max_results: MAX_RESULTS, max_parallel: 8, per_minute: .Some(600),
+        },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 8, per_minute: .Some(600), min_age_s: .Some(MIN_AGE_S) },
+    }
+}
+
+priv fn result_count(req: core.SearchRequest) -> u32 {
+    std.num.clamp(req.num_results, 1, MAX_RESULTS)
+}
+
+priv fn search_cost(req: core.SearchRequest) -> Vec<core.Usage> {
+    let extra = result_count(req).saturating_sub(10).to_u64()
+    [core.Usage { unit: .MicroUsd, amount: 1_000 + 1_000 * extra, exact: false }]
+}
+
+/// The most this search can cost.
+pub fn estimate_search(req: core.SearchRequest) -> Vec<core.Usage> {
+    search_cost(req)
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.Parallel, req.mode, ["fast", "turbo"])?
+    let mode = req.mode.clone() ?? "fast"
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let fits = include.len() + exclude.len() <= MAX_DOMAINS
+    let not_applied: Vec<str> = []
+
+    let policy = std.json.object()
+    let filtered = false
+    if fits && !include.is_empty() {
+        policy.push("include_domains", provider_kit.json_value(include))
+        filtered = true
+    }
+    if fits && !exclude.is_empty() {
+        policy.push("exclude_domains", provider_kit.json_value(exclude))
+        filtered = true
+    }
+    if req.freshness_days is .Some(d) {
+        policy.push("after_date", provider_kit.json_value(provider_kit.date_days_ago(d)))
+        filtered = true
+    }
+    let advanced = std.json.object()
+    advanced.push("max_results", provider_kit.json_value(result_count(req)))
+    if filtered { advanced.push("source_policy", policy.finish()) }
+    if req.force_refresh || req.max_age_s is .Some(_) {
+        let fresh = std.json.object()
+        fresh.push("max_age_seconds", provider_kit.json_value(if req.force_refresh { MIN_AGE_S } else { oldest_s(req.max_age_s ?? 0) }))
+        advanced.push("fetch_policy", fresh.finish())
+    }
+    if req.country is .Some(c) {
+        if provider_kit.country_code(c) is .Some(code) {
+            advanced.push("location", provider_kit.json_value(code))
+        } else {
+            not_applied.push("country")
+        }
+    }
+    if req.language is .Some(_) { not_applied.push("language") }
+
+    let ask = std.json.object()
+    let query = req.query.trim()
+    let queries: Vec<str> = [first_words(query, MAX_QUERY_CHARS)]
+    ask.push("search_queries", provider_kit.json_value(queries))
+    if std.text.char_count(query) > MAX_QUERY_CHARS {
+        ask.push("objective", provider_kit.json_value(first_words(query, MAX_OBJECTIVE_CHARS)))
+    }
+    ask.push("mode", provider_kit.json_value(mode))
+    ask.push("advanced_settings", advanced.finish())
+
+    let res = provider_kit.send(cfg, call("https://api.parallel.ai/v1/search", ask.finish().encode(), req.timeout_ms), special)?
+    let found = provider_kit.decode<Found>(res)?
+    let .Some(results) = found.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    for w in found.warnings.clone() ?? [] {
+        let text = std.text.ascii_lower_str(w.message.clone() ?? "")
+        if text.contains("location") && !not_applied.contains("country") { not_applied.push("country") }
+    }
+    let links: Vec<provider_kit.Link> = []
+    for r in results {
+        links.push(provider_kit.Link {
+            url: r.url.clone(),
+            title: r.title.clone(),
+            text: .Some(std.text.join(r.excerpts.clone() ?? [], " ")),
+            published_at: provider_kit.non_empty(r.publish_date),
+        })
+    }
+    let (hits, skipped) = provider_kit.web_hits(links, .Parallel)
+    let g = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: fits, exclude: fits })
+    core.Reply {
+        value: g.hits.clone(), usage: if only_sku(found.usage, "sku_search") { search_cost(req) } else { [] },
+        request_id: provider_kit.non_empty(found.search_id),
+        post_filtered: g.post_filtered.clone(), not_applied: move not_applied, dropped: skipped + g.dropped,
+        maybe_provider_cached: true,
+    }
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .MicroUsd, amount: 1_000, exact: false }]
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    if req.force_refresh { fail provider_kit.unsupported("live pages") }
+    provider_kit.check_mode(.Parallel, req.mode, ["fast"])?
+    let advanced = std.json.object()
+    advanced.push("full_content", provider_kit.json_value(true))
+    // Excerpts repeat the full text and v1 cannot switch them off.
+    let excerpts = std.json.object()
+    excerpts.push("max_chars_per_result", provider_kit.json_value(1u64))
+    advanced.push("excerpt_settings", excerpts.finish())
+    let age: core.PageAge = .Unknown
+    if req.max_age_s is .Some(s) {
+        let seconds = oldest_s(s)
+        let fresh = std.json.object()
+        fresh.push("max_age_seconds", provider_kit.json_value(seconds))
+        // By default a failed live read returns an older copy, which would break `min_age_s`.
+        fresh.push("disable_cache_fallback", provider_kit.json_value(true))
+        advanced.push("fetch_policy", fresh.finish())
+        age = .UpTo { seconds }
+    }
+    let urls: Vec<str> = [req.url.clone()]
+    let ask = std.json.object()
+    ask.push("urls", provider_kit.json_value(urls))
+    ask.push("mode", provider_kit.json_value("fast"))
+    ask.push("advanced_settings", advanced.finish())
+
+    let res = provider_kit.send(cfg, call("https://api.parallel.ai/v1/extract", ask.finish().encode(), req.timeout_ms), special)?
+    let got = provider_kit.decode<Extracted>(res)?
+    let errors = got.errors.clone() ?? []
+    if errors.get_cloned(0) is .Some(e) { fail page_error(e, cfg.key.expose(), got.usage) }
+    let pages = got.results.clone() ?? []
+    let .Some(page) = pages.get_cloned(0) else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let .Some(text) = provider_kit.non_empty(page.full_content) else { fail provider_kit.bad_reply(res.status, "empty page") }
+    core.Reply {
+        value: core.FetchedPage {
+            title: provider_kit.non_empty(page.title), text, url: req.url.clone(),
+            final_url: provider_kit.non_empty(page.final_url), published_at: provider_kit.non_empty(page.publish_date),
+        },
+        usage: if only_sku(got.usage, "sku_extract_excerpts") { estimate_fetch(req) } else { [] },
+        request_id: provider_kit.non_empty(got.extract_id),
+        not_applied: if req.format is .Text { ["format"] } else { [] },
+        maybe_provider_cached: true,
+        age,
+    }
+}
+
+priv fn call(url: str, body: str, timeout_ms: u64) -> provider_kit.Call {
+    provider_kit.Call { url: url.clone(), auth: .Header { name: "x-api-key" }, body_json: .Some(body.clone()), timeout_ms }
+}
+
+priv fn oldest_s(asked: u64) -> u64 {
+    std.num.max(asked, MIN_AGE_S)
+}
+
+priv fn special(status: u16, _body: str) -> Option<core.ErrorKind> {
+    match status {
+        403 => .Some(.AuthInvalid),
+        504 => .Some(.Timeout),
+        _ => .None,
+    }
+}
+
+/// At most `max` characters, cut after a whole word when there is one.
+priv fn first_words(text: str, max: u64) -> str {
+    let out: str = ""
+    let whole: str = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if c == ' ' { whole = out.clone() }
+        if n == max { return if whole.is_empty() { out } else { whole } }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// True when the reply bills exactly the one thing we know the price of.
+priv fn only_sku(usage: Option<Vec<Sku>>, name: str) -> bool {
+    let skus = usage.clone() ?? []
+    skus.len() == 1 && skus[0].name == .Some(name.clone()) && skus[0].count == .Some(1)
+}
+
+priv fn page_error(e: PageError, key: str, usage: Option<Vec<Sku>>) -> core.ProviderError {
+    let tag = e.error_type.clone() ?? "no type"
+    let code = if e.http_status_code is .Some(n) { " $n" } else { "" }
+    let kind: core.ErrorKind = match e.http_status_code ?? 0 {
+        400 | 404 | 410 => .BadRequest,
+        401 | 403 | 429 => .Refused,
+        _ => if tag.contains("timeout") { .Timeout } else { .Other },
+    }
+    let billed = match usage {
+        .Some(list) => list.any { s => (s.count ?? 1) > 0 },
+        .None => true,
+    }
+    core.ProviderError {
+        kind, http_status: .Some(200), may_have_billed: billed,
+        message: provider_kit.clip(provider_kit.redact("parallel page read: $tag$code", key), 300),
+    }
+}

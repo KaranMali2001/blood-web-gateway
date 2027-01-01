@@ -5,7 +5,7 @@ test "provider names round trip" {
         assert ProviderId.parse(p.name()) == .Some(p)
     }
     assert ProviderId.parse("google") == .None
-    assert ProviderId.all().len() == 9
+    assert ProviderId.all().len() == 11
 }
 
 test "search request reads only a query" {
@@ -17,4 +17,27 @@ test "search request reads only a query" {
 test "a key never prints" {
     let c = ProviderConfig { key: std.Redacted.new("secret-key") }
     assert !"${c.key}".contains("secret")
+}
+
+test "account ids are short, lowercase and safe in a settings key" {
+    for good in ["a", "exa-2", "0123456789012345678901234567890123456789"] {
+        assert Account.parse_id(good) == .Some(good.clone())
+    }
+    for wrong in ["", "Exa", "exa_2", "exa.2", "exa 2", "éxa", "01234567890123456789012345678901234567890"] {
+        assert Account.parse_id(wrong) == .None
+    }
+    for p in ProviderId.all() {
+        assert Account.parse_id(Account.main(p).id) == .Some("${p.name()}-main")
+    }
+}
+
+test "a crawl handle saved before accounts belongs to the main account" {
+    let old = std.json.decode<CrawlHandle>("{\"provider\":\"Firecrawl\",\"provider_job_id\":\"c1\"}")?
+    assert old == CrawlHandle { account: "firecrawl-main", provider: .Firecrawl, provider_job_id: "c1" }
+    let second = CrawlHandle { account: "firecrawl-2", ..old }
+    assert std.json.decode<CrawlHandle>(std.json.encode(second))? == second
+}
+
+test "a fifth of a Tavily credit costs 1,600 micro-dollars" {
+    assert cost_micro_usd(200, 8_000) == 1_600
 }

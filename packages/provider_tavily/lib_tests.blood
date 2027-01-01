@@ -207,7 +207,7 @@ priv fn pages(list: str) -> str {
 }
 
 priv fn credit(amount: u64, exact: bool) -> Vec<core.Usage> {
-    [core.Usage { unit: .Credit, amount, exact }]
+    [core.Usage { unit: .MilliCredit, amount: amount * 1_000, exact }]
 }
 
 priv fn site(max_pages: u32) -> core.CrawlRequest {
@@ -255,26 +255,32 @@ test "tavily: usage from the reply" {
     }
 }
 
-test "tavily: zero credits gives empty usage" {
-    provide { std.sys.SystemFs } { assert fetch_reply(fixture("fetch.json"), page())?.usage.is_empty() }
+test "tavily: five single reads are charged one credit, whatever each reply says" {
+    let charged: u64 = 0
+    for said in ["{\"credits\":1}", "{\"credits\":0}", "{\"credits\":0}", "{}", "null"] {
+        let r = fetch_reply("{\"results\":[{\"url\":\"https://x.test/a\",\"raw_content\":\"text\"}],\"usage\":$said}", page())?
+        assert r.usage.len() == 1 && r.usage[0].unit == .MilliCredit && !r.usage[0].exact
+        charged += r.usage[0].amount
+    }
+    assert charged == 1_000
 }
 
-test "tavily: missing usage is empty" {
-    for extra in ["", ",\"usage\":null", ",\"usage\":{}", ",\"usage\":{\"credits\":null}"] {
+test "tavily: a search without a reported cost has empty usage" {
+    for extra in ["", ",\"usage\":{\"credits\":0}", ",\"usage\":null", ",\"usage\":{}", ",\"usage\":{\"credits\":null}"] {
         assert search_reply("{\"results\":[]$extra}", core.SearchRequest { query: "q" })?.usage.is_empty()
     }
 }
 
 test "tavily: credits accept integer and fraction" {
-    let want: Vec<(str, u64)> = [("2", 2), ("2.0", 2), ("0.2", 1), ("1.5", 2)]
+    let want: Vec<(str, u64)> = [("2", 2_000), ("2.0", 2_000), ("0.2", 200), ("1.5", 1_500)]
     for w in want {
-        assert search_reply("{\"results\":[],\"usage\":{\"credits\":${w.0}}}", core.SearchRequest { query: "q" })?.usage == credit(w.1, true)
+        assert search_reply("{\"results\":[],\"usage\":{\"credits\":${w.0}}}", core.SearchRequest { query: "q" })?.usage == [core.Usage { unit: .MilliCredit, amount: w.1, exact: true }]
     }
 }
 
 test "tavily: estimates" {
     assert estimate_search(core.SearchRequest { query: "q" }) == credit(1, false)
-    assert estimate_fetch(page()) == credit(1, false)
+    assert estimate_fetch(page()) == [core.Usage { unit: .MilliCredit, amount: 200, exact: false }]
 }
 
 test "tavily: crawl estimate formula" {
@@ -402,7 +408,7 @@ test "tavily: every shared error case maps for map, crawl and quota" {
 test "tavily: quota maps the saved reply" {
     provide { std.sys.SystemFs } {
         provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, fixture("usage.json")))) } {
-            assert official_quota(provider_kit.test_config())? == core.OfficialQuota { unit: .Credit, remaining: 500, used: .Some(500) }
+            assert official_quota(provider_kit.test_config())? == core.OfficialQuota { unit: .MilliCredit, remaining: 500_000, used: .Some(500_000) }
             let call = http.ClientStubCtrl.requests()[0].clone()
             assert call.method == .Get && call.url == "https://api.tavily.com/usage" && call.body == .Empty
         }
@@ -411,13 +417,13 @@ test "tavily: quota maps the saved reply" {
 
 test "tavily: quota takes the lower of plan and key" {
     let account = "\"account\":{\"plan_usage\":500,\"plan_limit\":1000}"
-    assert quota_of("{\"key\":{\"usage\":150,\"limit\":200},$account}")?.remaining == 50
-    assert quota_of("{\"key\":{\"usage\":150,\"limit\":900},$account}")?.remaining == 500
+    assert quota_of("{\"key\":{\"usage\":150,\"limit\":200},$account}")?.remaining == 50_000
+    assert quota_of("{\"key\":{\"usage\":150,\"limit\":900},$account}")?.remaining == 500_000
     assert quota_of("{\"key\":{\"usage\":300,\"limit\":200},$account}")?.remaining == 0
-    assert quota_of("{$account}")?.remaining == 500
+    assert quota_of("{$account}")?.remaining == 500_000
 }
 
 test "tavily: quota ignores paygo" {
     let q = quota_of("{\"account\":{\"plan_usage\":1200,\"plan_limit\":1000,\"paygo_usage\":0,\"paygo_limit\":5000}}")?
-    assert q.remaining == 0 && q.used == .Some(1_200)
+    assert q.remaining == 0 && q.used == .Some(1_200_000)
 }

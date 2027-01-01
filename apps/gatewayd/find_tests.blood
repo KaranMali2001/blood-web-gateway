@@ -1,0 +1,47 @@
+namespace gatewayd
+
+priv fn long_page(middle: str) -> str {
+    let filler = "Plain words about other things fill this paragraph.\n\n"
+    "# Guide\n\n${filler.repeat(400)}$middle\n\n## Later\n\n${filler.repeat(400)}"
+}
+
+priv fn found_in(page: str, find: str) -> Findings {
+    find_passages(page, find, PageRange { offset: 0, max_chars: 4_000 })
+}
+
+test "find returns the passage with its heading and its place in the page" {
+    let passage = "The socket option is off by default. Set the idle timeout in seconds."
+    let page = long_page("## Limits\n\nAn intro.\n\n$passage\n\nA timeout can also come from a proxy, and idle links are closed.")
+    let found = found_in(page, "IDLE Timeout")
+    assert found.matches == 2 && found.text.contains("] ## Limits\n$passage\n\n[offset ")
+    let at = char_count(page.split_once(passage)?.before)
+    assert found.text.starts_with("[offset $at] ")
+    let rest = find_passages(page, "idle timeout", PageRange { offset: at + 1, max_chars: 4_000 })
+    assert rest.matches == 1 && rest.text.contains("from a proxy") && !rest.text.contains(passage)
+}
+
+test "a code block with empty lines and # comments stays whole" {
+    let code = "```sh\n# not a heading\n${"step one\n\n".repeat(150)}start --retries 5\n\nfinish\n```"
+    let found = found_in(long_page("## Run\n\n$code"), "retries")
+    assert found.shown == 1 && found.text.contains(code) && found.text.contains("## Run\n")
+    let big = found_in(long_page("```\n${"filler line of code\n".repeat(900)}start --retries 5\n${"more lines of code\n".repeat(900)}```"), "retries")
+    assert big.text.contains("\nstart --retries 5\n") && char_count(big.text) <= 4_000
+    for line in big.text.lines() { assert line.starts_with("[offset ") || line.trim_matches("…").len() == 0 || line.ends_with(" of code") || line.ends_with(" of code…") || line == "start --retries 5" }
+}
+
+test "without a match the headings of the page come back" {
+    let found = found_in(long_page("## Limits"), "giraffe")
+    assert found.matches == 0 && found.text.starts_with("[offset 0] # Guide\n[offset ") && found.text.ends_with("] ## Later")
+}
+
+test "accents, letter case and scripts without them are found and never cut apart" {
+    let page = long_page("## Größe\n\nDie Übergröße ist verfügbar.\n\n## आकार\n\nयह किताब हिन्दी में है।\n\n設定の方法を説明します。")
+    assert found_in(page, "VERFUGBAR").text.contains("Übergröße")
+    assert found_in(page, "verfu\u{308}gbar").matches == 1
+    assert found_in(page, "हिन्दी").text.contains("## आकार\n\nयह किताब")
+    assert found_in(page, "方法").matches == 1
+    for word in ["é漢", "किताब "] {
+        let found = find_passages(word.repeat(5_000), word, PageRange { offset: 0, max_chars: 1_000 })
+        assert found.shown == 1 && char_count(found.text) <= 1_000
+    }
+}

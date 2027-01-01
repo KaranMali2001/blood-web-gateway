@@ -79,11 +79,11 @@ priv fn serve_cache_get(opts: StoreOptions, mut cached: Option<u64>, key: str, m
     } catch { e => fail db_failed("cache_get", e) }
 }
 
-priv fn serve_cache_put(opts: StoreOptions, mut cached: Option<u64>, e: core.CacheEntry) needs { sql.Db, std.sys.Fs } fails { core.StoreError } {
+priv fn serve_cache_put(opts: StoreOptions, mut cached: Option<u64>, entries: Vec<core.CacheEntry>) needs { sql.Db, std.sys.Fs } fails { core.StoreError } {
     try {
         let total = cached_bytes(mut cached)?
         defer { cached = .Some(total) }
-        db_cache_put(opts, mut total, e)?
+        db_cache_put(opts, mut total, entries)?
     } catch {
         std.sys.IoError { kind, .. } => fail core.StoreError.Failed { message: "cache_put: file error (${io_kind(kind)})" },
         cause => fail db_failed("cache_put", cause),
@@ -101,7 +101,7 @@ priv fn serve_cache_clear(opts: StoreOptions, mut cached: Option<u64>, filter: c
 priv fn answer(move req: StoreReq, opts: StoreOptions, mut cached: Option<u64>) needs { sql.Db, std.sys.Fs } {
     match move req {
         .SetLimits { limits, reply } => { let _ = deliver(move reply, checked("set_limits", try db_set_limits(limits))) },
-        .ImportOpening { source, provider, usage, now_ms, reply } => { let _ = deliver(move reply, checked("import_opening", try db_import_opening(source, provider, usage, now_ms))) },
+        .ImportOpening { source, a, usage, now_ms, reply } => { let _ = deliver(move reply, checked("import_opening", try db_import_opening(source, a, usage, now_ms))) },
         .RepairOnStart { now_ms, reply } => { let _ = deliver(move reply, checked("repair_on_start", try db_repair(now_ms))) },
         .Reserve { r, now_ms, reply } => {
             let result = ruled("reserve", try db_reserve(r, now_ms))
@@ -111,12 +111,19 @@ priv fn answer(move req: StoreReq, opts: StoreOptions, mut cached: Option<u64>) 
             }
         },
         .Settle { attempt, end, usage, note, now_ms, reply } => { let _ = deliver(move reply, ruled("settle", try db_settle(attempt, end, usage, note, now_ms))) },
-        .RecordOfficial { p, q, now_ms, reply } => { let _ = deliver(move reply, checked("record_official", try db_record_official(p, q, now_ms))) },
+        .RecordOfficial { account, q, now_ms, reply } => { let _ = deliver(move reply, checked("record_official", try db_record_official(account, q, now_ms))) },
         .Quota { now_ms, reply } => { let _ = deliver(move reply, checked("quota", try db_quota(now_ms))) },
-        .ProviderState { p, op, reply } => { let _ = deliver(move reply, checked("provider_state", try db_provider_state(p, op))) },
-        .SetProviderState { p, op, s, reply } => { let _ = deliver(move reply, checked("set_provider_state", try db_set_provider_state(p, op, s))) },
-        .CacheGet { key, max_age_s, now_ms, reply } => { let _ = deliver(move reply, try serve_cache_get(opts, mut cached, key, max_age_s, now_ms)) },
-        .CachePut { e, reply } => { let _ = deliver(move reply, try serve_cache_put(opts, mut cached, e)) },
+        .ProviderState { account, op, reply } => { let _ = deliver(move reply, checked("provider_state", try db_provider_state(account, op))) },
+        .SetProviderState { account, op, s, reply } => { let _ = deliver(move reply, checked("set_provider_state", try db_set_provider_state(account, op, s))) },
+        .Setting { key, reply } => { let _ = deliver(move reply, checked("setting", try db_setting(key))) },
+        .SetSetting { key, value, now_ms, reply } => { let _ = deliver(move reply, checked("set_setting", try db_set_setting(key, value, now_ms))) },
+        .CacheGet { key, max_age_s, now_ms, gone, reply } => {
+            let is_gone = std.sync.Shared.with(gone) { g => g.load(.SeqCst) }
+            std.sync.Shared.release_atomic(move gone)
+            if is_gone { std.sync.Sink.release(move reply) } else { let _ = deliver(move reply, try serve_cache_get(opts, mut cached, key, max_age_s, now_ms)) }
+        },
+        .CachePut { e, reply } => { let _ = deliver(move reply, try serve_cache_put(opts, mut cached, [e])) },
+        .CachePutFromSearch { pages } => { let _ = try serve_cache_put(opts, mut cached, [core.CacheEntry { from_search: true, ..p.clone() } for p in pages]) },
         .CacheClear { filter, reply } => { let _ = deliver(move reply, try serve_cache_clear(opts, mut cached, filter)) },
         .JobCreate { id, kind, input_json, idempotency_key, now_ms, reply } => { let _ = deliver(move reply, checked("job_create", try db_job_create(id, kind, input_json, idempotency_key, now_ms))) },
         .JobClaim { lease_ms, now_ms, reply } => {

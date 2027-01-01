@@ -6,23 +6,19 @@ pub struct UsageLoad { pub loaded: u64, pub skipped_lines: Vec<u64> }
 priv struct UsageLine {
     time: str,
     provider: str,
+    account: Option<str> = .None,
     unit: str,
     amount: f64,
 }
 
-@derive(Copy)
 priv struct OpeningUsage {
-    provider: core.ProviderId,
+    account: core.Account,
     usage: core.Usage,
     at_ms: i64,
 }
 
 /// Same rounding as `provider_kit.micro_usd`.
-priv fn micro_usd(usd: f64) -> u64 {
-    if !(usd > 0.0) || usd > 1_000_000.0 {
-        return 0
-    }
-    let scaled = usd * 1_000_000.0
+priv fn rounded_up(scaled: f64) -> u64 {
     let whole = (scaled + 0.000001).to_u64()
     if scaled - whole.to_f64() > 0.000001 { whole + 1 } else { whole }
 }
@@ -32,16 +28,20 @@ priv fn parse_usage(text: str) -> Option<OpeningUsage> {
     let .Some(provider) = core.ProviderId.parse(line.provider) else { return .None }
     let .Ok(at) = try std.time.parse_rfc3339(line.time) else { return .None }
     if !(line.amount >= 0.0) || line.amount > 1_000_000_000_000.0 { return .None }
+    let account = core.Account.main(provider)
+    if line.account is .Some(name) {
+        let .Some(id) = core.Account.parse_id(name) else { return .None }
+        account.id = id
+    }
     let (unit, amount): (core.Unit, u64) = match line.unit {
-        "usd" => (.MicroUsd, micro_usd(line.amount)),
-        "credit" | "credits" => (.Credit, line.amount.to_u64()),
+        "usd" => (.MicroUsd, if line.amount <= 1_000_000.0 { rounded_up(line.amount * 1_000_000.0) } else { return .None }),
+        "credit" | "credits" => (.MilliCredit, rounded_up(line.amount * 1_000.0)),
         "request" => (.Request, line.amount.to_u64()),
         "token" => (.Token, line.amount.to_u64()),
         _ => return .None,
     }
-    let readable = if unit == .MicroUsd { line.amount <= 1_000_000.0 } else { amount.to_f64() == line.amount }
-    if !readable { return .None }
-    .Some(OpeningUsage { provider, usage: core.Usage { unit, amount, exact: true }, at_ms: at.ns / 1_000_000 })
+    if (unit == .Request || unit == .Token) && amount.to_f64() != line.amount { return .None }
+    .Some(OpeningUsage { account, usage: core.Usage { unit, amount, exact: true }, at_ms: at.ns / 1_000_000 })
 }
 
 /// Loads evals/usage.jsonl through import_opening. Safe to run at every start.
@@ -60,7 +60,7 @@ pub fn load_usage_file(path: str) -> UsageLoad needs { core.Store, std.sys.Fs } 
         if !line.trim().is_empty() {
             match parse_usage(line) {
                 .Some(o) => {
-                    core.Store.import_opening("usage.jsonl#$number", o.provider, [o.usage], o.at_ms)?
+                    core.Store.import_opening("usage.jsonl#$number", o.account, [o.usage], o.at_ms)?
                     out.loaded += 1
                 },
                 .None => out.skipped_lines.push(number),

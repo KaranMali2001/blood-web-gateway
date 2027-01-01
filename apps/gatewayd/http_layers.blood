@@ -6,10 +6,18 @@ priv const OPEN_ROUTE: u32 = 3
 priv const SESSION_ROUTE: u32 = 4
 priv const DATA_ROUTE: u32 = 5
 priv const PAGE_ROUTE: u32 = 6
+priv const LIMIT_ROUTE: u32 = 7
+priv const CALLER_HEADER: str = "X-Gateway-Caller"
 
 priv struct McpState { server: mcp.http.Server }
 
-priv fn is_dashboard(route: u32) -> bool { route >= OPEN_ROUTE && route <= PAGE_ROUTE }
+priv fn is_dashboard(route: u32) -> bool { route >= OPEN_ROUTE && route <= LIMIT_ROUTE }
+
+/// Whose turn a call takes: a bridge names itself, a direct client has its session. Anyone can send any id, so it allows nothing.
+priv fn caller_of(req: http.Request) -> str {
+    let id = req.header(CALLER_HEADER) ?? req.header("Mcp-Session-Id") ?? ""
+    if id.len() == 32 && std.enc.is_lower_hex(id) { id.clone() } else { "" }
+}
 
 /// Only this address may ask, so a web page cannot reach the dashboard through a name of its own.
 priv fn is_own_page(req: http.Request, port: u16) -> bool {
@@ -28,13 +36,14 @@ priv layer Gate(token: view std.Redacted<str>, port: u16, desk: std.sync.Shared<
         b.add_with_plan(http.Method.Post, "/admin/dashboard/open", OPEN_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
         b.add_with_plan(http.Method.Post, "/dashboard/session", SESSION_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
         b.add_with_plan(http.Method.Get, "/dashboard/data", DATA_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
+        b.add_with_plan(http.Method.Post, "/dashboard/limit", LIMIT_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
         b.add(http.Method.Get, "/dashboard", PAGE_ROUTE)?
     }
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if is_dashboard(meta.route_id) && !is_own_page(req, port) { return .Reply(http.Response.empty(403)) }
         let allowed = match meta.route_id {
             PAGE_ROUTE | SESSION_ROUTE => true,
-            DATA_ROUTE => has_session(req, desk),
+            DATA_ROUTE | LIMIT_ROUTE => has_session(req, desk),
             _ => if req.bearer() is .Some(got) { token.eq_str(got) } else { false },
         }
         if !allowed {
@@ -59,25 +68,36 @@ priv layer Gate(token: view std.Redacted<str>, port: u16, desk: std.sync.Shared<
     }
 }
 
-priv layer Tools(state: std.sync.Shared<std.sync.Mutex<McpState>>, ctx: std.sync.Shared<ToolContext>, desk: std.sync.Shared<std.sync.Mutex<SignIn>>): http.WorkerHandler
-    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, std.Log, std.os.Libc, std.sys.Clock, std.sys.Random }
+priv layer Tools(
+    state: std.sync.Shared<std.sync.Mutex<McpState>>, ctx: std.sync.Shared<ToolContext>, work: std.sync.Channel<Work>,
+    desk: std.sync.Shared<std.sync.Mutex<SignIn>>, kept: std.sync.Shared<std.sync.Mutex<KeptReport>>, limit_turn: std.sync.Shared<std.sync.Mutex<()>>,
+    late: std.sync.Shared<std.sync.Mutex<LateDesk>>,
+): http.WorkerHandler
+    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, core.Places, core.Telemetry, std.Log, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random }
 {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         match meta.route_id {
             CLEAR_ROUTE => return .Reply(clear_cache(req)),
             OPEN_ROUTE => return .Reply(open_dashboard(desk)),
             SESSION_ROUTE => return .Reply(start_session(req, desk)),
-            DATA_ROUTE => return .Reply(std.sync.Shared.with(ctx) { c => dashboard_data(req, c) }),
+            DATA_ROUTE => return .Reply(std.sync.Shared.with(ctx) { c => dashboard_data(req, c, kept) }),
+            LIMIT_ROUTE => return .Reply(set_limit(req, limit_turn)),
             _ => {},
         }
+        let caller = caller_of(req)
         let got: Option<mcp.http.Outcome> = std.sync.Shared.with_mutex(state) { mut st => try st.server.handle_http(req) }
         let .Some(outcome) = move got else { return .Reply(http.Response.status(500)) }
         let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
         if event is .Some(.CallTool { call }) && stream_id is .Some(sid) {
-            let result = std.sync.Shared.with(ctx) { c => run_tool(call, c) }
+            let answer = std.sync.Shared.with(ctx) { c => answer_tool(call, caller, c, work, late) }
             std.sync.Shared.with_mutex(state) { mut st =>
-                let _ = st.server.reply_tool(sid, move result)
+                let _ = match move answer {
+                    .Now { result } => st.server.reply_tool(sid, move result),
+                    .Task { body, kind } => st.server.reply_raw(sid, move body, kind),
+                }
             }
+        } else if event is .Some(.Request { request }) && stream_id is .Some(sid) {
+            answer_request(state, late, sid, request)
         }
         std.sync.Shared.with_mutex(state) { mut st => .Reply(st.server.finish_http_response(move response)) }
     }

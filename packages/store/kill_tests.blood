@@ -17,12 +17,25 @@ priv fn read_line(mut child: std.sys.IoChild) -> str fails { std.sys.IoError } {
     }
 }
 
+/// Runs the calling test again in a folder that holds the file `mark`, and kills it once it says "ready". True when it was killed there.
+priv fn kill_child(mark: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound } {
+    let home = std.path.parent(dir)?
+    std.sys.write_text("$home/$mark", dir)?
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = own_args()?
+    cmd.cwd = home.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let said = try read_line(mut child)
+    let killed = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
+    let exit = child.close_exit()?
+    said == .Ok("ready\n") && killed is .Ok(_) && exit == .Signal { number: 9u8 }
+}
+
 priv const CHILD_MARK: str = "store-kill-child"
 
 @timeout(ms: 60_000)
 test "kill and reopen keeps the ledger" {
     provide { Machine } {
-        // The child is this same test, started in a folder that holds the marker file.
         if std.sys.Fs.exists(CHILD_MARK)? {
             with_store(plain(std.sys.Fs.read_text(CHILD_MARK)?)) { ch => provide { core.Store.Queue(ch) } {
                 core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
@@ -38,18 +51,7 @@ test "kill and reopen keeps the ledger" {
             return
         }
         with_folder() { dir =>
-            let home = std.path.parent(dir)?
-            std.sys.write_text("$home/$CHILD_MARK", dir)?
-            let cmd = std.sys.command(std.sys.Process.self_path()?)
-            cmd.args = own_args()?
-            cmd.cwd = home.clone()
-            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-            let said = try read_line(mut child)
-            let killed = try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)
-            let exit = child.close_exit()?
-            assert said == .Ok("ready\n")
-            assert killed is .Ok(_)
-            assert exit == .Signal { number: 9u8 }
+            assert kill_child(CHILD_MARK, dir)?
             with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
                 core.Store.repair_on_start(T0 + 1)?
                 let view = first_view(T0 + 1)?

@@ -1,0 +1,27 @@
+namespace core
+
+priv const MAY_1: i64 = 1_809_129_600_000
+
+test "a quota record takes the lower number and the provider's own renewal" {
+    let l = Limit { account: "tavily-main", provider: .Tavily, unit: .MilliCredit, cap: 1_000_000, reset: .MonthStart, nano_usd_per_unit: 8_000 }
+    let now = MAY_1 + 10 * 86_400_000
+    let counted = QuotaView.of(l, 250_000, .None, now).record(l, now)
+    assert counted == QuotaRecord {
+        account: "tavily-main", unit: .MilliCredit, left: 750_000, limit: 1_000_000, usd_left_micro: 6_000_000,
+        renews_at_ms: .Some(MAY_1 + 31 * 86_400_000), ends_at_ms: .None, source: .Counted, read_at_ms: .None,
+    }
+    assert counted.percent_left() == 7_500
+
+    let said = Reading { quota: OfficialQuota { unit: .MilliCredit, remaining: 400_000, resets_at_ms: .Some(now + 5) }, read_at_ms: now - 9, spent_since: 30_000 }
+    assert QuotaView.of(l, 250_000, .Some(said), now).record(l, now) == QuotaRecord {
+        left: 370_000, usd_left_micro: 2_960_000, renews_at_ms: .Some(now + 5), source: .Provider, read_at_ms: .Some(now - 9), ..counted
+    }
+}
+
+test "percent left at the edges" {
+    let full = QuotaRecord { account: "a", unit: .Token, left: 0, limit: 0, usd_left_micro: 0, renews_at_ms: .None, ends_at_ms: .None, source: .Counted, read_at_ms: .None }
+    let cases: Vec<(u64, u64, u32)> = [(0, 0, 0), (5, 0, 0), (1, 3, 3_333), (3, 3, 10_000), (9, 3, 10_000), (std.u64.MAX, std.u64.MAX, 10_000)]
+    for (left, limit, wanted) in cases {
+        assert QuotaRecord { left, limit, ..full.clone() }.percent_left() == wanted
+    }
+}

@@ -11,10 +11,10 @@ test "fake providers answer from the script and record calls" {
     defer std.sync.Shared.release_mutex(move state)
     provide { Providers.Fake(state) } {
         let req = SearchRequest { query: "q" }
-        assert Providers.search(.Exa, req)?.value[0].url == "https://a.com/1"
-        assert (try Providers.search(.Exa, req)) == .Err(fail_with(.RateLimited))
-        assert (try Providers.search(.Exa, req)) == .Err(fail_with(.Unsupported))
-        let handle = Providers.start_crawl(.Firecrawl, CrawlRequest { url: "https://a.com", max_pages: 2 })?.value
+        assert Providers.search(Account.main(.Exa), req)?.value[0].url == "https://a.com/1"
+        assert (try Providers.search(Account.main(.Exa), req)) == .Err(fail_with(.RateLimited))
+        assert (try Providers.search(Account.main(.Exa), req)) == .Err(fail_with(.Unsupported))
+        let handle = Providers.start_crawl(Account.main(.Firecrawl), CrawlRequest { url: "https://a.com", max_pages: 2 })?.value
         assert !Providers.poll_crawl(handle, .None)?.value.done
         assert Providers.poll_crawl(handle, .Some("2"))?.value.done
     }
@@ -36,5 +36,25 @@ test "fake jobs are already completed" {
         assert job.status == .Completed
         assert Jobs.get(job.id)?.result_json == .Some("{}")
         assert (try Jobs.get("other")) is .Err(.NotFound { .. })
+    }
+}
+
+test "open places let everyone in and remember who came, and kept telemetry can be read" {
+    let callers = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move callers)
+    let records = std.sync.Shared.new_mutex<KeptRecords>(KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    provide { Places.Open(callers), Telemetry.Kept(records) } {
+        for caller in ["a", "b"] {
+            let t = Places.enter(caller, .Quick, 0, .None)?
+            defer Places.leave(move t)
+            Telemetry.call(CallRecord { trace_id: "t", tool: "web_search", caller: caller.clone(), started_ms: 1, result: "ok" })
+        }
+        Telemetry.gauge("queue.waiting", "quick", 3)
+    }
+    assert std.sync.Shared.with_mutex(callers) { mut c => c.clone() } == ["a", "b"]
+    std.sync.Shared.with_mutex(records) { mut r =>
+        assert [c.caller.clone() for c in r.calls] == ["a", "b"]
+        assert r.gauges == [("queue.waiting", "quick", 3)]
     }
 }

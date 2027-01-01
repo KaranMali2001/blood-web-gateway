@@ -1,6 +1,7 @@
 namespace gatewayd
 
 priv const ALL_OPERATIONS: [core.Operation; 4] = [.Search, .Fetch, .Map, .Crawl]
+priv const RUNNING_SETTING: str = "queue.running"
 priv const PRIVATE_BITS: u16 = 0o077
 
 /// One plain sentence for stderr, and the exit code of `gatewayd serve`.
@@ -97,42 +98,54 @@ priv fn unread_state() -> core.ProviderState {
     core.ProviderState { off_until_ms: std.i64.MAX, reason: .Some(.QuotaExhausted) }
 }
 
-priv fn set_all(p: core.ProviderId, state: core.ProviderState) needs { core.Store } fails { core.StoreError } {
+/// What is left of a state after a start or a good reading: only a block after a call that was charged.
+priv fn fresh_state(account: str) -> core.ProviderState needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    match router.paid_until_ms(account, wall_ms())? {
+        .Some(until_ms) => core.ProviderState { off_until_ms: until_ms, reason: .Some(.QuotaExhausted) },
+        .None => core.ProviderState {},
+    }
+}
+
+priv fn set_all(account: str, state: core.ProviderState) needs { core.Store } fails { core.StoreError } {
     for op in ALL_OPERATIONS {
-        core.Store.set_provider_state(p, op, state)?
+        core.Store.set_provider_state(account, op, state)?
     }
 }
 
 pub fn prepare_store(s: Settings) needs { core.Store, std.sys.Clock } fails { core.StoreError } {
     core.Store.set_limits(s.limits)?
     core.Store.repair_on_start(wall_ms())?
-    for p in core.ProviderId.all() {
+    for a in s.accounts {
+        router.shorten_paid(s.limits, a.id, wall_ms())?
+        if s.must_read_quota.contains(a.provider) {
+            set_all(a.id, unread_state())?
+            continue
+        }
+        let fresh = fresh_state(a.id)?
         for op in ALL_OPERATIONS {
-            let state = core.Store.provider_state(p, op)?
-            if state.reason == .Some(.AuthInvalid) || state.reason == .Some(.QuotaExhausted) {
-                core.Store.set_provider_state(p, op, core.ProviderState {})?
+            let state = core.Store.provider_state(a.id, op)?
+            if fresh.reason.is_some() || state.reason == .Some(.AuthInvalid) || state.reason == .Some(.QuotaExhausted) {
+                core.Store.set_provider_state(a.id, op, fresh)?
             }
         }
     }
-    for p in s.must_read_quota {
-        set_all(p, unread_state())?
-    }
 }
 
-/// Providers with a limit in a unit that none of their calls use. The ledger would refuse every call.
-pub fn wrong_units(s: Settings) -> Vec<(core.ProviderId, str)> needs { core.Providers } {
+/// Accounts with a limit in a unit that none of their calls use. The ledger would refuse every call.
+pub fn wrong_units(s: Settings) -> Vec<(str, str)> needs { core.Providers } {
     let url = "https://example.com/"
     let crawl = core.CrawlRequest { url: url.clone(), max_pages: 1 }
-    let out: Vec<(core.ProviderId, str)> = []
-    for p in core.ProviderId.all() {
-        if s.off_reason(p).is_some() { continue }
+    let out: Vec<(str, str)> = []
+    for a in s.accounts {
+        if s.off_reason(a.id).is_some() { continue }
+        let p = a.provider
         let used = core.Providers.estimate_search(p, core.SearchRequest { query: "a" })
         used.append_move(core.Providers.estimate_fetch(p, core.FetchRequest { url: url.clone() }))
         used.append_move(core.Providers.estimate_crawl(p, .Map, crawl))
         used.append_move(core.Providers.estimate_crawl(p, .Crawl, crawl))
         for l in s.limits {
-            if l.provider == p && !used.any({ u => u.unit == l.unit }) {
-                out.push((p, "bad setting: providers.${p.name()}.limits: ${p.name()} calls are not counted in the unit ${setting_name(l.unit)}"))
+            if l.account == a.id && !used.any({ u => u.unit == l.unit }) {
+                out.push((a.id.clone(), "bad setting: the limits of ${a.id}: ${p.name()} calls are not counted in the unit ${setting_name(l.unit)}"))
                 break
             }
         }
@@ -143,48 +156,89 @@ pub fn wrong_units(s: Settings) -> Vec<(core.ProviderId, str)> needs { core.Prov
 priv fn setting_name(unit: core.Unit) -> str {
     match unit {
         .MicroUsd => "usd",
-        .Credit => "credit",
+        .MilliCredit => "credit",
         .Request => "request",
         .Token => "token",
     }
 }
 
-pub fn check_quotas(s: Settings) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
-    for p in core.ProviderId.all() {
-        if s.off_reason(p) is .None {
-            check_quota(s, p)
+/// The number of calls at once that was last set on the dashboard. It wins over the file.
+priv fn saved_running() -> Option<u32> needs { core.Store } fails { core.StoreError } {
+    let n = std.num.parse_u32(core.Store.setting(RUNNING_SETTING)? ?? "") ?? 0
+    if n >= 4 && n <= 40 { .Some(n) } else { .None }
+}
+
+priv fn quota_records(s: Settings, quota: Vec<core.QuotaView>, now_ms: i64) -> Vec<core.QuotaRecord> {
+    let out: Vec<core.QuotaRecord> = []
+    for q in quota {
+        for l in s.limits {
+            if l.account == q.account && l.unit == q.unit { out.push(q.record(l, now_ms)) }
         }
+    }
+    out
+}
+
+/// Also for accounts that nobody used, so that a renewed quota counts again.
+pub fn refresh_shares(s: Settings, routing: std.sync.Shared<std.sync.Mutex<router.State>>) needs { core.Store, core.Telemetry, std.sys.Clock } fails { core.StoreError } {
+    let now = wall_ms()
+    let records = quota_records(s, core.Store.quota(now)?, now)
+    for a in s.accounts {
+        let least: Option<u32> = .None
+        for r in records {
+            if r.account == a.id { least = .Some(std.num.min(least ?? r.percent_left(), r.percent_left())) }
+        }
+        if least is .Some(n) { core.Telemetry.gauge(telemetry.QUOTA_LEFT, a.id, n.to_u64()) }
+    }
+    router.refresh(router.Config { levels: s.levels.clone(), limits: s.limits.clone() }, routing, records, now)
+}
+
+/// How much each account had used when its own count was last read.
+priv struct Readings { used: std.Map<str, u64> = std.Map.new() }
+
+/// Reads one account after another: all of them, or only those whose count can have changed.
+priv fn check_quotas(
+    s: Settings, routing: std.sync.Shared<std.sync.Mutex<router.State>>, mut seen: Readings, all: bool, stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
+    let used: std.Map<str, u64> = std.Map.new()
+    for q in (try core.Store.quota(wall_ms())).ok() ?? [] {
+        used.insert(q.account.clone(), (used.get_cloned(q.account) ?? 0).saturating_add(q.used))
+    }
+    for a in s.accounts {
+        if std.sync.Shared.with(stop, { x => x.load(std.sync.Ordering.SeqCst) }) { return }
+        if s.off_reason(a.id) is .Some(_) { continue }
+        let now_used = used.get_cloned(a.id) ?? 0
+        if !all && seen.used.get_cloned(a.id) == .Some(now_used) { continue }
+        if check_quota(s, routing, a) { seen.used.insert(a.id.clone(), now_used) }
     }
 }
 
-priv fn check_quota(s: Settings, p: core.ProviderId) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
-    let must_read = s.must_read_quota.contains(p)
+/// False when the count could not be read.
+priv fn check_quota(s: Settings, routing: std.sync.Shared<std.sync.Mutex<router.State>>, a: core.Account) -> bool needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
+    let must_read = s.must_read_quota.contains(a.provider)
     // Taken before the call: a search that settles while the reply is on its way may be missing from the provider's count.
     let asked_at = wall_ms()
-    match try core.Providers.official_quota(p) {
+    match try core.Providers.official_quota(a) {
         .Ok(quota) => {
             let saved: Option<()> = try {
-                core.Store.record_official(p, quota, asked_at)?
-                if must_read { turn_on(p)? }
+                core.Store.record_official(a.id, quota, asked_at)?
+                if must_read { turn_on(routing, a.id)? }
             }
-            log_quota(p, if saved is .Some(_) { "" } else { "StoreError" })
+            log_quota(a, if saved is .Some(_) { "" } else { "StoreError" })
+            saved is .Some(_)
         }
         .Err(e) => {
-            if e.kind == .Unsupported { return }
-            let saved: Option<()> = try { if must_read { set_all(p, unread_state())? } }
-            log_quota(p, if saved is .Some(_) { kind_name(e.kind) } else { "StoreError" })
+            if e.kind == .Unsupported { return true }
+            log_quota(a, kind_name(e.kind))
+            false
         }
     }
 }
 
-priv fn turn_on(p: core.ProviderId) needs { core.Store } fails { core.StoreError } {
-    for op in ALL_OPERATIONS {
-        if core.Store.provider_state(p, op)? == unread_state() {
-            core.Store.set_provider_state(p, op, core.ProviderState {})?
-        }
-    }
+priv fn turn_on(routing: std.sync.Shared<std.sync.Mutex<router.State>>, account: str) needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    let fresh = fresh_state(account)?
+    router.change_rests(routing, account) { old => if old == unread_state() { fresh } else { old } }
 }
 
-priv fn log_quota(p: core.ProviderId, problem: str) needs { std.Log } {
-    std.Log.info("quota_check", [.Str("provider", p.name()), .Bool("ok", problem.is_empty()), .Str("error", problem)])
+priv fn log_quota(a: core.Account, problem: str) needs { std.Log } {
+    std.Log.info("quota_check", [.Str("provider", a.provider.name()), .Str("account", a.id), .Bool("ok", problem.is_empty()), .Str("error", problem)])
 }

@@ -1,11 +1,8 @@
 TLS	Expired, wrong-host and self-signed certificates	tls	refused: expired certificate
 TLS	Expired, wrong-host and self-signed certificates	tls	refused: wrong-host certificate
 TLS	Expired, wrong-host and self-signed certificates	tls	refused: self-signed certificate
-Routing	Exa preferred and working	router	a_preferred_provider_that_works_is_the_only_one_called
 Routing	Exa returns 429	router	a_rate_limited_provider_is_replaced_rested_and_the_reason_shown
 Routing	Exa returns 401	router	a_rejected_key_turns_the_provider_off_for_every_operation
-Routing	`only` and Exa fails	router	only_never_falls_back
-Routing	`only` with a fallback list	router	only_never_falls_back
 Routing	Exa times out	router	a_timeout_is_charged_and_never_sent_to_the_same_provider_again
 Routing	Provider can't filter by domain	router	a_provider_that_cannot_filter_by_domain_is_skipped_with_a_reason
 Quota	Two calls race for the last credit	store	eight workers racing for the last credit get one
@@ -37,7 +34,6 @@ Errors	Each provider's own error codes	provider_serpapi	out of searches is quota
 Errors	Each provider's own error codes	provider_you	you_spend_cap_429_is_quota_exhausted
 Errors	Each provider's own error codes	provider_brave	brave_quota_limited_is_quota_exhausted
 Errors	Each provider's own error codes	provider_brave	brave_bad_key_422_is_auth_invalid
-Cache	Fallback result saved, then `only: exa`	router	a_saved_fallback_answer_is_not_used_for_only
 Jobs	Restart during a Tavily crawl	jobs	a one-reply crawl cut off by a restart fails and is not paid for twice
 Jobs	Restart during a Tavily crawl	store	repair charges open rows and ends leases
 Fetch	`localhost`, private IP, `file:`, URL with a password	safety	url table
@@ -58,3 +54,54 @@ MCP	Conformance tool, over HTTP and STDIO	conformance	conformance http
 MCP	Conformance tool, over HTTP and STDIO	conformance	conformance stdio
 MCP	Missing or wrong token	gatewayd	a missing or wrong token gets 401 before any tool runs
 Startup	One missing key	gatewayd_smoke	one_missing_key_turns_off_only_that_provider
+Queue	50 calls at once from 5 callers	router	fifty_searches_at_once_are_all_answered_within_every_limit
+Queue	50 calls at once from 5 callers	places	callers take turns once all places are taken
+Queue	50 calls at once from 5 callers	bridge	a_second_client_does_not_wait_behind_the_first
+Queue	No place within 15 seconds	bridge	a_call_without_a_place_hears_busy_after_15_seconds
+Queue	Research under constant quick calls	bridge	research_finishes_under_constant_quick_load
+Queue	Research under constant quick calls	places	the slow line gets one of five places while quick calls wait
+Routing	An account is at its limit of calls at once	router	a_full_account_is_passed_over_at_once_and_picked_again_when_it_has_room
+Routing	An account is at its limit of calls at once	router	a_backup_answers_when_the_only_member_stays_full
+Routing	An account says how long to wait	router	a_rate_limited_provider_is_replaced_rested_and_the_reason_shown
+Routing	An account says how long to wait	router	two_accounts_of_one_provider_have_their_own_slots_and_rests
+Routing	200 searches, and an account that uses its quota too fast	router	two_hundred_searches_follow_the_shares
+Routing	200 searches, and an account that uses its quota too fast	picker	shares 55, 25, 10, 5, 5 repeat one mixed order of 20
+Routing	200 searches, and an account that uses its quota too fast	picker	halfway through the month Parallel's 65 moves towards Exa
+Routing	No premium account can answer	router	premium_without_quota_is_answered_and_saved_as_normal
+Routing	No premium account can answer	gatewayd_smoke	replies_are_short_unless_details_are_asked
+Routing	Equal calls at the same moment	router	identical_calls_at_the_same_moment_share_one_provider_call_and_one_cost
+Quota	20 or more calls at once	router	the_last_credit_goes_to_one_of_twenty_calls_and_the_others_go_on
+Quota	20 or more calls at once	router	fifty_searches_at_once_are_all_answered_within_every_limit
+Quota	20 or more calls at once	store	eight workers never pass the cap
+Quota	Page reads when 300 Firecrawl credits are left	router	page_reads_leave_the_kept_credits_to_crawls
+Quota	Page reads when 300 Firecrawl credits are left	store	eight racing page reads leave what is kept for a crawl
+Quota	Page reads when 300 Firecrawl credits are left	safety	the example file is what the defaults say
+Accounts	A second account of a provider in the settings	joined	a_further_account_in_the_settings_takes_over_from_an_empty_one
+Accounts	A second account of a provider in the settings	safety	a second account of a provider needs only settings
+Accounts	Settings and database of version 1	joined	version_1_settings_and_data_still_work
+Accounts	Settings and database of version 1	safety	a version 1 file keeps its limits, on main accounts
+Accounts	Settings and database of version 1	store	a version 1 database keeps its ledger and gets the lookup table
+Accounts	Settings and database of version 1	store	a version 2 database keeps every number when it moves to accounts
+Accounts	Database of a later version	store	a database of a later version is refused and stays as it was
+Fetch	A provider returns an old copy	router	a_live_page_comes_only_from_a_provider_that_promises_one
+Fetch	A provider returns an old copy	router	when_every_page_is_too_old_the_best_is_given_unless_a_live_one_was_asked_for
+Fetch	A provider returns an old copy	router	a_page_of_unknown_age_is_passed_over_when_an_age_is_asked_for
+Fetch	A provider returns an old copy	gatewayd_smoke	a_reply_says_how_old_the_page_is
+Fetch	Page text that came with a search	router	a_page_whose_text_came_with_a_search_needs_no_call_until_it_is_really_read
+Fetch	Page text that came with a search	joined	page_texts_that_came_with_a_search_are_not_read_again
+Fetch	`find`	gatewayd	find returns the passage with its heading and its place in the page
+Fetch	`find`	gatewayd_smoke	later_parts_and_find_read_the_saved_page
+Jobs	Restart during a research search or a map	jobs	research goes on without the step that a restart cut off and does not repeat it
+Jobs	Restart during a research search or a map	jobs	a map cut off by a restart fails and is not paid for twice
+Late results	A slow call, with and without support in the client	bridge	a_slow_call_becomes_a_task_with_the_normal_result
+Late results	A slow call, with and without support in the client	bridge	a_client_without_tasks_or_a_gateway_with_them_off_waits
+Dashboard	Another site tries to change the number of calls at once	joined	the_dashboard_changes_only_the_number_of_calls_at_once
+Dashboard	Another site tries to change the number of calls at once	joined	the_dashboard_answers_only_its_own_page
+Telemetry	Queries, page addresses and keys	telemetry	text from the web or the caller that reaches a record is nowhere in the files
+Telemetry	Queries, page addresses and keys	bridge	old_calls_get_a_clear_message_and_no_text_reaches_the_telemetry
+Telemetry	Queries, page addresses and keys	gatewayd_smoke	no_key_or_token_in_logs_database_or_replies
+Telemetry	Its file can't be opened, or its list is full	telemetry	a path that can never be opened fails no call and holds up no stop
+Telemetry	Its file can't be opened, or its list is full	telemetry	a full list drops and counts without waiting
+Secrets	Every provider error path	provider_parallel	parallel: every shared error case maps
+Secrets	Every provider error path	provider_keenable	keenable: shared error cases map for search and fetch
+Secrets	Every provider error path	registry	the key of a second SerpApi account is in no error

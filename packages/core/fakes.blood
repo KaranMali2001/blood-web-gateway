@@ -13,7 +13,7 @@ pub struct FakeProviders {
     pub search: std.Map<ProviderId, Vec<std.Result<Reply<Vec<SearchHit>>, ProviderError>>> = std.Map.new(),
     pub fetch: std.Map<ProviderId, Vec<std.Result<Reply<FetchedPage>, ProviderError>>> = std.Map.new(),
     pub batches: Vec<std.Result<Reply<CrawlBatch>, ProviderError>> = [],
-    /// Every call in order, such as `search exa`.
+    /// Every call in order, such as `search exa`, or `search exa-2` for a further account.
     pub calls: Vec<str> = [],
 }
 
@@ -23,6 +23,10 @@ pub fn fail_with(kind: ErrorKind) -> ProviderError {
 
 pub fn fake_hit(p: ProviderId, url: str, rank: u32) -> SearchHit {
     SearchHit { title: "Title of $url", url: url.clone(), snippet: "text", rank, provider: p }
+}
+
+priv fn label(a: Account) -> str {
+    if a.is_main() { a.provider.name() } else { a.id.clone() }
 }
 
 priv fn take_first<T>(mut m: std.Map<ProviderId, Vec<T>>, p: ProviderId) -> Option<T> {
@@ -49,38 +53,38 @@ pub layer Providers.Fake(state: std.sync.Shared<std.sync.Mutex<FakeProviders>>):
     fn estimate_crawl(_p: ProviderId, _op: Operation, req: CrawlRequest) -> Vec<Usage> {
         [Usage { unit: .Request, amount: req.max_pages.to_u64(), exact: false }]
     }
-    fn search(p: ProviderId, _req: SearchRequest) -> Reply<Vec<SearchHit>> fails { ProviderError } {
+    fn search(a: Account, _req: SearchRequest) -> Reply<Vec<SearchHit>> fails { ProviderError } {
         let r = std.sync.Shared.with_mutex(state) { mut s =>
-            s.calls.push("search ${p.name()}")
-            take_first(mut s.search, p)
+            s.calls.push("search ${label(a)}")
+            take_first(mut s.search, a.provider)
         }
         (move r ?? .Err(fail_with(.Unsupported)))?
     }
-    fn fetch(p: ProviderId, _req: FetchRequest) -> Reply<FetchedPage> fails { ProviderError } {
+    fn fetch(a: Account, _req: FetchRequest) -> Reply<FetchedPage> fails { ProviderError } {
         let r = std.sync.Shared.with_mutex(state) { mut s =>
-            s.calls.push("fetch ${p.name()}")
-            take_first(mut s.fetch, p)
+            s.calls.push("fetch ${label(a)}")
+            take_first(mut s.fetch, a.provider)
         }
         (move r ?? .Err(fail_with(.Unsupported)))?
     }
-    fn map(p: ProviderId, req: CrawlRequest) -> Reply<Vec<str>> fails { ProviderError } {
-        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("map ${p.name()}") }
+    fn map(a: Account, req: CrawlRequest) -> Reply<Vec<str>> fails { ProviderError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("map ${label(a)}") }
         Reply { value: [req.url.clone()] }
     }
-    fn start_crawl(p: ProviderId, _req: CrawlRequest) -> Reply<CrawlHandle> fails { ProviderError } {
-        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("start_crawl ${p.name()}") }
-        Reply { value: CrawlHandle { provider: p, provider_job_id: "fake-job" } }
+    fn start_crawl(a: Account, _req: CrawlRequest) -> Reply<CrawlHandle> fails { ProviderError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("start_crawl ${label(a)}") }
+        Reply { value: CrawlHandle { account: a.id.clone(), provider: a.provider, provider_job_id: "fake-job" } }
     }
     fn poll_crawl(handle: CrawlHandle, _cursor: Option<str>) -> Reply<CrawlBatch> fails { ProviderError } {
-        next_batch(state, "poll_crawl ${handle.provider.name()}")?
+        next_batch(state, "poll_crawl ${label(Account { id: handle.account.clone(), provider: handle.provider })}")?
     }
     fn cancel_crawl(handle: CrawlHandle) fails { ProviderError } {
-        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("cancel_crawl ${handle.provider.name()}") }
+        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("cancel_crawl ${label(Account { id: handle.account.clone(), provider: handle.provider })}") }
     }
-    fn crawl_once(p: ProviderId, _req: CrawlRequest) -> Reply<CrawlBatch> fails { ProviderError } {
-        next_batch(state, "crawl_once ${p.name()}")?
+    fn crawl_once(a: Account, _req: CrawlRequest) -> Reply<CrawlBatch> fails { ProviderError } {
+        next_batch(state, "crawl_once ${label(a)}")?
     }
-    fn official_quota(_p: ProviderId) -> OfficialQuota fails { ProviderError } {
+    fn official_quota(_a: Account) -> OfficialQuota fails { ProviderError } {
         fail fail_with(.Unsupported)
     }
 }
@@ -96,21 +100,22 @@ priv fn next_batch(state: std.sync.Shared<std.sync.Mutex<FakeProviders>>, call: 
 /// Answers every call with one fixed result, for tests of the jobs and the MCP tools.
 pub layer Router.Fake(hits: Vec<SearchHit>, page_text: str): Router {
     fn search(_req: SearchRequest, _choice: Choice) -> Answer<Vec<SearchHit>> fails { GatewayError } {
-        Answer { value: hits.clone(), provider: .Exa, fetched_at_ms: 1 }
+        Answer { value: hits.clone(), provider: .Exa, account: "exa-main", fetched_at_ms: 1 }
     }
     fn fetch(req: FetchRequest, _choice: Choice) -> Answer<FetchedPage> fails { GatewayError } {
         if req.url.contains("missing") {
             fail GatewayError.AllFailed { attempts: [], skipped: [] }
         }
-        Answer { value: FetchedPage { text: page_text.clone(), url: req.url.clone() }, provider: .Tavily, fetched_at_ms: 1 }
+        Answer { value: FetchedPage { text: page_text.clone(), url: req.url.clone() }, provider: .Tavily, account: "tavily-main", fetched_at_ms: 1 }
     }
     fn map(req: CrawlRequest, _choice: Choice) -> Answer<Vec<str>> fails { GatewayError } {
-        Answer { value: [req.url.clone()], provider: .Firecrawl, fetched_at_ms: 1 }
+        Answer { value: [req.url.clone()], provider: .Firecrawl, account: "firecrawl-main", fetched_at_ms: 1 }
     }
     fn crawl_start(_req: CrawlRequest, _choice: Choice) -> Answer<CrawlStart> fails { GatewayError } {
         Answer {
-            value: .Running { handle: CrawlHandle { provider: .Firecrawl, provider_job_id: "fake-job" } },
+            value: .Running { handle: CrawlHandle { account: "firecrawl-main", provider: .Firecrawl, provider_job_id: "fake-job" } },
             provider: .Firecrawl,
+            account: "firecrawl-main",
             fetched_at_ms: 1,
         }
     }
@@ -149,4 +154,37 @@ priv fn fake_job(kind: str, result_json: str) -> Job {
 pub layer UrlGuard.AllowAll: UrlGuard {
     fn input(_url: str, _allow_sensitive: bool) -> Option<str> { .None }
     fn final_url(_url: str) -> Option<str> { .None }
+}
+
+/// Lets every call in at once and writes down its caller, in order.
+pub layer Places.Open(callers: std.sync.Shared<std.sync.Mutex<Vec<str>>>): Places {
+    fn enter(caller: str, _line: Line, _wait_ms: u64, _cancel: Option<view Cancel>) -> Ticket fails { PlacesError } {
+        Ticket { number: std.sync.Shared.with_mutex(callers) { mut c =>
+            c.push(caller.clone())
+            c.len()
+        } }
+    }
+    fn leave(move t: Ticket) {
+        let Ticket { .. } = move t
+    }
+    fn set_running(_n: u32) {}
+    fn stop() {}
+    fn retry_after_s() -> u32 { 2 }
+    fn view() -> PlacesView { PlacesView {} }
+}
+
+/// What `Telemetry.Kept` was given, in order.
+pub struct KeptRecords {
+    pub calls: Vec<CallRecord> = [],
+    pub attempts: Vec<AttemptRecord> = [],
+    /// Name, label and value.
+    pub gauges: Vec<(str, str, u64)> = [],
+}
+
+pub layer Telemetry.Kept(records: std.sync.Shared<std.sync.Mutex<KeptRecords>>): Telemetry {
+    fn call(c: CallRecord) { std.sync.Shared.with_mutex(records) { mut r => r.calls.push(c.clone()) } }
+    fn attempt(a: AttemptRecord) { std.sync.Shared.with_mutex(records) { mut r => r.attempts.push(a.clone()) } }
+    fn gauge(name: str, label: str, value: u64) {
+        std.sync.Shared.with_mutex(records) { mut r => r.gauges.push((name.clone(), label.clone(), value)) }
+    }
 }

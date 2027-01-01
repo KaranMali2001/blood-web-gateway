@@ -79,6 +79,7 @@ priv fn with_param(url: str, name: str, value: str) -> str {
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.Brave, req.mode, [])?
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let wanted = std.num.max(req.num_results, 1)
@@ -132,6 +133,6 @@ pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<V
     let guarded = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: false, exclude: false })
     core.Reply {
         value: provider_kit.top_hits(guarded.hits.clone(), wanted), post_filtered: guarded.post_filtered.clone(), not_applied,
-        dropped: dropped + guarded.dropped, maybe_provider_cached: want_fresh,
+        dropped: dropped + guarded.dropped, maybe_provider_cached: true,
     }
 }

@@ -9,6 +9,14 @@ test "the in-memory store follows the contract" {
     }
 }
 
+test "the in-memory store keeps accounts apart" {
+    let state = std.sync.Shared.new_mutex<MemoryState>(MemoryState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { Store.Memory(state) } {
+        assert std.text.join(account_contract()?, "; ") == ""
+    }
+}
+
 test "the in-memory dashboard follows the contract" {
     let state = std.sync.Shared.new_mutex<MemoryState>(MemoryState.new())
     defer std.sync.Shared.release_mutex(move state)

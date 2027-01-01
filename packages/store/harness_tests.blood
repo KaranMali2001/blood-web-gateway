@@ -51,15 +51,15 @@ priv fn requests(n: u64) -> Vec<core.Usage> {
 }
 
 priv fn limit_of(p: core.ProviderId, cap: u64, reset: core.Reset) -> core.Limit {
-    core.Limit { provider: p, unit: .Request, cap, reset, nano_usd_per_unit: 1_000 }
+    core.Limit { account: core.Account.main(p).id, provider: p, unit: .Request, cap, reset, nano_usd_per_unit: 1_000 }
 }
 
 priv fn hold(p: core.ProviderId, n: u64, now_ms: i64) -> Result<u64, core.StoreError> needs { core.Store } {
-    try core.Store.reserve(core.Reservation { provider: p, operation: .Search, estimate: requests(n) }, now_ms)
+    try core.Store.reserve(core.Reservation { account: core.Account.main(p).id, provider: p, operation: .Search, estimate: requests(n) }, now_ms)
 }
 
 priv fn first_view(now_ms: i64) -> core.QuotaView needs { core.Store } fails { core.StoreError } {
-    core.Store.quota(now_ms)?[0]
+    core.Store.quota(now_ms)?[0].clone()
 }
 
 priv fn page(key: str, body: str, stored: i64, expires: i64) -> core.CacheEntry {

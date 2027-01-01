@@ -8,6 +8,21 @@ test "sqlite store follows the contract" {
     }? }
 }
 
+test "sqlite store keeps accounts apart" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            assert std.text.join(core.account_contract()?, "; ") == ""
+        } }?
+    }? }
+}
+
+test "a changed setting survives a restart" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } { core.Store.set_setting("queue.running", "12", T0)? } }?
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } { assert core.Store.setting("queue.running")? == .Some("12") } }?
+    }? }
+}
+
 test "sqlite dashboard follows the contract" {
     provide { Machine } { with_folder() { dir =>
         with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
@@ -28,6 +43,7 @@ test "a version 1 database keeps its ledger and gets the lookup table" {
             ] { let _ = q.exec()? }
         }
         with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
             assert first_view(T0)?.used == 3
             core.Store.cache_count(.Search, true, T0)
         } }?
@@ -106,7 +122,7 @@ test "migrations run once" {
         for _ in 0..2 {
             with_store(plain(dir)) { _ => {} }?
         }
-        assert look<u64>(dir, sql"SELECT COUNT(*) FROM schema_migrations")? == 2
+        assert look<u64>(dir, sql"SELECT COUNT(*) FROM schema_migrations")? == 4
         change(dir, sql"UPDATE schema_migrations SET checksum = 'other'")?
         let refused = try {
             with_store(plain(dir)) { _ => {} }?

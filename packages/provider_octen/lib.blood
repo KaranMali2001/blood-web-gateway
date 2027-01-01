@@ -35,9 +35,9 @@ pub fn capabilities() -> core.Capabilities {
     core.Capabilities {
         search: core.OpCaps {
             supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
-            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(600),
+            max_results: MAX_RESULTS, max_parallel: 4, per_second: .Some(10), per_minute: .Some(600),
         },
-        fetch: core.OpCaps { supported: true, freshness: true, max_results: 1, max_parallel: 4, per_minute: .Some(2_000) },
+        fetch: core.OpCaps { supported: true, freshness: true, max_results: 1, max_parallel: 4, per_minute: .Some(2_000), min_age_s: .Some(300) },
     }
 }
 
@@ -47,6 +47,7 @@ pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.Octen, req.mode, [])?
     if std.text.char_count(req.query) > MAX_QUERY_CHARS { fail core.ProviderError { kind: .BadRequest, message: "the query is over 1000 characters" } }
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
@@ -107,6 +108,7 @@ pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
 
 pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
     if req.browser { fail provider_kit.unsupported("browser") }
+    provider_kit.check_mode(.Octen, req.mode, [])?
     if std.text.char_count(req.url) > MAX_URL_CHARS { fail core.ProviderError { kind: .BadRequest, message: "the URL is over 2048 characters" } }
     let urls: Vec<str> = [req.url.clone()]
     let ask = std.json.object()
@@ -114,10 +116,11 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
     ask.push("mode", provider_kit.json_value("standard"))
     ask.push("format", provider_kit.json_value(if req.format is .Text { "text" } else { "markdown" }))
     ask.push("timeout", provider_kit.json_value(provider_kit.page_timeout_s(req.timeout_ms)))
-    if req.force_refresh {
-        ask.push("max_age_seconds", provider_kit.json_value(300u64))
-    } else if req.max_age_s is .Some(s) {
-        ask.push("max_age_seconds", provider_kit.json_value(std.num.clamp(s, 300, 31_536_000)))
+    let age: core.PageAge = .Unknown
+    if req.force_refresh || req.max_age_s is .Some(_) {
+        let seconds = if req.force_refresh { 300 } else { std.num.clamp(req.max_age_s ?? 0, 300, 31_536_000) }
+        ask.push("max_age_seconds", provider_kit.json_value(seconds))
+        age = .UpTo { seconds }
     }
 
     let res = provider_kit.send(cfg, call("https://api.octen.ai/extract", ask.finish().encode(), req.timeout_ms), special)?
@@ -144,6 +147,7 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
         usage: extract_usage(got.meta),
         request_id: provider_kit.non_empty(got.request_id),
         maybe_provider_cached: true,
+        age,
     }
 }
 

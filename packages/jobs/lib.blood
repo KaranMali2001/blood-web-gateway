@@ -15,10 +15,36 @@ pub struct Config {
 /// Jobs this process is running now: id to lease number.
 pub struct Running { pub leases: std.Map<str, u64> = std.Map.new() }
 
+/// What a job keeps of the choice it was created with. In jobs saved by version 1 only the cost limit is set.
 @derive(std.Eq, std.Show, std.Json)
-pub struct CrawlInput {
-    pub req: core.CrawlRequest,
-    pub choice: core.Choice,
+priv struct SavedChoice {
+    level: str = "normal",
+    caller: str = "",
+    only_account: Option<str> = .None,
+    max_cost_micro_usd: Option<u64> = .None,
+    trace_id: str = "",
+}
+
+priv fn saved_choice(c: core.Choice) -> SavedChoice {
+    SavedChoice {
+        level: c.level.clone(), caller: c.caller.clone(), only_account: c.only_account.clone(),
+        max_cost_micro_usd: c.max_cost_micro_usd, trace_id: c.trace_id.clone(),
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct ResearchInput {
+    question: str,
+    queries: Vec<str> = [],
+    max_searches: u32 = 3,
+    max_pages: u32 = 5,
+    choice: SavedChoice = SavedChoice {},
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct CrawlInput {
+    req: core.CrawlRequest,
+    choice: SavedChoice,
 }
 
 priv fn is_finished(status: core.JobStatus) -> bool {
@@ -72,13 +98,17 @@ pub layer core.Jobs.Live(cfg: Config): core.Jobs needs { core.Store, std.sys.Clo
         if req.question.trim().is_empty() {
             fail core.GatewayError.Invalid { field: "question", message: "must not be empty" }
         }
-        create_and_wait(cfg, "research", std.json.encode(req), idempotency_key, wait_ms)?
+        let input = ResearchInput {
+            question: req.question.clone(), queries: req.queries.clone(), max_searches: req.max_searches, max_pages: req.max_pages,
+            choice: saved_choice(req.choice),
+        }
+        create_and_wait(cfg, "research", std.json.encode(input), idempotency_key, wait_ms)?
     }
     fn crawl(req: core.CrawlRequest, choice: core.Choice, idempotency_key: Option<str>, wait_ms: u64) -> core.Job fails { core.GatewayError } {
         if req.max_pages < 1 || req.max_pages > 100 {
             fail core.GatewayError.Invalid { field: "max_pages", message: "must be 1 to 100" }
         }
-        let input = CrawlInput { req: req.clone(), choice: choice.clone() }
+        let input = CrawlInput { req: req.clone(), choice: saved_choice(choice) }
         create_and_wait(cfg, if req.map_only { "map" } else { "crawl" }, std.json.encode(input), idempotency_key, wait_ms)?
     }
     fn get(id: str) -> core.Job fails { core.GatewayError } {

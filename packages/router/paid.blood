@@ -1,0 +1,35 @@
+namespace router
+
+priv fn paid_key(account: str) -> str {
+    "paid_until.$account"
+}
+
+/// Saved on its own, because a start clears every other "no quota left".
+priv fn save_paid(state: std.sync.Shared<std.sync.Mutex<State>>, account: str, until_ms: i64) needs { core.Store, std.sys.Clock, std.Log } {
+    // Calls that ran at the same time may all have been charged.
+    let known = std.sync.Shared.with_mutex(state) { mut s =>
+        let same = s.paid.get_cloned(account) == .Some(until_ms)
+        s.paid.insert(account.clone(), until_ms)
+        same
+    }
+    if known { return }
+    let _ = try core.Store.set_setting(paid_key(account), "$until_ms", wall_ms())
+    let ns: Option<i64> = try until_ms.checked_mul(1_000_000)
+    let until = if ns is .Some(n) { std.time.format_rfc3339(std.time.Timestamp { ns: n }) } else { "never" }
+    std.Log.warn("stopped_after_charge", [.Str("account", account), .Str("until", until)])
+}
+
+/// For the start: a renewal day corrected in the settings moves the end of a block forward. It is saved, or the next
+/// start after that day would block the account again.
+pub fn shorten_paid(limits: Vec<core.Limit>, account: str, now_ms: i64) needs { core.Store } fails { core.StoreError } {
+    let .Some(saved_ms) = paid_until_ms(account, now_ms)? else { return }
+    let renews_ms = next_period_ms(limits, account, now_ms)
+    if renews_ms < saved_ms { core.Store.set_setting(paid_key(account), "$renews_ms", now_ms)? }
+}
+
+/// Until when an account gets no call because its provider charged for one. `i64` max when its credit never renews.
+pub fn paid_until_ms(account: str, now_ms: i64) -> Option<i64> needs { core.Store } fails { core.StoreError } {
+    let .Some(text) = core.Store.setting(paid_key(account))? else { return .None }
+    let until_ms = std.num.parse_i64(text) ?? std.i64.MAX
+    if until_ms > now_ms { .Some(until_ms) } else { .None }
+}

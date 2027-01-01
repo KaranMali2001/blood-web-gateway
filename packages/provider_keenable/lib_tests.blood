@@ -1,0 +1,154 @@
+namespace provider_keenable
+
+priv const URL: str = "https://x.test/a"
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_slice(std.sys.Fs.read("packages/provider_keenable/fixtures/$name") ?? []) ?? ""
+}
+
+priv fn page() -> core.FetchRequest {
+    core.FetchRequest { url: URL }
+}
+
+priv fn page_body(extra: str) -> str {
+    "{\"status\":\"ok\",\"results\":[{\"status\":\"ok\",\"url\":\"https://x.test/b\",\"title\":\"T\",\"content\":\"text\",\"total_chars\":4,$extra}]}"
+}
+
+priv fn usage(sku: str) -> str {
+    "\"usage\":{\"sku\":\"$sku\",\"amount\":1,\"credits\":1,\"paid\":false}"
+}
+
+priv fn failed(status: u16, code: str) -> str {
+    "{\"status\":\"failed\",\"results\":[{\"url\":\"$URL\",\"status\":\"no_content\",\"error\":{\"status\":$status,\"code\":\"$code\",\"message\":\"m\",\"retryable\":false,\"retry_after_seconds\":3}}]}"
+}
+
+struct Ran<T> { got: std.Result<T, core.ProviderError>, calls: Vec<http.ClientRequest> }
+
+priv fn run_search(move r: http.StubReply, req: core.SearchRequest) -> Ran<core.Reply<Vec<core.SearchHit>>> {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } {
+        let got = try search(provider_kit.test_config(), req)
+        Ran { got: move got, calls: http.ClientStubCtrl.requests() }
+    }
+}
+
+priv fn run_fetch(move r: http.StubReply, req: core.FetchRequest) -> Ran<core.Reply<core.FetchedPage>> {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } {
+        let got = try fetch(provider_kit.test_config(), req)
+        Ran { got: move got, calls: http.ClientStubCtrl.requests() }
+    }
+}
+
+priv fn quota(body: str) -> core.OfficialQuota fails { core.ProviderError } {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } { official_quota(provider_kit.test_config())? }
+}
+
+priv fn sent(calls: Vec<http.ClientRequest>) -> str {
+    let .Some(r) = calls.get_cloned(0) else { return "no call" }
+    if r.body is .Json { data } { data.clone() } else { "" }
+}
+
+test "keenable: shared error cases map for search and fetch" {
+    for c in provider_kit.error_cases() {
+        assert provider_kit.error_problem(c, provider_kit.error_of(run_search(c.reply.clone(), core.SearchRequest { query: "q" }).got.clone())) == .None
+        assert provider_kit.error_problem(c, provider_kit.error_of(run_fetch(c.reply.clone(), page()).got.clone())) == .None
+    }
+}
+
+test "keenable: search sends only documented fields and maps the reply" {
+    provide { std.sys.SystemFs } {
+        let req = core.SearchRequest {
+            query: "q", num_results: 80, freshness_days: .Some(7), country: .Some("IN"), language: .Some("en"), max_age_s: .Some(60),
+            include_domains: ["arxiv.org"], exclude_domains: ["blog.arxiv.org"],
+        }
+        let ran = run_search(provider_kit.reply(200, fixture("search.json")), req)
+        assert sent(ran.calls) == "{\"query\":\"q\",\"mode\":\"pro\",\"max_results\":50,\"snippet_max_length\":1000,\"disable_cards\":true,\"site\":\"arxiv.org\",\"exclude_domains\":[\"blog.arxiv.org\"],\"published_after\":\"7d\"}"
+        let r = ran.got.clone()?
+        assert r.value.len() == 2 && r.value[0].rank == 1 && r.value[1].rank == 2
+        assert r.value[0].url == "https://arxiv.org/abs/2611.00286" && r.value[0].published_at == .Some("2026-10-30T00:00:00Z")
+        assert r.value[1].snippet == "" && r.value[1].published_at == .None
+        assert r.not_applied == ["country", "language", "max_age_s"] && r.post_filtered.is_empty()
+        assert r.usage == [core.Usage { unit: .Request, amount: 1, exact: true }] && r.paid && r.age == .Unknown
+    }
+}
+
+test "keenable: several sites go into the query" {
+    let two = core.SearchRequest { query: "q", include_domains: ["a.com", "b.com"] }
+    assert sent(run_search(provider_kit.reply(500, ""), two).calls).contains("\"query\":\"q site:a.com OR site:b.com\"")
+    let own = core.SearchRequest { query: "q -site:x.a.com", include_domains: ["a.com"] }
+    let body = sent(run_search(provider_kit.reply(500, ""), own).calls)
+    assert body.contains("\"query\":\"q -site:x.a.com site:a.com\"") && !body.contains("\"site\":")
+}
+
+test "keenable: an unknown mode is refused without a call" {
+    let s = run_search(provider_kit.reply(200, "{}"), core.SearchRequest { query: "q", mode: .Some("turbo") })
+    let f = run_fetch(provider_kit.reply(200, "{}"), core.FetchRequest { url: URL, mode: .Some("turbo") })
+    assert provider_kit.error_of(s.got.clone()).kind == .BadRequest && s.calls.is_empty()
+    assert provider_kit.error_of(f.got.clone()).kind == .BadRequest && f.calls.is_empty()
+}
+
+test "keenable: page age follows what the reply proves" {
+    let aged = core.FetchRequest { url: URL, max_age_s: .Some(1_800) }
+    let fresh = core.FetchRequest { url: URL, force_refresh: true }
+    let cases: Vec<(core.FetchRequest, str, core.PageAge)> = [
+        (page(), usage("fetch"), .Unknown),
+        (page(), usage("fetch.live"), .Live),
+        (aged.clone(), "\"stale\":false,${usage("fetch")}", .UpTo { seconds: 1_800 }),
+        (aged.clone(), "\"stale\":true,${usage("fetch")}", .Unknown),
+        (fresh.clone(), "\"stale\":false,${usage("fetch.live")}", .Live),
+    ]
+    for c in cases {
+        let r = run_fetch(provider_kit.reply(200, page_body(c.1)), c.0).got.clone()?
+        assert r.age == c.2 && r.value.text == "text" && r.value.final_url == .Some("https://x.test/b")
+    }
+    let hours: Vec<(core.FetchRequest, str)> = [(aged.clone(), "0.5"), (fresh.clone(), "0")]
+    for h in hours {
+        assert sent(run_fetch(provider_kit.reply(500, ""), h.0).calls).contains("\"retrieval\":{\"max_age_hours\":${h.1}")
+    }
+    assert !sent(run_fetch(provider_kit.reply(500, ""), page()).calls).contains("retrieval")
+}
+
+test "keenable: a stale page after a forced refresh keeps its usage and paid flag, and has no known age" {
+    let req = core.FetchRequest { url: URL, force_refresh: true }
+    let body = page_body("\"stale\":true,${usage("fetch")}").replace("\"paid\":false", "\"paid\":true")
+    let r = run_fetch(provider_kit.reply(200, body), req).got.clone()?
+    assert r.age == .Unknown && r.paid && r.usage == [core.Usage { unit: .Request, amount: 1, exact: true }]
+}
+
+test "keenable: a shortened page says so" {
+    let r = run_fetch(provider_kit.reply(200, page_body("\"truncated\":true,${usage("fetch")}")), page()).got.clone()?
+    assert r.not_applied == ["length"]
+}
+
+test "keenable: a failed page gets the same kind inside a 200 as on its own" {
+    let cases: Vec<(u16, str, core.ErrorKind)> = [
+        (404, "page_not_found", .BadRequest),
+        (422, "target_paywalled", .Refused),
+        (403, "target_blocked", .Refused),
+        (403, "private_url_not_allowed", .BadRequest),
+        (403, "credentials_forbidden", .AuthInvalid),
+        (502, "target_unreachable", .Refused),
+        (504, "target_timeout", .Timeout),
+        (429, "fetch_rate_limited", .RateLimited),
+        (500, "fetcher_unavailable", .ServerError),
+    ]
+    for c in cases {
+        let inside = provider_kit.error_of(run_fetch(provider_kit.reply(200, failed(c.0, c.1)), page()).got.clone())
+        assert inside.kind == c.2 && inside.retry_after_ms == .Some(3_000)
+        assert inside.may_have_billed == (c.2 == .Timeout || c.2 == .ServerError)
+        let whole = provider_kit.error_of(run_fetch(provider_kit.reply(c.0, "{\"code\":\"${c.1}\"}"), page()).got.clone())
+        assert whole.kind == c.2
+    }
+    let search_down = run_search(provider_kit.reply(422, "{\"code\":\"search_failed_upstream\"}"), core.SearchRequest { query: "q" })
+    assert provider_kit.error_of(search_down.got.clone()).kind == .ServerError
+}
+
+test "keenable: the balance becomes whole requests, and an unreadable one is an error" {
+    provide { std.sys.SystemFs } {
+        let body = fixture("billing.json")
+        assert quota(body)? == core.OfficialQuota { unit: .Request, remaining: 99_990 }
+        assert quota(body.replace("\"399.96\"", "\"-1.5\""))?.remaining == 0
+        for broken in ["{\"prices\":[],\"account\":null}", body.replace("\"399.96\"", "\"lots\""), body.replace("\"0.004\"", "\"0\"")] {
+            assert provider_kit.error_of(try quota(broken)).kind == .BadReply
+        }
+    }
+}

@@ -8,6 +8,7 @@ struct Metadata {
     statusCode: Option<u16>,
     contentType: Option<str>,
     creditsUsed: Option<f64>,
+    cacheState: Option<str>,
     numPages: Option<u64>,
     totalPages: Option<u64>,
 }

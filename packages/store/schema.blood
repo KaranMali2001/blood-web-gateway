@@ -36,13 +36,61 @@ CREATE TABLE provider_state(provider TEXT NOT NULL, operation TEXT NOT NULL, fai
 priv const CACHE_LOOKUPS: str = r#"CREATE TABLE cache_lookups(day_ms INTEGER NOT NULL, operation TEXT NOT NULL, hits INTEGER NOT NULL CHECK(hits >= 0),
   misses INTEGER NOT NULL CHECK(misses >= 0), PRIMARY KEY(day_ms, operation)) STRICT, WITHOUT ROWID"#
 
+/// Every row from before accounts belongs to its provider's main account, and credits become thousandths.
+priv const ACCOUNTS: str = r#"DROP TABLE limits;
+CREATE TABLE limits(account TEXT NOT NULL, provider TEXT NOT NULL, unit TEXT NOT NULL, cap INTEGER NOT NULL CHECK(cap >= 0),
+  reset_kind TEXT NOT NULL CHECK(reset_kind IN ('month_start','month_day','once')), reset_day INTEGER NOT NULL DEFAULT 1 CHECK(reset_day BETWEEN 1 AND 31),
+  expires_at_ms INTEGER NOT NULL DEFAULT 0 CHECK(expires_at_ms >= 0), nano_usd_per_unit INTEGER NOT NULL CHECK(nano_usd_per_unit >= 0), position INTEGER NOT NULL,
+  keep_for_crawl INTEGER NOT NULL DEFAULT 0 CHECK(keep_for_crawl >= 0), PRIMARY KEY(account, unit)) STRICT, WITHOUT ROWID;
+CREATE TABLE account_state(account TEXT NOT NULL, operation TEXT NOT NULL, failures INTEGER NOT NULL CHECK(failures >= 0), off_until_ms INTEGER NOT NULL,
+  reason TEXT, PRIMARY KEY(account, operation)) STRICT, WITHOUT ROWID;
+INSERT INTO account_state(account, operation, failures, off_until_ms, reason)
+  SELECT provider || '-main', operation, failures, off_until_ms, reason FROM provider_state;
+DROP TABLE provider_state;
+CREATE TABLE official_readings_new(account TEXT NOT NULL, unit TEXT NOT NULL, remaining INTEGER NOT NULL CHECK(remaining >= 0), used INTEGER, resets_at_ms INTEGER,
+  read_at_ms INTEGER NOT NULL, PRIMARY KEY(account, unit)) STRICT, WITHOUT ROWID;
+INSERT INTO official_readings_new(account, unit, remaining, used, resets_at_ms, read_at_ms)
+  SELECT provider || '-main', 'milli_credit', MIN(remaining * 1000, 1000000000000), MIN(used * 1000, 1000000000000), resets_at_ms, read_at_ms
+    FROM official_readings WHERE unit = 'credit'
+  UNION ALL SELECT provider || '-main', unit, remaining, used, resets_at_ms, read_at_ms FROM official_readings WHERE unit <> 'credit';
+DROP TABLE official_readings;
+ALTER TABLE official_readings_new RENAME TO official_readings;
+DROP INDEX attempts_by_provider_time;
+DROP INDEX attempts_by_provider_closed;
+DROP INDEX attempts_opening;
+UPDATE attempts SET account_id = provider || '-main' WHERE account_id = 'default';
+CREATE INDEX attempts_by_account_time ON attempts(account_id, created_at_ms);
+CREATE INDEX attempts_by_account_closed ON attempts(account_id, closed_at_ms);
+CREATE UNIQUE INDEX attempts_opening ON attempts(opening_source, account_id) WHERE opening_source IS NOT NULL;
+UPDATE attempt_usage SET unit = 'milli_credit', estimated = MIN(estimated * 1000, 1000000000000), charged = MIN(charged * 1000, 1000000000000) WHERE unit = 'credit';
+CREATE TABLE settings_changed(key TEXT PRIMARY KEY, value TEXT NOT NULL, changed_at_ms INTEGER NOT NULL) STRICT, WITHOUT ROWID"#
+
+/// Texts that came with a search are dropped before anything else, so the order of dropping starts with the mark.
+priv const FROM_SEARCH: str = r#"ALTER TABLE cache ADD COLUMN from_search INTEGER NOT NULL DEFAULT 0 CHECK(from_search IN (0,1));
+DROP INDEX cache_by_age;
+CREATE INDEX cache_by_age ON cache(from_search DESC, stored_at_ms, key)"#
+
+priv const NEWEST: i64 = 4
+
+priv fn applied_version() -> i64 needs { sql.Db } fails { sql.Error } {
+    let migrated = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<u64>()? > 0
+    if migrated { sql"SELECT COALESCE(MAX(version), 0) FROM schema_migrations".scalar<i64>()? } else { 0 }
+}
+
 /// Full sync, then migrations. Run once, before the owner starts.
 pub fn prepare_db() needs { sql.Db, sql.sqlite.Sqlite } fails { core.StoreError } {
+    let found = applied_version() catch { e => fail db_failed("prepare_db", e) }
+    // `sql.migrate` ignores versions it does not know, and would write into the database of a later gateway.
+    if found > NEWEST {
+        fail core.StoreError.Failed { message: "a later version of the gateway wrote it: its schema is version $found, and this program knows up to $NEWEST. Install the later version" }
+    }
     try {
         sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
         let _ = sql.migrate([
             sql.Migration { version: 1, name: "initial", up: INITIAL },
             sql.Migration { version: 2, name: "cache_lookups", up: CACHE_LOOKUPS },
+            sql.Migration { version: 3, name: "accounts", up: ACCOUNTS },
+            sql.Migration { version: 4, name: "from_search", up: FROM_SEARCH },
         ])?
     } catch {
         e => fail db_failed("prepare_db", e),

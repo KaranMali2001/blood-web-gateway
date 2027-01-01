@@ -1,20 +1,21 @@
 namespace live_check
 
-priv fn keys() -> std.Map<core.ProviderId, core.ProviderConfig> {
-    read_keys("# a comment\n#EXA_API_KEY=k-old\n\nTAVILY_API_KEY=k-tav+1\nexport BRAVE_API_KEY=k-bra\nYOU_API_KEY=\"k-you\"\nJINA_API_KEY='k-jin'\n OCTEN_API_KEY = k-oct= \nSERPAPI_API_KEY=k-ser\nBRIGHTDATA_API_KEY=k-bri\nFIRECRAWL_API_KEY=k-fir\nexport EXA_API_KEY=\"k-exa\"\nOPENAI_API_KEY=k-other\nno equals sign\n")
+priv fn keys() -> std.Map<str, core.ProviderConfig> {
+    read_keys("# a comment\n#EXA_API_KEY=k-old\n\nTAVILY_API_KEY=k-tav+1\nexport BRAVE_API_KEY=k-bra\nYOU_API_KEY=\"k-you\"\nJINA_API_KEY='k-jin'\n OCTEN_API_KEY = k-oct= \nSERPAPI_API_KEY=k-ser\nBRIGHTDATA_API_KEY=k-bri\nFIRECRAWL_API_KEY=k-fir\nPARALLEL_API_KEY=k-par\nKEENABLE_API_KEY=k-kee\nexport EXA_API_KEY=\"k-exa\"\nEXA_2_API_KEY=k-two\nOPENAI_API_KEY=k-other\nno equals sign\n")
 }
 
-test "all nine keys are read from .env lines" {
+test "every key is read from .env lines" {
     let all = keys()
     for p in core.ProviderId.all() {
-        assert all.contains(p)
+        assert all.contains(core.Account.main(p).id)
     }
-    assert all.get(.BrightData)?.zone == "gateway_serp"
-    assert all.get(.Exa)?.key.expose() == "k-exa"
-    assert all.get(.Brave)?.key.expose() == "k-bra"
-    assert all.get(.You)?.key.expose() == "k-you"
-    assert all.get(.Jina)?.key.expose() == "k-jin"
-    assert all.get(.Octen)?.key.expose() == "k-oct="
+    assert all.get("brightdata-main")?.zone == "gateway_serp"
+    assert all.get("exa-main")?.key.expose() == "k-exa"
+    assert all.get("exa-2")?.key.expose() == "k-two"
+    assert all.get("brave-main")?.key.expose() == "k-bra"
+    assert all.get("you-main")?.key.expose() == "k-you"
+    assert all.get("jina-main")?.key.expose() == "k-jin"
+    assert all.get("octen-main")?.key.expose() == "k-oct="
     assert read_keys("EXA_API_KEY=\nJINA_API_KEY=''\n").is_empty()
 }
 
@@ -63,15 +64,15 @@ test "a provider error hides its message, and a refused call is not logged" {
 
 test "every option reaches its request" {
     let s = parse_ask(["exa", "search", "q", "--country", "IN", "--language", "hi", "--days", "7", "--include", "a.com", "--include", "b.com",
-        "--exclude", "c.com", "--count", "10", "--max-age", "60", "--force-refresh", "--patient"])?.search
+        "--exclude", "c.com", "--count", "10", "--max-age", "60", "--force-refresh", "--patient", "--mode", "lite"])?.search
     assert s == core.SearchRequest {
         query: "q", num_results: 10, freshness_days: .Some(7), country: .Some("IN"), language: .Some("hi"),
         include_domains: ["a.com", "b.com"], exclude_domains: ["c.com"], max_age_s: .Some(60), force_refresh: true,
-        timeout_ms: 30_000, patient: true,
+        timeout_ms: 30_000, patient: true, mode: .Some("lite"),
     }
     assert !parse_ask(["exa", "search", "q"])?.search.patient
-    let f = parse_ask(["exa", "fetch", "https://a.com", "--force-refresh", "--max-age", "0"])?.fetch
-    assert f == core.FetchRequest { url: "https://a.com", max_age_s: .Some(0), force_refresh: true, timeout_ms: 30_000 }
+    let f = parse_ask(["exa", "fetch", "https://a.com", "--force-refresh", "--max-age", "0", "--mode", "fast"])?.fetch
+    assert f == core.FetchRequest { url: "https://a.com", max_age_s: .Some(0), force_refresh: true, timeout_ms: 30_000, mode: .Some("fast") }
     let c = parse_ask(["tavily", "crawl-once", "https://a.com", "--pages", "2", "--depth", "1"])?.crawl
     assert c == core.CrawlRequest { url: "https://a.com", max_pages: 2, max_depth: 1, timeout_ms: 150_000 }
 }
@@ -99,10 +100,10 @@ test "a search reply shows its facts, dates and every host" {
     hits[0].published_at = .Some("2026-12-25")
     let script = core.FakeProviders {}
     script.search.insert(.Exa, [.Ok(core.Reply {
-        value: move hits, not_applied: ["language"], post_filtered: ["include_domains", "freshness"], dropped: 2, maybe_provider_cached: true,
+        value: move hits, not_applied: ["language"], post_filtered: ["include_domains", "freshness"], dropped: 2, maybe_provider_cached: true, age: .UpTo { seconds: 600 },
     })])
     let (_, out, _) = output(script, ["exa", "search", "q", "--count", "5"])?
-    assert out.contains("5 results | not_applied: language | post_filtered: include_domains, freshness (not a standard name) | dropped: 2 | maybe_provider_cached: true\n")
+    assert out.contains("5 results | not_applied: language | post_filtered: include_domains, freshness (not a standard name) | dropped: 2 | maybe_provider_cached: true | age: up to 600 s\n")
     assert out.contains("| https://h1.com/ | 2026-12-25 | text\n")
     assert out.contains("| https://h3.com/ | no date | text\n")
     assert !out.contains("https://h4.com/")
@@ -127,7 +128,7 @@ priv fn batch(pages: u64, done: bool, usage: Vec<core.Usage>) -> std.Result<core
 }
 
 test "a crawl logs every call and its cost once" {
-    let script = core.FakeProviders { batches: [batch(0, false, []), batch(2, false, []), batch(2, true, [core.Usage { unit: .Credit, amount: 4, exact: true }])] }
+    let script = core.FakeProviders { batches: [batch(0, false, []), batch(2, false, []), batch(2, true, [core.Usage { unit: .MilliCredit, amount: 4_000, exact: true }])] }
     let (code, out, log) = output(script, ["firecrawl", "crawl", "https://a.com"])?
     assert code == 0
     assert log.lines().len() == 4
@@ -181,4 +182,13 @@ test "--cancel cancels a crawl at once, without a poll" {
 test "the folder comes from --root, or is the current one" {
     assert split_root(["--root", "/tmp/a", "exa", "quota"]) == ("/tmp/a", ["exa", "quota"])
     assert split_root(["exa", "quota"]) == (".", ["exa", "quota"])
+}
+
+test "--account picks another account of the same provider and never one of another" {
+    let script = core.FakeProviders {}
+    script.search.insert(.Exa, [.Ok(core.Reply { value: [] })])
+    let (code, _, log) = output(script, ["exa", "search", "q", "--account", "exa-2"])?
+    assert code == 0 && log.contains("\"provider\": \"exa\", \"account\": \"exa-2\"")
+    assert parse_ask(["exa", "search", "q", "--account", "exa-2"])?.account == core.Account { id: "exa-2", provider: .Exa }
+    assert (try parse_ask(["tavily", "quota", "--account", "exa-2"])).is_err()
 }

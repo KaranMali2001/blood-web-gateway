@@ -1,6 +1,7 @@
 namespace gatewayd
 
-priv const BRIDGE_WORKERS: u64 = 24
+/// More than the room of the daemon, so that one client can fill it and still ask for a job.
+priv const BRIDGE_WORKERS: u64 = 120
 priv const END_WAIT_NS: u64 = 2_000_000_000
 priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
 priv const LF: u8 = 10
@@ -14,14 +15,16 @@ priv const CALL_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_0
 /// For the handshake and notifications, which hold up later messages.
 priv const SHORT_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
 
-priv struct Daemon { url: str, token_path: str }
+/// `caller` tells the daemon which calls belong together, for taking turns.
+priv struct Daemon { url: str, token_path: str, caller: str }
 
 priv struct Message {
     line: Vec<u8>,
     method: str,
     /// `.None` for a notification.
     id: Option<std.json.Value>,
-    tool: Option<str>,
+    /// What `Mcp-Name` carries: the id of a task, or the name of a tool.
+    name: Option<str>,
     /// Set by clients of revision 2026-07-28 and later, which have no handshake.
     version: Option<str>,
     cancels: Option<std.json.Value>,
@@ -36,9 +39,10 @@ priv struct Problem { code: i64 = -32_000, message: str }
 
 /// Forwards newline-delimited JSON-RPC between stdin/stdout and the daemon's /mcp.
 pub fn run_stdio(port: u16, token_path: str) -> u8
-    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
 {
-    let daemon = Daemon { url: "http://127.0.0.1:$port/mcp", token_path: token_path.clone() }
+    let caller: Option<str> = try { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+    let daemon = Daemon { url: "http://127.0.0.1:$port/mcp", token_path: token_path.clone(), caller: caller ?? "" }
     let session = std.sync.Mutex.new(Session {})
     defer { let _ = std.sync.Mutex.into_inner(move session) }
     let waiting: std.sync.Mutex<Vec<Waiting>> = std.sync.Mutex.new([])
@@ -50,19 +54,13 @@ pub fn run_stdio(port: u16, token_path: str) -> u8
     defer std.sync.Channel.release(move queue)
     let unsorted = std.sync.Atomic.new<u64>(0)
     defer { let _ = std.sync.Atomic.into_inner(move unsorted) }
+    // Messages in `queue` or with a worker.
+    let open = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move open) }
     let code: u8 = 0
     scope {
-        let workers = fork {
-            std.tasks.for_n_bounded(BRIDGE_WORKERS, BRIDGE_WORKERS) { _i =>
-                loop {
-                    match try queue.recv() {
-                        .Err(_) => break,
-                        .Ok(m) => answer(daemon, session, waiting, m),
-                    }
-                }
-            }
-        }
-        let sorter = fork {
+        let sorter = fork { scope {
+            let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             loop {
                 let .Ok(m) = (try arrived.recv()) else { break }
                 if m.id is .None {
@@ -70,20 +68,36 @@ pub fn run_stdio(port: u16, token_path: str) -> u8
                 } else if m.method == "initialize" {
                     answer(daemon, session, waiting, m)
                 } else {
+                    // A bridge that is asked one thing at a time stays small.
+                    if open.fetch_add(1, .SeqCst) >= workers.len() && workers.len() < BRIDGE_WORKERS {
+                        let worker: std.tasks.Task<(), std.tasks.NoError> = fork { answer_queue(daemon, session, waiting, queue, open) }
+                        workers.push_linear(move worker)
+                    }
                     let _ = queue.send(move m)
                 }
                 let _ = unsorted.fetch_sub(1, .SeqCst)
             }
-        }
+            queue.close()
+            for w in move workers { std.tasks.Task.join_ok<()>(move w) }
+        } }
         code = read_messages(waiting, arrived, unsorted)
         let until = std.sys.Clock.now() + END_WAIT_NS
         while (unsorted.load(.SeqCst) > 0 || waiting.with({ mut w => !w.is_empty() })) && std.sys.Clock.now() < until {
             std.sys.Clock.sleep(std.time.millis(50))
         }
         sorter.cancel()
-        workers.cancel()
     }
     code
+}
+
+priv fn answer_queue(
+    daemon: Daemon, session: view std.sync.Mutex<Session>, waiting: view std.sync.Mutex<Vec<Waiting>>, queue: std.sync.Channel<Message>, open: std.sync.Atomic<u64>,
+) needs { http.Client, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    loop {
+        let .Ok(m) = (try queue.recv()) else { break }
+        answer(daemon, session, waiting, m)
+        let _ = open.fetch_sub(1, .SeqCst)
+    }
 }
 
 /// Returns the exit code once stdin has ended.
@@ -123,7 +137,7 @@ priv fn read_message(move line: Vec<u8>) -> Option<Message> {
     let cancels: Option<std.json.Value> = if method == "notifications/cancelled" { .Some(member(params, "requestId")) } else { .None }
     .Some(Message {
         line, method, id, cancels,
-        tool: member(params, "name").as_str(),
+        name: member(params, if method.starts_with("tasks/") { "taskId" } else { "name" }).as_str(),
         version: member(member(params, "_meta"), VERSION_KEY).as_str(),
     })
 }
@@ -219,10 +233,11 @@ priv fn request(daemon: Daemon, m: Message, s: Session, token: view std.Redacted
         .with_bytes_body(m.line.clone())
         .with_header("Content-Type", "application/json")?
         .with_header("Accept", "application/json, text/event-stream")?
+        .with_header(CALLER_HEADER, daemon.caller)?
         .with_bearer(token.expose())?
     if m.version is .Some(version) {
         req = req.with_header("MCP-Protocol-Version", version)?.with_header("Mcp-Method", m.method)?
-        if m.tool is .Some(tool) { req = req.with_header("Mcp-Name", tool)? }
+        if m.name is .Some(name) { req = req.with_header("Mcp-Name", name)? }
         return req
     }
     if !s.version.is_empty() { req = req.with_header("MCP-Protocol-Version", s.version)? }

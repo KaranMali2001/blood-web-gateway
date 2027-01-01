@@ -123,7 +123,7 @@ priv fn attempts_of(e: core.GatewayError) -> Vec<core.Attempt> {
 priv fn error_text(e: core.GatewayError) -> str {
     match e {
         .Invalid { field, message } => "$field: $message",
-        .AllFailed { attempts, skipped } => {
+        .AllFailed { attempts, skipped, .. } => {
             let parts: Vec<str> = []
             for a in attempts {
                 let why = if a.error is .Some(kind) { std.json.encode(kind).replace("\"", "") } else { "no result" }
@@ -135,7 +135,8 @@ priv fn error_text(e: core.GatewayError) -> str {
             if parts.is_empty() { "no provider answered" } else { first_chars(std.text.join(parts, "; "), 300) }
         },
         .NotFound { what } => "$what was not found",
-        .Busy => "the gateway is busy",
-        .Internal { message } => message.clone(),
+        .Busy { .. } => "the gateway is busy",
+        .Cancelled { .. } => "the call was cancelled",
+        .Internal { message, .. } => message.clone(),
     }
 }

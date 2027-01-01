@@ -1,0 +1,23 @@
+namespace gatewayd
+
+priv fn dollars(p: core.ProviderId, cap: u64) -> core.Limit {
+    core.Limit { account: core.Account.main(p).id, provider: p, unit: .MicroUsd, cap, reset: .MonthStart, nano_usd_per_unit: 1_000 }
+}
+
+priv fn half(p: core.ProviderId) -> core.Member { core.Member { account: core.Account.main(p).id, share: 50 } }
+
+test "an account in both levels counts once, and a backup is in neither total" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let limits: Vec<core.Limit> = [dollars(.Parallel, 4_500_000), dollars(.Exa, 10_000_000), dollars(.You, 7_000_000), dollars(.Brave, 5_000_000)]
+    let quota = limits.map({ l => core.QuotaView { account: l.account.clone(), provider: l.provider, unit: l.unit, cap: l.cap, used: 1_000_000, available: l.cap - 1_000_000 } })
+    let levels: Vec<core.Level> = [
+        core.Level { name: "normal", operation: .Search, members: [half(.You), half(.Exa)], backup: [.Account(half(.Brave))] },
+        core.Level { name: "premium", operation: .Search, members: [half(.Parallel), half(.Exa)], backup: [.Level("normal")] },
+        core.Level { name: "normal", operation: .Fetch, members: [half(.You)], backup: [.Account(half(.Parallel))] },
+    ]
+    provide { core.Providers.Fake(fakes) } {
+        let sums = core.quota_by_group(levels, limits, quota, [], [], 1_800_000_000_000).map({ g => (g.0, g.1.cap_micro_usd, g.1.left_micro_usd) })
+        assert sums == [(.Premium, 14_500_000, 12_500_000), (.Normal, 7_000_000, 6_000_000), (.Spare, 5_000_000, 4_000_000)]
+    }
+}

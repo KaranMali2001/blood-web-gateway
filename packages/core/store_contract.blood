@@ -12,7 +12,7 @@ priv fn req(n: u64) -> Vec<Usage> {
 }
 
 priv fn hold(p: ProviderId, n: u64, now_ms: i64) -> std.Result<u64, StoreError> needs { Store } {
-    try Store.reserve(Reservation { provider: p, operation: .Search, estimate: req(n) }, now_ms)
+    try Store.reserve(Reservation { account: Account.main(p).id, provider: p, operation: .Search, estimate: req(n) }, now_ms)
 }
 
 priv fn left(p: ProviderId, now_ms: i64) -> u64 needs { Store } fails { StoreError } {
@@ -28,61 +28,61 @@ priv fn left(p: ProviderId, now_ms: i64) -> u64 needs { Store } fails { StoreErr
 pub fn store_contract() -> Vec<str> needs { Store } fails { StoreError } {
     let bad: Vec<str> = []
     Store.set_limits([
-        Limit { provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 1_000 },
-        Limit { provider: .Octen, unit: .Request, cap: 5, reset: .Once { at_ms: T0 + DAY }, nano_usd_per_unit: 1_000 },
-        Limit { provider: .You, unit: .Request, cap: 9, reset: .MonthDay { day: 31 }, nano_usd_per_unit: 1_000 },
-        Limit { provider: .Jina, unit: .Request, cap: 100, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000 },
+        Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        Limit { account: "octen-main", provider: .Octen, unit: .Request, cap: 5, reset: .Once { at_ms: T0 + DAY }, nano_usd_per_unit: 1_000 },
+        Limit { account: "you-main", provider: .You, unit: .Request, cap: 9, reset: .MonthDay { day: 31 }, nano_usd_per_unit: 1_000 },
+        Limit { account: "jina-main", provider: .Jina, unit: .Request, cap: 100, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000 },
     ])?
 
-    let a = Store.reserve(Reservation { provider: .Exa, operation: .Search, estimate: req(6) }, T0)?
+    let a = Store.reserve(Reservation { account: "exa-main", provider: .Exa, operation: .Search, estimate: req(6) }, T0)?
     if left(.Exa, T0)? != 4 { bad.push("an open reservation counts") }
     if !(hold(.Exa, 5, T0) is .Err(.LimitReached { .. })) { bad.push("a call over the cap is refused") }
     Store.settle(a, .Settled, req(2), AttemptNote {}, T0)?
     if left(.Exa, T0)? != 8 { bad.push("settling charges the reported usage") }
     if !((try Store.settle(a, .Settled, req(2), AttemptNote {}, T0)) is .Err(.NotFound)) { bad.push("an attempt settles once") }
-    let b = Store.reserve(Reservation { provider: .Exa, operation: .Search, estimate: req(3) }, T0)?
+    let b = Store.reserve(Reservation { account: "exa-main", provider: .Exa, operation: .Search, estimate: req(3) }, T0)?
     Store.settle(b, .Unknown, req(1), AttemptNote {}, T0)?
     if left(.Exa, T0)? != 5 { bad.push("unknown charges the estimate") }
-    let c = Store.reserve(Reservation { provider: .Exa, operation: .Search, estimate: req(3) }, T0)?
+    let c = Store.reserve(Reservation { account: "exa-main", provider: .Exa, operation: .Search, estimate: req(3) }, T0)?
     Store.settle(c, .Released, req(3), AttemptNote {}, T0)?
     if left(.Exa, T0)? != 5 { bad.push("released charges nothing") }
-    let free = Store.reserve(Reservation { provider: .Exa, operation: .Search, estimate: req(3) }, T0)?
+    let free = Store.reserve(Reservation { account: "exa-main", provider: .Exa, operation: .Search, estimate: req(3) }, T0)?
     Store.settle(free, .SettledFree, [], AttemptNote {}, T0)?
     if left(.Exa, T0)? != 5 { bad.push("an unbilled error charges nothing") }
-    let d = Store.reserve(Reservation { provider: .Exa, operation: .Search, estimate: req(1) }, T0)?
+    let d = Store.reserve(Reservation { account: "exa-main", provider: .Exa, operation: .Search, estimate: req(1) }, T0)?
     Store.repair_on_start(T0)?
     if left(.Exa, T0)? != 4 { bad.push("repair keeps the estimate of an open attempt") }
     if !((try Store.settle(d, .Settled, [], AttemptNote {}, T0)) is .Err(.NotFound)) { bad.push("a repaired attempt is closed") }
     if left(.Exa, T0 + 31 * DAY)? != 10 { bad.push("a monthly cap resets on the 1st") }
 
     if !(hold(.Brave, 1, T0) is .Err(.NoLimit { .. })) { bad.push("no limit means off") }
-    let other_unit = Reservation { provider: .You, operation: .Search, estimate: [Usage { unit: .MicroUsd, amount: 5_000, exact: false }] }
+    let other_unit = Reservation { account: "you-main", provider: .You, operation: .Search, estimate: [Usage { unit: .MicroUsd, amount: 5_000, exact: false }] }
     if !((try Store.reserve(other_unit, T0)) is .Err(.NoLimit { .. })) { bad.push("a cost in a unit without a cap is refused") }
     if (try Store.reserve(Reservation { estimate: [], ..other_unit }, T0)).is_err() { bad.push("a free call passes") }
     if left(.Octen, T0 + DAY)? != 0 { bad.push("expired credit is not available") }
 
-    Store.record_official(.Jina, OfficialQuota { unit: .Request, remaining: 7 }, T0)?
+    Store.record_official("jina-main", OfficialQuota { unit: .Request, remaining: 7 }, T0)?
     if left(.Jina, T0)? != 7 { bad.push("a lower official number wins") }
-    let e = Store.reserve(Reservation { provider: .Jina, operation: .Search, estimate: req(2) }, T0 + 1)?
+    let e = Store.reserve(Reservation { account: "jina-main", provider: .Jina, operation: .Search, estimate: req(2) }, T0 + 1)?
     Store.settle(e, .Settled, req(2), AttemptNote {}, T0 + 2)?
     if left(.Jina, T0 + 3)? != 5 { bad.push("calls after the official reading are subtracted") }
-    let running = Store.reserve(Reservation { provider: .Jina, operation: .Search, estimate: req(3) }, T0 + 4)?
-    Store.record_official(.Jina, OfficialQuota { unit: .Request, remaining: 5 }, T0 + 5)?
+    let running = Store.reserve(Reservation { account: "jina-main", provider: .Jina, operation: .Search, estimate: req(3) }, T0 + 4)?
+    Store.record_official("jina-main", OfficialQuota { unit: .Request, remaining: 5 }, T0 + 5)?
     if left(.Jina, T0 + 6)? != 2 { bad.push("a call running during the official reading is subtracted") }
     Store.settle(running, .Settled, req(1), AttemptNote {}, T0 + 7)?
     if left(.Jina, T0 + 8)? != 4 { bad.push("a call settled after the official reading is subtracted") }
-    Store.record_official(.Jina, OfficialQuota { unit: .Request, remaining: 5_000 }, T0 + 9)?
+    Store.record_official("jina-main", OfficialQuota { unit: .Request, remaining: 5_000 }, T0 + 9)?
     if left(.Jina, T0 + 10)? != 97 { bad.push("a higher official number never raises ours") }
 
-    Store.record_official(.Exa, OfficialQuota { unit: .Request, remaining: 0 }, T0 + 1)?
+    Store.record_official("exa-main", OfficialQuota { unit: .Request, remaining: 0 }, T0 + 1)?
     if left(.Exa, T0 + 2)? != 0 { bad.push("an official reading of this period counts") }
     if left(.Exa, T0 + 31 * DAY)? != 10 { bad.push("an official reading from before this period is ignored") }
-    Store.record_official(.Jina, OfficialQuota { unit: .Request, remaining: 0, resets_at_ms: .Some(T0 + 20) }, T0 + 11)?
+    Store.record_official("jina-main", OfficialQuota { unit: .Request, remaining: 0, resets_at_ms: .Some(T0 + 20) }, T0 + 11)?
     if left(.Jina, T0 + 19)? != 0 { bad.push("an official reading counts until its reset") }
     if left(.Jina, T0 + 20)? != 97 { bad.push("an official reading past its reset is ignored") }
 
-    Store.import_opening("usage", .You, req(4), T0)?
-    Store.import_opening("usage", .You, req(4), T0)?
+    Store.import_opening("usage", Account.main(.You), req(4), T0)?
+    Store.import_opening("usage", Account.main(.You), req(4), T0)?
     if left(.You, T0)? != 5 { bad.push("opening usage loads once") }
 
     let entry = CacheEntry {
@@ -95,11 +95,20 @@ pub fn store_contract() -> Vec<str> needs { Store } fails { StoreError } {
     if Store.cache_get("k", .Some(5), T0 + 5_001)? is .Some(_) { bad.push("max_age_s is respected") }
     if Store.cache_clear(.Domain { domain: "b.com" })? != 0 { bad.push("clear leaves other domains") }
     if Store.cache_clear(.Domain { domain: "a.com" })? != 1 { bad.push("clear by domain") }
-    let merged = CacheEntry { also: [.Octen, .Brave], ..entry }
+    let merged = CacheEntry { also: [.Octen, .Brave], ..entry.clone() }
     Store.cache_put(merged)?
     if Store.cache_get("k", .None, T0)? != .Some(merged) { bad.push("an entry comes back as it was saved") }
     if Store.cache_clear(.Provider { provider: .Jina })? != 0 { bad.push("clear leaves other providers") }
     if Store.cache_clear(.Provider { provider: .Brave })? != 1 { bad.push("clear by a provider that only contributed") }
+
+    let text = CacheEntry { body_json: "text", ..entry.clone() }
+    Store.cache_put_from_search([text.clone()])
+    if Store.cache_get("k", .None, T0)? != .Some(CacheEntry { from_search: true, ..text.clone() }) { bad.push("a text from a search is saved with its mark") }
+    Store.cache_put(entry)?
+    if Store.cache_get("k", .None, T0)? != .Some(entry.clone()) { bad.push("a page that was read replaces the text from a search") }
+    Store.cache_put_from_search([text])
+    if Store.cache_get("k", .None, T0)? != .Some(entry) { bad.push("a text from a search never replaces a page that was read") }
+    let _ = Store.cache_clear(.All)?
 
     let j = Store.job_create("j1", "crawl", "{}", .Some("same"), T0)?
     if Store.job_create("j2", "crawl", "{}", .Some("same"), T0)?.id != j.id { bad.push("the same key returns the same job") }
@@ -129,9 +138,9 @@ pub fn store_contract() -> Vec<str> needs { Store } fails { StoreError } {
     if Store.job_claim(10, T0 + 40)? is .Some(_) { bad.push("a job is never claimed a fourth time") }
     if Store.job_get("j3")?.status != .Failed { bad.push("a job lost while closing fails") }
 
-    Store.set_limits([Limit { provider: .SerpApi, unit: .Request, cap: 100, reset: .MonthStart, nano_usd_per_unit: 25_000_000 }])?
+    Store.set_limits([Limit { account: "serpapi-main", provider: .SerpApi, unit: .Request, cap: 100, reset: .MonthStart, nano_usd_per_unit: 25_000_000 }])?
     if Store.job_cost("paid")? != (JobCost { micro_usd: 0, exact: true, used: false }) { bad.push("a job without calls cost nothing") }
-    let mine = Reservation { provider: .SerpApi, operation: .Search, estimate: req(2), job_id: .Some("paid") }
+    let mine = Reservation { account: "serpapi-main", provider: .SerpApi, operation: .Search, estimate: req(2), job_id: .Some("paid") }
     Store.settle(Store.reserve(mine, T0)?, .Settled, req(1), AttemptNote {}, T0)?
     Store.settle(Store.reserve(mine, T0)?, .Released, [], AttemptNote {}, T0)?
     let _ = Store.reserve(Reservation { job_id: .Some("other"), ..mine.clone() }, T0)?
@@ -141,6 +150,58 @@ pub fn store_contract() -> Vec<str> needs { Store } fails { StoreError } {
     if Store.job_cost("paid")? != cut_off { bad.push("an open call counts toward its job as an estimate") }
     Store.repair_on_start(T0)?
     if Store.job_cost("paid")? != cut_off { bad.push("a call cut off by a restart still counts toward its job") }
+    bad
+}
+
+priv fn call_of(account: str, operation: Operation, n: u64) -> Reservation {
+    Reservation { account: account.clone(), provider: .Exa, operation, estimate: req(n) }
+}
+
+priv fn lefts(now_ms: i64) -> Vec<u64> needs { Store } fails { StoreError } {
+    [q.available for q in Store.quota(now_ms)?]
+}
+
+/// What every `Store` must keep apart when one provider has two accounts, checked against an empty one. Returns the broken rules.
+pub fn account_contract() -> Vec<str> needs { Store } fails { StoreError } {
+    let bad: Vec<str> = []
+    let first = Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 1_000_000 }
+    Store.set_limits([first.clone(), Limit { account: "exa-2", cap: 20, nano_usd_per_unit: 3_000_000, ..first.clone() }])?
+
+    Store.settle(Store.reserve(Reservation { job_id: .Some("j"), ..call_of("exa-2", .Search, 12) }, T0)?, .Settled, req(12), AttemptNote {}, T0)?
+    if lefts(T0)? != [10, 8] { bad.push("a call counts only for its own account") }
+    if !((try Store.reserve(call_of("exa-main", .Search, 11), T0)) is .Err(.LimitReached { .. })) { bad.push("each account stops at its own cap") }
+    if !((try Store.reserve(call_of("exa-3", .Search, 1), T0)) is .Err(.NoLimit { .. })) { bad.push("an account without a limit is off") }
+    if Store.job_cost("j")?.micro_usd != 36_000 { bad.push("a call costs its own account's price") }
+
+    Store.record_official("exa-main", OfficialQuota { unit: .Request, remaining: 3 }, T0 + 1)?
+    if lefts(T0 + 2)? != [3, 8] { bad.push("a reading counts only for its own account") }
+    Store.settle(Store.reserve(call_of("exa-2", .Search, 1), T0 + 2)?, .Settled, req(1), AttemptNote {}, T0 + 3)?
+    if lefts(T0 + 4)? != [3, 7] { bad.push("another account's call is not subtracted from a reading") }
+
+    let resting = ProviderState { failures: 5, off_until_ms: T0 + DAY, reason: .Some(.RateLimited) }
+    Store.set_provider_state("exa-2", .Search, resting)?
+    if Store.provider_state("exa-2", .Search)? != resting || Store.provider_state("exa-main", .Search)? != (ProviderState {}) { bad.push("accounts rest on their own") }
+
+    for _ in 0..2 {
+        Store.import_opening("usage", Account { id: "exa-2", provider: .Exa }, req(2), T0)?
+        Store.import_opening("usage", Account.main(.Exa), req(8), T0)?
+    }
+    if lefts(T0 + 4)? != [2, 5] { bad.push("opening usage loads once per account") }
+
+    Store.set_limits([Limit { account: "firecrawl-main", provider: .Firecrawl, cap: 400, keep_for_crawl: 300, ..first }])?
+    for op in [Operation.Search, .Fetch] {
+        let over = Reservation { provider: .Firecrawl, ..call_of("firecrawl-main", op, 101) }
+        if !((try Store.reserve(over, T0)) is .Err(.LimitReached { .. })) { bad.push("$op leaves what is kept for crawls") }
+    }
+    let page = Reservation { provider: .Firecrawl, ..call_of("firecrawl-main", .Fetch, 100) }
+    if (try Store.reserve(page, T0)).is_err() { bad.push("a page read may use the rest") }
+    let crawl = Reservation { provider: .Firecrawl, ..call_of("firecrawl-main", .Crawl, 300) }
+    if (try Store.reserve(crawl, T0)).is_err() { bad.push("a crawl may use what is kept") }
+
+    if Store.setting("queue.running")? != .None { bad.push("a setting nobody changed is absent") }
+    Store.set_setting("queue.running", "8", T0)?
+    Store.set_setting("queue.running", "12", T0 + 1)?
+    if Store.setting("queue.running")? != .Some("12") { bad.push("the last change of a setting counts") }
     bad
 }
 
@@ -157,15 +218,15 @@ pub fn dashboard_contract() -> Vec<str> needs { Store } fails { StoreError } {
 
     // $0.007 and $0.001 a call.
     Store.set_limits([
-        Limit { provider: .Exa, unit: .MicroUsd, cap: 10_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
-        Limit { provider: .Octen, unit: .Request, cap: 100, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000_000 },
-        Limit { provider: .Brave, unit: .Request, cap: 100, reset: .MonthStart, nano_usd_per_unit: 1_000_000 },
+        Limit { account: "exa-main", provider: .Exa, unit: .MicroUsd, cap: 10_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        Limit { account: "octen-main", provider: .Octen, unit: .Request, cap: 100, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000_000 },
+        Limit { account: "brave-main", provider: .Brave, unit: .Request, cap: 100, reset: .MonthStart, nano_usd_per_unit: 1_000_000 },
     ])?
-    let exa = Reservation { provider: .Exa, operation: .Search, estimate: [Usage { unit: .MicroUsd, amount: 9_000, exact: false }] }
-    let octen = Reservation { provider: .Octen, operation: .Search, estimate: req(1) }
+    let exa = Reservation { account: "exa-main", provider: .Exa, operation: .Search, estimate: [Usage { unit: .MicroUsd, amount: 9_000, exact: false }] }
+    let octen = Reservation { account: "octen-main", provider: .Octen, operation: .Search, estimate: req(1) }
     let seven: Vec<Usage> = [Usage { unit: .MicroUsd, amount: 7_000, exact: true }]
 
-    Store.import_opening("usage", .Exa, [Usage { unit: .MicroUsd, amount: 500_000, exact: true }], T0)?
+    Store.import_opening("usage", Account.main(.Exa), [Usage { unit: .MicroUsd, amount: 500_000, exact: true }], T0)?
     // One millisecond before today, then one at its first moment.
     Store.settle(Store.reserve(exa, today - 1)?, .Settled, seven, AttemptNote { latency_ms: 80 }, today)?
     Store.settle(Store.reserve(exa, today)?, .Settled, seven, AttemptNote { latency_ms: 90 }, today + 90)?
@@ -175,7 +236,7 @@ pub fn dashboard_contract() -> Vec<str> needs { Store } fails { StoreError } {
     let second = Reservation { fallback_reason: .Some("exa: rate limited"), job_id: .Some("j"), ..octen.clone() }
     Store.settle(Store.reserve(second, T0 + 50)?, .Settled, req(1), AttemptNote { latency_ms: 70 }, T0 + 120)?
     Store.settle(Store.reserve(exa, T0 + 60)?, .Released, [], AttemptNote {}, T0 + 61)?
-    let never_sent = Reservation { provider: .Brave, operation: .Search, estimate: req(1) }
+    let never_sent = Reservation { account: "brave-main", provider: .Brave, operation: .Search, estimate: req(1) }
     Store.settle(Store.reserve(never_sent, T0 + 62)?, .Released, [], AttemptNote {}, T0 + 63)?
     let _ = Store.reserve(exa, T0 + 70)?
     let _ = Store.job_claim(60_000, T0 + 200)?
@@ -185,14 +246,14 @@ pub fn dashboard_contract() -> Vec<str> needs { Store } fails { StoreError } {
     let d = Store.dashboard(day)?
     let usage: Vec<ProviderUsage> = []
     for p in [ProviderId.Exa, .Octen] {
-        for u in d.usage { if u.provider == p { usage.push(u) } }
+        for u in d.usage { if u.provider == p { usage.push(u.clone()) } }
     }
     let wanted: Vec<ProviderUsage> = [
         ProviderUsage {
-            provider: .Exa, calls: 3, failed: 2, cost: JobCost { micro_usd: 16_000, exact: false, used: true },
+            account: "exa-main", provider: .Exa, calls: 3, failed: 2, cost: JobCost { micro_usd: 16_000, exact: false, used: true },
             imported: JobCost { micro_usd: 500_000, exact: true, used: true },
         },
-        ProviderUsage { provider: .Octen, calls: 2, cost: JobCost { micro_usd: 2_000, exact: false, used: true } },
+        ProviderUsage { account: "octen-main", provider: .Octen, calls: 2, cost: JobCost { micro_usd: 2_000, exact: false, used: true } },
     ]
     if usage != wanted { bad.push("today counts today's calls, and imported spending apart: $usage") }
     if d.usage.len() != 2 { bad.push("a provider whose only call was never sent is left out: ${d.usage}") }
@@ -213,7 +274,7 @@ pub fn dashboard_contract() -> Vec<str> needs { Store } fails { StoreError } {
     let results: Vec<CallResult> = [c.result for c in d.recent]
     if results != [.Running, .CutOff, .Ok, .Failed { kind: .RateLimited }, .Ok, .Ok] { bad.push("recent calls come newest first: $results") }
     let fallback = RecentCall {
-        at_ms: T0 + 50, provider: .Octen, operation: .Search, latency_ms: .Some(70), cost: JobCost { micro_usd: 1_000, exact: true, used: true },
+        at_ms: T0 + 50, account: "octen-main", provider: .Octen, operation: .Search, latency_ms: .Some(70), cost: JobCost { micro_usd: 1_000, exact: true, used: true },
         result: .Ok, fallback_reason: .Some("exa: rate limited"), in_job: true,
     }
     if d.recent.get_cloned(2) != .Some(fallback) { bad.push("a fallback call keeps its reason, time and cost") }
@@ -222,7 +283,7 @@ pub fn dashboard_contract() -> Vec<str> needs { Store } fails { StoreError } {
     }
     if d.quota != Store.quota(now)? { bad.push("the limits are the ledger's own") }
 
-    Store.set_provider_state(.Exa, .Search, ProviderState { failures: 1, off_until_ms: now + 5, reason: .Some(.RateLimited) })?
+    Store.set_provider_state("exa-main", .Search, ProviderState { failures: 1, off_until_ms: now + 5, reason: .Some(.RateLimited) })?
     let _ = Store.job_create("waiting", "crawl", "{}", .None, T0 + 500)?
     Store.cache_put(CacheEntry { key: "k", operation: .Search, provider: .Exa, query: "private words", body_json: "{}", stored_at_ms: T0, expires_at_ms: T0 + 1 })?
     Store.cache_count(.Search, true, today - DAY)
@@ -231,7 +292,7 @@ pub fn dashboard_contract() -> Vec<str> needs { Store } fails { StoreError } {
     Store.cache_count(.Search, true, today)
     Store.cache_count(.Fetch, false, today)
     let later = Store.dashboard(day)?
-    if later.states != [(.Exa, .Search, ProviderState { failures: 1, off_until_ms: now + 5, reason: .Some(.RateLimited) })] { bad.push("a resting provider is shown") }
+    if later.states != [("exa-main", .Search, ProviderState { failures: 1, off_until_ms: now + 5, reason: .Some(.RateLimited) })] { bad.push("a resting provider is shown") }
     if (later.jobs_running, later.jobs_queued) != (1, 1) { bad.push("running and waiting jobs are counted") }
     let job = RecentJob {
         kind: "research", status: .Running, created_at_ms: T0, updated_at_ms: T0 + 200, cost: JobCost { micro_usd: 1_000, exact: true, used: true }, error: .None,

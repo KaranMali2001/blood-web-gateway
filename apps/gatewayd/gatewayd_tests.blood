@@ -53,7 +53,7 @@ priv fn daemon_url() -> str needs { std.sys.Stdio.CaptureControl, std.sys.Clock 
 }
 
 priv fn test_settings() -> Settings {
-    Settings { port: 0, config_dir: "/unused", data_dir: "/unused", must_read_quota: [] }
+    Settings { port: 0, config_dir: "/unused", data_dir: "/unused", accounts: [core.Account.main(p) for p in core.ProviderId.all()], must_read_quota: [] }
 }
 
 priv layer Outside = {
@@ -80,7 +80,9 @@ priv fn with_daemon<R: std.Portable>(move s: Settings, client: (str) -> R from {
     let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
     defer std.sync.Shared.release_mutex(move memory)
     let nothing = safety.Redactor.new([])
-    provide { core.Store.Memory(memory), StderrLog(nothing, nothing) } {
+    let records = std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    provide { core.Store.Memory(memory), StderrLog(nothing, nothing), core.Places.Live(20), core.Telemetry.Kept(records) } {
         save_page("https://a.com/1")
         save_page("https://b.com/2")
         let routing = std.sync.Shared.new_mutex<router.State>(router.State.new())
@@ -152,7 +154,7 @@ test "the six tools are listed and each one answers" {
             assert field(got[i], "status").as_str() == .Some("completed")
             assert field(got[i], "result").is_object()
         }
-        assert field(got[5], "providers").len() == 9
+        assert field(got[5], "providers").len() == core.ProviderId.all().len()
         assert got[6].is_error
         assert member(field(got[6], "error"), "field").as_str() == .Some("num_results")
     } }
@@ -168,7 +170,7 @@ priv layer core.Router.Web(page: str, calls: std.sync.Shared<std.sync.Atomic<u64
     }
     fn fetch(req: core.FetchRequest, _choice: core.Choice) -> core.Answer<core.FetchedPage> fails { core.GatewayError } {
         std.sync.Shared.with(calls) { n => let _ = n.fetch_add(1, std.sync.Ordering.SeqCst) }
-        core.Answer { value: core.FetchedPage { text: page.clone(), url: req.url.clone() }, provider: .Tavily, fetched_at_ms: 1 }
+        core.Answer { value: core.FetchedPage { text: page.clone(), url: req.url.clone() }, provider: .Tavily, account: "tavily-main", fetched_at_ms: 1 }
     }
     ..
 }
@@ -212,7 +214,7 @@ test "a slow call does not delay others, and a full gateway still cancels jobs" 
     let calls = std.sync.Shared.new_atomic<u64>(0)
     defer std.sync.Shared.release_atomic(move calls)
     let s = test_settings()
-    s.workers = 2
+    s.queue.room = 2
     provide { Outside } { provide {
         http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
         core.Router.Fake([], ""), core.Router.Web("", calls), core.Jobs.Fake("{}")
@@ -365,8 +367,8 @@ test "clearing the cache removes only what the filter names" {
 
 /// Bright Data's own count, readable or not. The answer waits for `go`.
 priv layer core.Providers.Count(readable: bool, go: std.sync.Shared<std.sync.Atomic<bool>>): core.Providers needs { core.Providers, std.sys.Clock } {
-    fn official_quota(p: core.ProviderId) -> core.OfficialQuota fails { core.ProviderError } {
-        if p != .BrightData { fail core.fail_with(.Unsupported) }
+    fn official_quota(a: core.Account) -> core.OfficialQuota fails { core.ProviderError } {
+        if a.provider != .BrightData { fail core.fail_with(.Unsupported) }
         for _ in 0..500 {
             if (std.sync.Shared.with(go) { g => g.load(std.sync.Ordering.SeqCst) }) { break }
             std.sys.Clock.sleep(std.time.millis(10))
@@ -404,7 +406,7 @@ test "Bright Data stays off until its own count was read" {
         defer std.sync.Shared.release(move go)
         let s = test_settings()
         s.must_read_quota = [.BrightData]
-        s.limits = [core.Limit { provider: .BrightData, unit: .Request, cap: 5_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
+        s.limits = [core.Limit { account: "brightdata-main", provider: .BrightData, unit: .Request, cap: 5_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
         provide { Outside } { provide {
             http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.Providers.Count(readable, go), core.UrlGuard.AllowAll,
             core.Router.Fake([], ""), core.Jobs.Fake("{}")
@@ -421,14 +423,40 @@ test "Bright Data stays off until its own count was read" {
     }
 }
 
+test "a block after a charged call ends at the corrected renewal day, and the status names its reason" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let s = test_settings()
+    s.accounts = [core.Account.main(.BrightData)]
+    s.must_read_quota = [.BrightData]
+    s.limits = [core.Limit { account: "brightdata-main", provider: .BrightData, unit: .Request, cap: 5_000, reset: .MonthDay { day: 15 }, nano_usd_per_unit: 0 }]
+    let ctx = ToolContext.new(s.clone(), safety.Redactor.new([]), 0)
+    let day: i64 = 86_400_000
+    // The test clock starts on 1 January 1970.
+    provide { std.sys.Clock.Test, core.Store.Memory(memory), core.Providers.Fake(fakes) } {
+        core.Store.set_setting("paid_until.brightdata-main", "${31 * day}", 0)?
+        prepare_store(s)?
+        assert router.paid_until_ms("brightdata-main", wall_ms())? == .Some(14 * day)
+        let done = gateway_status(ctx)?
+        let .Text { text: status } = done.result.content[0] else { fail core.StoreError.NotFound }
+        assert status.contains("\"reason\":\"stopped after a charged call\"") && status.contains("\"off_until\":\"1970-01-15T00:00:00Z\"")
+        assert !status.contains("no quota left")
+        std.sys.Clock.Test.advance(std.time.seconds(14 * 86_400))
+        prepare_store(s)?
+        assert router.paid_until_ms("brightdata-main", wall_ms())? == .None
+    }
+}
+
 /// Says 20 are left, while a call of 9 settles before that reply arrives.
 priv layer core.Providers.SlowCount: core.Providers needs { core.Providers, core.Store, std.sys.Clock } {
-    fn official_quota(p: core.ProviderId) -> core.OfficialQuota fails { core.ProviderError } {
-        if p != .Exa { fail core.fail_with(.Unsupported) }
+    fn official_quota(a: core.Account) -> core.OfficialQuota fails { core.ProviderError } {
+        if a.provider != .Exa { fail core.fail_with(.Unsupported) }
         let nine: Vec<core.Usage> = [core.Usage { unit: .Request, amount: 9, exact: true }]
         std.sys.Clock.sleep(std.time.millis(20))
         let _: Option<()> = try {
-            let row = core.Store.reserve(core.Reservation { provider: p, operation: .Search, estimate: nine.clone() }, wall_ms())?
+            let row = core.Store.reserve(core.Reservation { account: a.id.clone(), provider: a.provider, operation: .Search, estimate: nine.clone() }, wall_ms())?
             core.Store.settle(row, .Settled, nine, core.AttemptNote {}, wall_ms())?
         }
         std.sys.Clock.sleep(std.time.millis(20))
@@ -444,14 +472,54 @@ test "a call that settles while the provider's count is read is taken off that c
     defer std.sync.Shared.release_mutex(move memory)
     let nothing = safety.Redactor.new([])
     let s = test_settings()
-    s.limits = [core.Limit { provider: .Exa, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
+    s.limits = [core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
     provide { Outside } { provide { core.Store.Memory(memory), core.Providers.Fake(fakes), StderrLog(nothing, nothing) } {
         provide { core.Providers.SlowCount } {
             prepare_store(s)?
-            check_quotas(s)
+            let routing = std.sync.Shared.new_mutex<router.State>(router.State.new())
+            defer std.sync.Shared.release_mutex(move routing)
+            let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+            defer std.sync.Shared.release(move stop)
+            let seen = Readings {}
+            check_quotas(s, routing, mut seen, true, stop)
             assert core.Store.quota(wall_ms())?[0].available == 11
         }
     } }
+}
+
+/// Reads every count and notes whose it was.
+priv layer core.Providers.Noted(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): core.Providers needs { core.Providers } {
+    fn official_quota(a: core.Account) -> core.OfficialQuota fails { core.ProviderError } {
+        std.sync.Shared.with_mutex(asked) { mut list => list.push(a.id.clone()) }
+        core.OfficialQuota { unit: .Request, remaining: 20 }
+    }
+    ..
+}
+
+test "after the first round only accounts that were used are read again" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let routing = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move routing)
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    defer std.sync.Shared.release(move stop)
+    let s = test_settings()
+    s.accounts = [core.Account.main(.Exa), core.Account.main(.Octen)]
+    s.limits = [core.Limit { account: a.id.clone(), provider: a.provider, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 0 } for a in s.accounts]
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(memory), core.Providers.Fake(fakes), core.Providers.Noted(asked) } {
+        prepare_store(s)?
+        let seen = Readings {}
+        check_quotas(s, routing, mut seen, true, stop)
+        check_quotas(s, routing, mut seen, false, stop)
+        let one: Vec<core.Usage> = [core.Usage { unit: .Request, amount: 1, exact: true }]
+        let _ = core.Store.reserve(core.Reservation { account: "octen-main", provider: .Octen, operation: .Search, estimate: one }, wall_ms())?
+        check_quotas(s, routing, mut seen, false, stop)
+        assert std.sync.Shared.with_mutex(asked) { mut list => list.clone() } == ["exa-main", "octen-main", "octen-main"]
+    }
 }
 
 priv layer std.sys.Clock.Ahead(ms: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock needs { std.sys.Clock } {
@@ -526,4 +594,106 @@ test "a dashboard request with impossible days is refused" {
         let got = try dashboard_query("period=today&days=$days", 1_800_000_000_000)
         assert got is .Err(f) && f == bad("days", "days must be the last 30 midnights")
     }
+}
+
+/// Takes a moment to answer, for calls that overlap.
+priv layer core.Providers.SlowSearch: core.Providers needs { core.Providers, std.sys.Clock } {
+    fn search(a: core.Account, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        std.sys.Clock.sleep(std.time.millis(200))
+        core.Providers.search(a, req)?
+    }
+    ..
+}
+
+/// Hits and misses of searches today.
+priv fn search_lookups() -> (u64, u64) needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    let now_ms = wall_ms()
+    for l in core.Store.dashboard(core.DashboardQuery { now_ms, day_starts: [now_ms - 86_400_000], days: 1 })?.cache.lookups {
+        if l.operation == .Search { return (l.hits, l.misses) }
+    }
+    (0, 0)
+}
+
+test "every search counts one cache lookup, also when two share one provider call" {
+    let answer: std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError> = .Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com/1", 1)] })
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    std.sync.Shared.with_mutex(fakes) { mut f => f.search.insert(.Exa, [answer.clone(), answer.clone()]) }
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let records = std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    let cfg = router.Config {
+        accounts: [core.Account.main(.Exa)],
+        levels: [core.Level { name: "normal", operation: .Search, members: [core.Member { account: "exa-main", share: 1 }] }],
+    }
+    let state = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let searches = router.Flights.new<Vec<core.SearchHit>>()
+    defer router.Flights.release(move searches)
+    let fetches = router.Flights.new<core.FetchedPage>()
+    defer router.Flights.release(move fetches)
+    provide {
+        std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(memory), core.Providers.Fake(fakes), core.Providers.SlowSearch, core.UrlGuard.AllowAll,
+        core.Places.Live(20), core.Telemetry.Kept(records),
+        core.Router.Live(cfg, state, searches, fetches), core.Router.Counted(true)
+    } {
+        core.Store.set_limits([core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 0 }])?
+        let one = core.SearchRequest { query: "one" }
+        let _ = core.Router.search(one, core.Choice {})?
+        assert search_lookups()? == (0, 1)
+        let _ = core.Router.search(one, core.Choice {})?
+        assert search_lookups()? == (1, 1)
+        let two = core.SearchRequest { query: "two" }
+        scope {
+            let first = fork { try core.Router.search(two, core.Choice {}) }
+            let second = fork { try core.Router.search(two, core.Choice {}) }
+            let (a, b) = (first.join_ok(), second.join_ok())
+            assert a.is_ok() && b.is_ok()
+        }
+        assert search_lookups()? == (1, 3)
+        assert std.sync.Shared.with_mutex(fakes) { mut f => f.calls.len() } == 2
+    }
+}
+
+/// Cache reads go to a queue that nobody serves.
+priv layer core.Store.SilentCache(unserved: std.sync.Channel<store.StoreReq>): core.Store needs { core.Store } {
+    fn cache_get(key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<core.CacheEntry> fails { core.StoreError } {
+        provide { core.Store.Queue(unserved) } { core.Store.cache_get(key, max_age_s, now_ms)? }
+    }
+    ..
+}
+
+test "a search waits one second for a cache that never answers" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    std.sync.Shared.with_mutex(fakes) { mut f => f.search.insert(.Exa, [.Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com/1", 1)] })]) }
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let records = std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    let unserved = store.store_queue()
+    defer store.store_release(move unserved)
+    let cfg = router.Config {
+        accounts: [core.Account.main(.Exa)],
+        levels: [core.Level { name: "normal", operation: .Search, members: [core.Member { account: "exa-main", share: 1 }] }],
+    }
+    let state = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let searches = router.Flights.new<Vec<core.SearchHit>>()
+    defer router.Flights.release(move searches)
+    let fetches = router.Flights.new<core.FetchedPage>()
+    defer router.Flights.release(move fetches)
+    provide {
+        std.Log.Null, std.sys.Clock.Live, core.Store.Memory(memory), core.Store.SilentCache(unserved), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Places.Live(20), core.Telemetry.Kept(records), core.Router.Live(cfg, state, searches, fetches)
+    } {
+        core.Store.set_limits([core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 0 }])?
+        let before = std.sys.Clock.now()
+        assert core.Router.search(core.SearchRequest { query: "q" }, core.Choice {})?.provider == .Exa
+        let took_ms = (std.sys.Clock.now() - before) / 1_000_000
+        assert took_ms >= 900 && took_ms < 1_900
+    }
+    // The second key was not tried.
+    assert unserved.len() == 1
 }

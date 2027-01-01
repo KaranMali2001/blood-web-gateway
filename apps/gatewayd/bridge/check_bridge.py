@@ -25,8 +25,9 @@ META = {
 
 
 class Bridge:
-    def __init__(self, daemon, modern=True):
+    def __init__(self, daemon, modern=True, capabilities=None):
         self.daemon, self.modern = daemon, modern
+        self.meta = {**META, "io.modelcontextprotocol/clientCapabilities": capabilities or {}}
         self.lines, self.waiting, self.next_id, self.lock = [], {}, 0, threading.Lock()
         self.errors = tempfile.TemporaryFile()
         self.process = subprocess.Popen(
@@ -54,7 +55,7 @@ class Bridge:
             self.next_id += 1
             number = self.next_id
         box = self.waiting[number] = queue.Queue()
-        self.write({"id": number, "method": method, "params": {**params, **({"_meta": META} if self.modern else {})}})
+        self.write({"id": number, "method": method, "params": {**params, **({"_meta": self.meta} if self.modern else {})}})
         return lambda: box.get(timeout=30)
 
     def ask(self, method, **params):
@@ -197,7 +198,11 @@ def leaks(bridge):
     assert token is None or token not in shown + bridge.errors.read().decode() + b"".join(bridge.lines).decode()
 
 
-def run(check, binary):
+def exa_searches(fake):
+    return lambda: fake.counts()["/exa/search"]
+
+
+def run(check, binary, given):
     """Returns the problems of the check itself and of `leaks`."""
     started, bridges, leaked = [], [], None
     with tempfile.TemporaryDirectory(dir="/tmp") as root, FakeProviders() as fake:
@@ -210,13 +215,13 @@ def run(check, binary):
             started.append(d)
             return d
 
-        def connect(d, modern=True):
-            bridges.append(Bridge(d, modern))
+        def connect(d, modern=True, capabilities=None):
+            bridges.append(Bridge(d, modern, capabilities))
             return bridges[-1]
 
         problem = None
         try:
-            check(new, connect, lambda: fake.counts()["/exa/search"])
+            check(new, connect, given(fake))
         except Exception:
             problem = traceback.format_exc()
         try:
@@ -232,10 +237,11 @@ def run(check, binary):
         return problem, leaked
 
 
-def main(binary, names):
-    checks = [c for c in CHECKS if not names or c.__name__ in names]
+def main(binary, names, checks=CHECKS, given=exa_searches):
+    """Each check also gets what `given` makes of the fake providers."""
+    checks = [c for c in checks if not names or c.__name__ in names]
     with ThreadPoolExecutor(4) as pool:
-        found = list(pool.map(lambda c: run(c, binary), checks))
+        found = list(pool.map(lambda c: run(c, binary, given), checks))
     results = [(c.__name__, problem) for c, (problem, _) in zip(checks, found)]
     results.append(("stdout_holds_only_replies_and_the_token_shows_nowhere", "".join(leaked for _, leaked in found if leaked)))
     for name, problem in results:

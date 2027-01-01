@@ -1,18 +1,16 @@
 namespace live_check
 
-priv fn provider_named(name: str) -> Option<core.ProviderId> {
-    match name {
-        "EXA_API_KEY" => .Some(.Exa),
-        "OCTEN_API_KEY" => .Some(.Octen),
-        "TAVILY_API_KEY" => .Some(.Tavily),
-        "BRAVE_API_KEY" => .Some(.Brave),
-        "YOU_API_KEY" => .Some(.You),
-        "JINA_API_KEY" => .Some(.Jina),
-        "SERPAPI_API_KEY" => .Some(.SerpApi),
-        "BRIGHTDATA_API_KEY" => .Some(.BrightData),
-        "FIRECRAWL_API_KEY" => .Some(.Firecrawl),
-        _ => .None,
+/// The account that a `.env` name holds the key of: `EXA_API_KEY` is exa-main and `EXA_2_API_KEY` is exa-2, as in scripts/import_keys.py.
+priv fn account_named(name: str) -> Option<core.Account> {
+    let .Ok(stem) = try std.text.strip_suffix(name, "_API_KEY") else { return .None }
+    let id = std.text.ascii_lower_str(stem).replace("_", "-")
+    let first = std.text.splitn(id, "-", 2)[0].clone()
+    let .Some(provider) = core.ProviderId.parse(first) else { return .None }
+    if id == first {
+        return .Some(core.Account.main(provider))
     }
+    let .Some(known) = core.Account.parse_id(id) else { return .None }
+    .Some(core.Account { id: known, provider })
 }
 
 priv fn unquoted(value: str) -> str {
@@ -25,8 +23,8 @@ priv fn unquoted(value: str) -> str {
 }
 
 /// Reads the `NAME_API_KEY=value` lines of a `.env` file. Other lines are skipped and never shown.
-fn read_keys(text: str) -> std.Map<core.ProviderId, core.ProviderConfig> {
-    let out: std.Map<core.ProviderId, core.ProviderConfig> = std.Map.new()
+fn read_keys(text: str) -> std.Map<str, core.ProviderConfig> {
+    let out: std.Map<str, core.ProviderConfig> = std.Map.new()
     for line in text.lines() {
         let trimmed = line.trim()
         let assignment = std.text.strip_prefix(trimmed, "export ") catch { std.NotFound => trimmed.clone() }
@@ -38,22 +36,20 @@ fn read_keys(text: str) -> std.Map<core.ProviderId, core.ProviderConfig> {
         if key.is_empty() {
             continue
         }
-        if provider_named(parts[0].trim()) is .Some(p) {
-            out.insert(p, core.ProviderConfig {
+        if account_named(parts[0].trim()) is .Some(a) {
+            out.insert(a.id.clone(), core.ProviderConfig {
                 key: std.Redacted.new(key),
-                zone: if p == .BrightData { "gateway_serp" } else { "" },
+                zone: if a.provider == .BrightData { "gateway_serp" } else { "" },
             })
         }
     }
     out
 }
 
-fn redact_all(text: str, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> str {
+fn redact_all(text: str, keys: std.Map<str, core.ProviderConfig>) -> str {
     let out = text.clone()
-    for p in core.ProviderId.all() {
-        if keys.get_view(p) is .Some(c) {
-            out = provider_kit.redact(out, c.key.expose())
-        }
+    for (_, c) in keys.entries() {
+        out = provider_kit.redact(out, c.key.expose())
     }
     out
 }

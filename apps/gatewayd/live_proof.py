@@ -56,7 +56,7 @@ class Inspector:
 
 
 def used(status):
-    return {(p["provider"], q["unit"]): q["used"] for p in status["providers"] for q in p["quota"]}
+    return {(p["provider"], p.get("account", f"{p['provider']}-main"), q["unit"]): q["used"] for p in status["providers"] for q in p["quota"]}
 
 
 class Spending:
@@ -80,14 +80,14 @@ class Spending:
     def write(self, operation):
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         with open(self.usage_file, "a") as file:
-            for (provider, unit), amount in self.added.items():
+            for (provider, account, unit), amount in self.added.items():
                 name, scale = UNITS[unit]
-                line = {"time": now, "provider": provider, "operation": operation, "unit": name,
+                line = {"time": now, "provider": provider, "account": account, "operation": operation, "unit": name,
                         "amount": amount / scale if scale > 1 else amount}
                 file.write(json.dumps(line) + "\n")
 
     def usd(self, prices):
-        return sum(amount / UNITS[unit][1] * prices[provider, UNITS[unit][0]] for (provider, unit), amount in self.added.items())
+        return sum(amount / UNITS[unit][1] * prices[account, UNITS[unit][0]] for (_, account, unit), amount in self.added.items())
 
 
 def same_money(a, b):
@@ -96,7 +96,7 @@ def same_money(a, b):
 
 def prove(daemon, folder, usage_file, fake):
     config = tomllib.loads((daemon.config / "gateway.toml").read_text())
-    prices = {(p, l["unit"]): l["usd_per_unit"] for p, block in config["providers"].items() for l in block["limits"]}
+    prices = {(name, l["unit"]): l["usd_per_unit"] for name, block in config["accounts"].items() for l in block["limits"]}
     client = Inspector(folder, daemon.port, daemon.token())
     spending = Spending(daemon, usage_file)
 
@@ -105,22 +105,22 @@ def prove(daemon, folder, usage_file, fake):
         assert len(tools) == 6, f"call {number} listed {len(tools)} tools"
         print(f"{number}. tools/list {' '.join(era)}: 6 tools")
 
-    ask = {"query": "Model Context Protocol specification", "num_results": 3}
+    ask = {"query": "Model Context Protocol specification", "num_results": 3, "details": True}
     with spending.of("search"):
         first, _ = client.call("web_search", ask)
-    print(f"3. web_search: {first['provider']}, {len(first['results'])} results, ${first['cost_usd']}, from_cache {first['from_cache']}")
-    assert 1 <= len(first["results"]) <= 3 and any(a["ok"] for a in first["attempts"]), "no usable search result"
-    assert first["cost_usd"] > 0 and not first["from_cache"], "the first search was free or came from the cache"
+    print(f"3. web_search: {first['provider']}, {len(first['results'])} results, ${first['cost_usd']}, from_cache {first.get('from_cache', False)}")
+    assert 1 <= len(first["results"]) <= 3 and any(a.get("ok") for a in first["attempts"]), "no usable search result"
+    assert first["cost_usd"] > 0 and not first.get("from_cache"), "the first search was free or came from the cache"
     assert same_money(spending.usd(prices), first["cost_usd"]), "the ledger and the reply name different costs for the search"
 
     with spending.of("search"):
         second, _ = client.call("web_search", ask)
-    print(f"4. the same search: {second['provider']}, ${second['cost_usd']}, from_cache {second['from_cache']}")
-    assert second["from_cache"] and not second["attempts"] and second["cost_usd"] == 0 and not spending.added, "the second search was paid for again"
+    print(f"4. the same search: {second['provider']}, ${second['cost_usd']}, from_cache {second.get('from_cache', False)}")
+    assert second.get("from_cache") and not second.get("attempts") and second["cost_usd"] == 0 and not spending.added, "the second search was paid for again"
 
     with spending.of("fetch"):
-        page, text = client.call("web_fetch", {"url": "https://example.com/"})
-    print(f"5. web_fetch: {page['provider']}, {page['total_chars']} characters, ${page['cost_usd']}, from_cache {page['from_cache']}")
+        page, text = client.call("web_fetch", {"url": "https://example.com/", "details": True})
+    print(f"5. web_fetch: {page['provider']}, {page['total_chars']} characters, ${page['cost_usd']}, from_cache {page.get('from_cache', False)}")
     assert text[0].startswith("<<<WEB_CONTENT id="), "the page text has no start marker"
     # The words "Example Domain" are only in the page's title.
     assert fake or "documentation examples" in text[0], f"not the text of example.com: {text[0][:300]!r}"

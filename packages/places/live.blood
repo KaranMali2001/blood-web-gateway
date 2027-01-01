@@ -1,0 +1,162 @@
+namespace places
+
+priv const RUNS_KEPT: u64 = 50
+/// Only keeps the nanoseconds inside an `i64`. The caller chooses the wait.
+priv const MAX_WAIT_MS: u64 = 3_600_000
+
+priv struct Waiter { ticket: u64, wake: std.sync.Shared<std.sync.Semaphore> }
+
+/// `waiters` holds exactly the tickets that wait in `line`. Each has its own semaphore, because Blood's is unfair.
+priv struct LiveState {
+    line: LineState,
+    waiters: Vec<Waiter>,
+    /// How long the last calls ran.
+    runs_ns: Vec<u64>,
+}
+
+priv enum Entry {
+    Now { ticket: u64 },
+    Wait { ticket: u64, wake: std.sync.Shared<std.sync.Semaphore> },
+    Stopped,
+}
+
+pub layer core.Places.Live(running: u32): core.Places needs { std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<LiveState>> = new_state(running)
+    defer end_state(move state)
+
+    fn enter(caller: str, line: core.Line, wait_ms: u64, cancel: Option<view core.Cancel>) -> core.Ticket fails { core.PlacesError } {
+        if is_cancelled(cancel) { fail core.PlacesError.Cancelled }
+        let number = enter_line(state, caller, line, wait_ms, cancel)?
+        core.Ticket.new(number, std.sys.Clock.now())
+    }
+    fn leave(move t: core.Ticket) {
+        let ran_ns = std.sys.Clock.now().saturating_sub(core.Ticket.end(move t))
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.runs_ns.len() >= RUNS_KEPT { let _ = s.runs_ns.try_remove(0) }
+            s.runs_ns.push(ran_ns)
+            let tickets = s.line.done()
+            s.wake(tickets)
+        }
+    }
+    fn set_running(n: u32) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let tickets = s.line.set_limit(n)
+            s.wake(tickets)
+        }
+    }
+    fn stop() {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.line.stop()
+            for w in s.waiters { std.sync.Shared.with(w.wake) { x => x.release(1) } }
+        }
+    }
+    fn retry_after_s() -> u32 { std.sync.Shared.with_mutex(state) { mut s => s.retry_after_s() } }
+    fn view() -> core.PlacesView { std.sync.Shared.with_mutex(state) { mut s => s.line.view() } }
+}
+
+priv fn enter_line(
+    state: std.sync.Shared<std.sync.Mutex<LiveState>>, caller: str, line: core.Line, wait_ms: u64, cancel: Option<view core.Cancel>,
+) -> u64 fails { core.PlacesError } {
+    let entry = std.sync.Shared.with_mutex(state) { mut s => s.ask(caller, line) }
+    match move entry {
+        .Now { ticket } => ticket,
+        .Stopped => fail core.PlacesError.Stopped,
+        .Wait { ticket, wake } => {
+            defer std.sync.Shared.release(move wake)
+            let limit = std.time.millis(std.num.min(wait_ms, MAX_WAIT_MS).to_i64())
+            let _ = match cancel {
+                .Some(c) => c.waking(wake) { take(wake, limit) },
+                .None => take(wake, limit),
+            }
+            let cancelled = is_cancelled(cancel)
+            let ended = std.sync.Shared.with_mutex(state) { mut s => try s.end_wait(ticket, cancelled) }
+            ended?
+            ticket
+        },
+    }
+}
+
+priv fn take(wake: std.sync.Shared<std.sync.Semaphore>, limit: std.time.Duration) -> bool {
+    std.sync.Shared.with(wake) { x => x.acquire_timeout(1, limit) }
+}
+
+priv fn is_cancelled(cancel: Option<view core.Cancel>) -> bool {
+    match cancel {
+        .Some(c) => c.is_cancelled(),
+        .None => false,
+    }
+}
+
+priv fn new_state(running: u32) -> std.sync.Shared<std.sync.Mutex<LiveState>> {
+    std.sync.Shared.new_mutex<LiveState>(LiveState { line: LineState.of(running), waiters: [], runs_ns: [] })
+}
+
+priv fn end_state(move state: std.sync.Shared<std.sync.Mutex<LiveState>>) {
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let LiveState { line: _, waiters, runs_ns: _ } = move s
+        std.Vec.drain_with(move waiters) { move w => end_waiter(move w) }
+    }
+}
+
+priv fn end_waiter(move w: Waiter) {
+    let Waiter { ticket: _, wake } = move w
+    std.sync.Shared.release(move wake)
+}
+
+priv fn LiveState.ask(mut s: LiveState, caller: str, line: core.Line) -> Entry {
+    match s.line.ask(caller, line) {
+        .Now(ticket) => .Now { ticket },
+        .Stopped => .Stopped,
+        .Wait(ticket) => {
+            let wake = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+            s.waiters.push(Waiter { ticket, wake: wake.share() })
+            .Wait { ticket, wake: move wake }
+        },
+    }
+}
+
+/// Why the wait ended is read from the line, never from the semaphore: a permit doesn't say who gave it.
+priv fn LiveState.end_wait(mut s: LiveState, ticket: u64, cancelled: bool) fails { core.PlacesError } {
+    if s.line.give_up(ticket) {
+        s.forget(ticket)
+        if s.line.stopped { fail core.PlacesError.Stopped }
+        if cancelled { fail core.PlacesError.Cancelled }
+        fail core.PlacesError.TimedOut { retry_after_s: s.retry_after_s() }
+    }
+    if cancelled {
+        let tickets = s.line.done()
+        s.wake(tickets)
+        fail core.PlacesError.Cancelled
+    }
+}
+
+priv fn LiveState.wake(mut s: LiveState, tickets: Vec<u64>) {
+    for ticket in tickets {
+        let waiter = s.take_waiter(ticket)
+        if move waiter is .Some(w) {
+            std.sync.Shared.with(w.wake) { x => x.release(1) }
+            end_waiter(move w)
+        }
+    }
+}
+
+priv fn LiveState.forget(mut s: LiveState, ticket: u64) {
+    let waiter = s.take_waiter(ticket)
+    if move waiter is .Some(w) { end_waiter(move w) }
+}
+
+priv fn LiveState.take_waiter(mut s: LiveState, ticket: u64) -> Option<Waiter> {
+    let .Some(i) = s.waiters.find_index() { w => w.ticket == ticket } else { return .None }
+    s.waiters.try_remove(i)
+}
+
+/// Until all waiting calls had their turn, by the average of the last calls.
+priv fn LiveState.retry_after_s(s: LiveState) -> u32 {
+    let view = s.line.view()
+    let waiting = view.waiting_quick.to_u64() + view.waiting_slow.to_u64()
+    let total_ns: u64 = 0
+    for ns in s.runs_ns { total_ns = total_ns.saturating_add(ns) }
+    let divisor = std.num.max(s.runs_ns.len(), 1).saturating_mul(view.limit.to_u64()).saturating_mul(1_000_000_000)
+    let seconds = waiting.saturating_mul(total_ns).saturating_add(divisor - 1) / divisor
+    std.num.min(std.num.max(seconds, 2), 30).to_u32()
+}

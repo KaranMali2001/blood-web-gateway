@@ -2,6 +2,7 @@ namespace jobs
 
 priv const SPARE_PAGES: u64 = 3
 priv const MAX_OTHER: u64 = 10
+priv const INTERRUPTED: str = "interrupted by a restart; it was not repeated, because it may have been paid"
 
 @derive(std.Eq, std.Show, std.Json)
 priv struct SearchStep {
@@ -63,20 +64,15 @@ priv fn merge_hits(searches: Vec<SearchStep>) -> Vec<Candidate> {
     let places: std.Map<str, u64> = std.Map.new()
     for q in 0..searches.len() {
         for h in searches[q].hits {
-            let found: Vec<FoundBy> = [FoundBy { query_id: q + 1, provider: h.provider.name(), rank: h.rank }]
-            for s in h.also {
-                found.push(FoundBy { query_id: q + 1, provider: s.provider.name(), rank: s.rank })
-            }
+            let found = FoundBy { query_id: q + 1, provider: h.provider.name(), rank: h.rank }
             let key = core.clean_url(h.url)
             if places.lookup(key) is .Some(i) {
-                for f in found {
-                    all[i].found_by.push(f.clone())
-                }
+                all[i].found_by.push(found)
             } else {
                 places.insert(key, all.len())
                 all.push(Candidate {
                     url: h.url.clone(), title: h.title.clone(), snippet: h.snippet.clone(),
-                    published_at: h.published_at.clone(), found_by: found,
+                    published_at: h.published_at.clone(), found_by: [found],
                 })
             }
         }
@@ -116,7 +112,17 @@ priv fn pick_pages(searches: Vec<SearchStep>, max_pages: u64) -> PickStep needs 
     }
 }
 
-priv fn search_once(ctx: Ctx, query: str, choice: core.Choice) -> SearchStep needs { core.Router } {
+priv fn start_of(step: str) -> str { "start:$step" }
+
+/// The call may have been sent, so it may have been paid.
+priv fn may_be_sent(ctx: Ctx, step: str) -> bool {
+    let start = start_of(step)
+    if !ctx.steps.any({ s => s.name == start }) { return false }
+    if saved<StartStep>(ctx, start) is .Some(s) { !s.not_sent } else { true }
+}
+
+priv fn search_once(ctx: Ctx, step: str, query: str, choice: SavedChoice) -> SearchStep needs { core.Router, core.Store, std.sys.Clock } fails { Left } {
+    save(ctx, start_of(step), std.json.encode(StartStep {}))?
     match try core.Router.search(core.SearchRequest { query: query.clone(), num_results: 10 }, choice_for(ctx, choice)) {
         .Ok(a) => SearchStep {
             query: query.clone(),
@@ -125,17 +131,22 @@ priv fn search_once(ctx: Ctx, query: str, choice: core.Choice) -> SearchStep nee
             attempts: a.attempts.clone(),
             cost_micro_usd: attempts_cost(a.attempts),
         },
-        .Err(e) => SearchStep {
-            query: query.clone(),
-            attempts: attempts_of(e),
-            cost_micro_usd: attempts_cost(attempts_of(e)),
-            error: .Some(error_text(e)),
+        .Err(e) => {
+            leave_if_unsent(ctx, start_of(step), e)?
+            SearchStep {
+                query: query.clone(),
+                attempts: attempts_of(e),
+                cost_micro_usd: attempts_cost(attempts_of(e)),
+                error: .Some(error_text(e)),
+            }
         },
     }
 }
 
-priv fn read_page(ctx: Ctx, candidate: u64, c: Candidate, wanted: Vec<str>) -> PageStep needs { core.Router } {
-    let choice = choice_for(ctx, core.Choice {})
+priv fn read_page(ctx: Ctx, step: str, job: SavedChoice, candidate: u64, c: Candidate, wanted: Vec<str>) -> PageStep needs { core.Router, core.Store, std.sys.Clock } fails { Left } {
+    save(ctx, start_of(step), std.json.encode(StartStep {}))?
+    // The level and the account were chosen for the searches.
+    let choice = choice_for(ctx, SavedChoice { level: "normal", only_account: .None, ..job.clone() })
     match try core.Router.fetch(core.FetchRequest { url: c.url.clone(), format: .Markdown }, choice) {
         .Ok(a) => PageStep {
             candidate,
@@ -151,12 +162,15 @@ priv fn read_page(ctx: Ctx, candidate: u64, c: Candidate, wanted: Vec<str>) -> P
             cost_exact: attempts_exact(a.attempts),
             error: if a.value.text.trim().is_empty() { .Some("the page has no text") } else { .None },
         },
-        .Err(e) => PageStep {
-            candidate,
-            url: c.url.clone(),
-            cost_micro_usd: attempts_cost(attempts_of(e)),
-            cost_exact: attempts_exact(attempts_of(e)),
-            error: .Some(error_text(e)),
+        .Err(e) => {
+            leave_if_unsent(ctx, start_of(step), e)?
+            PageStep {
+                candidate,
+                url: c.url.clone(),
+                cost_micro_usd: attempts_cost(attempts_of(e)),
+                cost_exact: attempts_exact(attempts_of(e)),
+                error: .Some(error_text(e)),
+            }
         },
     }
 }
@@ -172,7 +186,7 @@ priv fn text_or(a: Option<str>, b: Option<str>) -> Option<str> {
     .None
 }
 
-priv fn evidence(ctx: Ctx, req: core.ResearchRequest, searches: Vec<SearchStep>, pick: PickStep, pages: Vec<PageStep>, limit: Option<Limit>) -> EvidencePack {
+priv fn evidence(ctx: Ctx, req: ResearchInput, searches: Vec<SearchStep>, pick: PickStep, pages: Vec<PageStep>, limit: Option<Limit>) -> EvidencePack {
     let pack = EvidencePack {
         kind: "research", question: req.question.clone(), queries: [], sources: [], other_results: [], failed_pages: [],
         skipped_urls: pick.skipped_urls, limit_reached: limit_name(limit),
@@ -214,7 +228,7 @@ priv fn evidence(ctx: Ctx, req: core.ResearchRequest, searches: Vec<SearchStep>,
     pack
 }
 
-priv fn research(mut ctx: Ctx, req: core.ResearchRequest) -> Outcome
+priv fn research(mut ctx: Ctx, req: ResearchInput) -> Outcome
     needs { core.Router, core.Store, core.UrlGuard, std.sys.Clock } fails { Left }
 {
     ctx.max_cost = req.choice.max_cost_micro_usd
@@ -231,16 +245,15 @@ priv fn research(mut ctx: Ctx, req: core.ResearchRequest) -> Outcome
     for i in 0..queries.len() {
         let name = "search:$i"
         let step = saved<SearchStep>(ctx, name)
+        if step is .None && may_be_sent(ctx, name) {
+            step = .Some(SearchStep { query: queries[i].clone(), error: .Some(INTERRUPTED.clone()) })
+        }
         if step is .None {
             limit = check(ctx, true)?
             if limit.is_some() {
                 break
             }
-            let fresh = search_once(ctx, queries[i], req.choice)
-            // A stop also ends the fallback after an empty answer.
-            if fresh.error.is_some() || fresh.hits.is_empty() {
-                leave_if_stopped(ctx)?
-            }
+            let fresh = search_once(ctx, name, queries[i], req.choice)?
             ctx.spent = ctx.spent.saturating_add(fresh.cost_micro_usd)
             save(ctx, name, std.json.encode(fresh))?
             step = .Some(fresh)
@@ -277,15 +290,15 @@ priv fn research(mut ctx: Ctx, req: core.ResearchRequest) -> Outcome
         }
         let name = "page:$i"
         let step = saved<PageStep>(ctx, name)
+        if step is .None && may_be_sent(ctx, name) {
+            step = .Some(PageStep { candidate: i, url: pick.candidates[i].url.clone(), error: .Some(INTERRUPTED.clone()) })
+        }
         if step is .None {
             limit = check(ctx, true)?
             if limit.is_some() {
                 break
             }
-            let fresh = read_page(ctx, i, pick.candidates[i], wanted)
-            if fresh.error.is_some() {
-                leave_if_stopped(ctx)?
-            }
+            let fresh = read_page(ctx, name, req.choice, i, pick.candidates[i], wanted)?
             ctx.spent = ctx.spent.saturating_add(fresh.cost_micro_usd)
             save(ctx, name, std.json.encode(fresh))?
             step = .Some(fresh)

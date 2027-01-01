@@ -1,6 +1,7 @@
 namespace core
 
 priv struct Row {
+    account: str,
     provider: ProviderId,
     estimate: Vec<Usage>,
     charged: Vec<Usage>,
@@ -17,13 +18,14 @@ priv struct Row {
 pub struct MemoryState {
     priv limits: Vec<Limit> = [],
     priv rows: Vec<Row> = [],
-    priv official: Vec<(ProviderId, OfficialQuota, i64)> = [],
-    priv states: std.Map<(ProviderId, Operation), ProviderState> = std.Map.new(),
+    priv official: Vec<(str, OfficialQuota, i64)> = [],
+    priv states: std.Map<(str, Operation), ProviderState> = std.Map.new(),
     priv cache: std.Map<str, CacheEntry> = std.Map.new(),
     priv jobs: Vec<Job> = [],
     priv leases: std.Map<str, i64> = std.Map.new(),
     priv steps: std.Map<str, Vec<JobStep>> = std.Map.new(),
     priv idempotency: std.Map<str, str> = std.Map.new(),
+    priv settings: std.Map<str, str> = std.Map.new(),
     priv imported: Vec<str> = [],
     priv lookups: std.Map<(i64, Operation), (u64, u64)> = std.Map.new(),
 }
@@ -100,10 +102,10 @@ priv fn guessed(estimate: Vec<Usage>) -> Vec<Usage> {
     [Usage { exact: false, ..u } for u in estimate]
 }
 
-priv fn used_since(s: MemoryState, p: ProviderId, unit: Unit, since_ms: i64) -> u64 {
+priv fn used_since(s: MemoryState, account: str, unit: Unit, since_ms: i64) -> u64 {
     let sum: u64 = 0
     for r in s.rows {
-        if r.provider == p && r.at_ms >= since_ms {
+        if r.account == account && r.at_ms >= since_ms {
             sum = sum.saturating_add(amount_of(if r.open { r.estimate } else { r.charged }, unit))
         }
     }
@@ -111,10 +113,10 @@ priv fn used_since(s: MemoryState, p: ProviderId, unit: Unit, since_ms: i64) -> 
 }
 
 /// Calls still open, or closed after the provider's number was read, which it may not include yet.
-priv fn used_after_reading(s: MemoryState, p: ProviderId, unit: Unit, read_at_ms: i64) -> u64 {
+priv fn used_after_reading(s: MemoryState, account: str, unit: Unit, read_at_ms: i64) -> u64 {
     let sum: u64 = 0
     for r in s.rows {
-        if r.provider == p && (r.open || r.closed_at_ms >= read_at_ms) {
+        if r.account == account && (r.open || r.closed_at_ms >= read_at_ms) {
             sum = sum.saturating_add(amount_of(if r.open { r.estimate } else { r.charged }, unit))
         }
     }
@@ -122,25 +124,13 @@ priv fn used_after_reading(s: MemoryState, p: ProviderId, unit: Unit, read_at_ms
 }
 
 priv fn view_of(s: MemoryState, l: Limit, now_ms: i64) -> QuotaView {
-    let start = l.reset.period_start_ms(now_ms)
-    let used = used_since(s, l.provider, l.unit, start)
-    let available = l.cap.saturating_sub(used)
-    if l.reset is .Once { at_ms } {
-        if at_ms > 0 && at_ms <= now_ms {
-            available = 0
-        }
-    }
-    let out = QuotaView { provider: l.provider, unit: l.unit, cap: l.cap, used, available }
+    let reading: Option<Reading> = .None
     for o in s.official {
-        let current = o.2 >= start && (o.1.resets_at_ms ?? std.i64.MAX) > now_ms
-        if o.0 == l.provider && o.1.unit == l.unit && current {
-            let left = o.1.remaining.saturating_sub(used_after_reading(s, l.provider, l.unit, o.2))
-            out.available = std.num.min(available, left)
-            out.official_remaining = .Some(o.1.remaining)
-            out.official_read_at_ms = .Some(o.2)
+        if o.0 == l.account && o.1.unit == l.unit {
+            reading = .Some(Reading { quota: o.1, read_at_ms: o.2, spent_since: used_after_reading(s, l.account, l.unit, o.2) })
         }
     }
-    out
+    QuotaView.of(l, used_since(s, l.account, l.unit, l.reset.period_start_ms(now_ms)), reading, now_ms)
 }
 
 priv fn job_index(s: MemoryState, id: str) -> u64 fails { StoreError } {
@@ -166,12 +156,12 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
     fn set_limits(limits: Vec<Limit>) fails { StoreError } {
         std.sync.Shared.with_mutex(state) { mut s => s.limits = limits.clone() }
     }
-    fn import_opening(source: str, provider: ProviderId, usage: Vec<Usage>, now_ms: i64) fails { StoreError } {
+    fn import_opening(source: str, a: Account, usage: Vec<Usage>, now_ms: i64) fails { StoreError } {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let id = "$source/${provider.name()}"
+            let id = "$source/${a.id}"
             if !s.imported.contains(id) {
                 s.imported.push(id)
-                s.rows.push(Row { provider, estimate: [], charged: usage.clone(), open: false, at_ms: now_ms, closed_at_ms: now_ms })
+                s.rows.push(Row { account: a.id.clone(), provider: a.provider, estimate: [], charged: usage.clone(), open: false, at_ms: now_ms, closed_at_ms: now_ms })
             }
         }
     }
@@ -191,12 +181,13 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
         std.sync.Shared.with_mutex(state) { mut s =>
             let known = false
             for l in s.limits {
-                if l.provider == r.provider {
+                if l.account == r.account {
                     known = true
                     if !r.estimate.is_empty() && !r.estimate.any({ u => u.unit == l.unit }) {
                         fail StoreError.NoLimit { provider: r.provider }
                     }
-                    if view_of(s, l, now_ms).available < amount_of(r.estimate, l.unit) {
+                    let kept: u64 = if r.operation == .Search || r.operation == .Fetch { l.keep_for_crawl } else { 0 }
+                    if view_of(s, l, now_ms).available.saturating_sub(kept) < amount_of(r.estimate, l.unit) {
                         fail StoreError.LimitReached { provider: r.provider, unit: l.unit }
                     }
                 }
@@ -204,7 +195,7 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
             if !known {
                 fail StoreError.NoLimit { provider: r.provider }
             }
-            s.rows.push(Row { provider: r.provider, estimate: r.estimate.clone(), charged: [], open: true, at_ms: now_ms, job_id: r.job_id.clone(), operation: .Some(r.operation), fallback_reason: r.fallback_reason.clone() })
+            s.rows.push(Row { account: r.account.clone(), provider: r.provider, estimate: r.estimate.clone(), charged: [], open: true, at_ms: now_ms, job_id: r.job_id.clone(), operation: .Some(r.operation), fallback_reason: r.fallback_reason.clone() })
             s.rows.len()
         }
     }
@@ -226,15 +217,15 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
             }
         }
     }
-    fn record_official(p: ProviderId, q: OfficialQuota, now_ms: i64) fails { StoreError } {
+    fn record_official(account: str, q: OfficialQuota, now_ms: i64) fails { StoreError } {
         std.sync.Shared.with_mutex(state) { mut s =>
-            let kept: Vec<(ProviderId, OfficialQuota, i64)> = []
+            let kept: Vec<(str, OfficialQuota, i64)> = []
             for o in s.official {
-                if !(o.0 == p && o.1.unit == q.unit) {
-                    kept.push(o)
+                if !(o.0 == account && o.1.unit == q.unit) {
+                    kept.push(o.clone())
                 }
             }
-            kept.push((p, q, now_ms))
+            kept.push((account.clone(), q, now_ms))
             s.official = move kept
         }
     }
@@ -247,11 +238,17 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
             out
         }
     }
-    fn provider_state(p: ProviderId, op: Operation) -> ProviderState fails { StoreError } {
-        std.sync.Shared.with_mutex(state) { mut s => s.states.lookup((p, op)) ?? ProviderState {} }
+    fn provider_state(account: str, op: Operation) -> ProviderState fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.states.lookup((account.clone(), op)) ?? ProviderState {} }
     }
-    fn set_provider_state(p: ProviderId, op: Operation, st: ProviderState) fails { StoreError } {
-        std.sync.Shared.with_mutex(state) { mut s => s.states.insert((p, op), st) }
+    fn set_provider_state(account: str, op: Operation, st: ProviderState) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.states.insert((account.clone(), op), st) }
+    }
+    fn setting(key: str) -> Option<str> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.settings.lookup(key) }
+    }
+    fn set_setting(key: str, value: str, _now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.settings.insert(key.clone(), value.clone()) }
     }
     fn cache_get(key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<CacheEntry> fails { StoreError } {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -267,6 +264,14 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
     }
     fn cache_put(e: CacheEntry) fails { StoreError } {
         std.sync.Shared.with_mutex(state) { mut s => s.cache.insert(e.key.clone(), e.clone()) }
+    }
+    fn cache_put_from_search(pages: Vec<CacheEntry>) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for e in pages {
+                let read = s.cache.lookup(e.key).map({ move old => !old.from_search && old.expires_at_ms > e.stored_at_ms }) ?? false
+                if !read { s.cache.insert(e.key.clone(), CacheEntry { from_search: true, ..e.clone() }) }
+            }
+        }
     }
     fn cache_clear(filter: CacheFilter) -> u64 fails { StoreError } {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -357,7 +362,7 @@ pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Sto
             for r in s.rows {
                 if r.job_id == .Some(id.clone()) {
                     for u in if r.open { guessed(r.estimate) } else { r.charged.clone() } {
-                        cost.add(s.limits, r.provider, u)
+                        cost.add(s.limits, r.account, u)
                     }
                 }
             }
@@ -408,7 +413,7 @@ priv fn dashboard_of(s: MemoryState, q: DashboardQuery) -> Dashboard {
     for l in s.limits {
         d.quota.push(view_of(s, l, q.now_ms))
     }
-    s.states.for_each { key, state => d.states.push((key.0, key.1, state)) }
+    s.states.for_each { key, state => d.states.push((key.0.clone(), key.1, state)) }
     for n in 0..s.rows.len() {
         let r = s.rows[s.rows.len() - 1 - n]
         // A released call without an error was never sent.
@@ -416,17 +421,17 @@ priv fn dashboard_of(s: MemoryState, q: DashboardQuery) -> Dashboard {
         let result = r.result()
         if q.day_of(r.at_ms) is .Some(day) {
             if r.operation is .Some(_) {
-                d.add_calls(q, day, r.provider, 1, if result is .Failed { .. } | .CutOff { 1 } else { 0 })
+                d.add_calls(q, day, Account { id: r.account.clone(), provider: r.provider }, 1, if result is .Failed { .. } | .CutOff { 1 } else { 0 })
             }
             for u in r.usage() {
-                d.add_cost(q, s.limits, day, r.provider, r.operation is .None, u)
+                d.add_cost(q, s.limits, day, Account { id: r.account.clone(), provider: r.provider }, r.operation is .None, u)
             }
         }
         if r.operation is .Some(operation) && d.recent.len() < DASHBOARD_CALLS {
             let cost = JobCost {}
-            for u in r.usage() { cost.add(s.limits, r.provider, u) }
+            for u in r.usage() { cost.add(s.limits, r.account, u) }
             d.recent.push(RecentCall {
-                at_ms: r.at_ms, provider: r.provider, operation, latency_ms: if r.open || result is .CutOff { .None } else { .Some(r.note.latency_ms) },
+                at_ms: r.at_ms, account: r.account.clone(), provider: r.provider, operation, latency_ms: if r.open || result is .CutOff { .None } else { .Some(r.note.latency_ms) },
                 cost, result, fallback_reason: r.fallback_reason.clone(), in_job: r.job_id.is_some(),
             })
         }
@@ -439,7 +444,7 @@ priv fn dashboard_of(s: MemoryState, q: DashboardQuery) -> Dashboard {
             let cost = JobCost {}
             for r in s.rows {
                 if r.job_id == .Some(job.id.clone()) {
-                    for u in r.usage() { cost.add(s.limits, r.provider, u) }
+                    for u in r.usage() { cost.add(s.limits, r.account, u) }
                 }
             }
             d.jobs.push(RecentJob {

@@ -1,0 +1,41 @@
+namespace core
+
+test "a cancel from another thread wakes a waiting call, and one that came first is not lost" {
+    let cancel = Cancel.new()
+    defer Cancel.release(move cancel)
+    let (ready, wake) = (empty(), empty())
+    defer std.sync.Shared.release(move ready)
+    defer std.sync.Shared.release(move wake)
+    let choice = Choice { cancel: .Some(cancel) }
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let task = fork {
+                assert take(ready)
+                cancel.cancel()
+                cancel.cancel()
+            }
+            assert woken(choice, ready, wake)
+            task.join_ok()
+        }
+    }
+    assert cancel.is_cancelled()
+    assert woken(choice, ready, wake)
+    assert !std.sync.Shared.with(wake) { w => w.try_acquire_one() }
+}
+
+priv fn empty() -> std.sync.Shared<std.sync.Semaphore> {
+    std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+}
+
+/// True when a permit came in time.
+priv fn take(s: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with(s) { x => x.acquire_timeout(1, std.time.seconds(10)) }
+}
+
+priv fn woken(choice: Choice, ready: std.sync.Shared<std.sync.Semaphore>, wake: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    let .Some(c) = choice.cancel else { return false }
+    c.waking(wake) {
+        std.sync.Shared.with(ready) { x => x.release(1) }
+        take(wake)
+    }
+}

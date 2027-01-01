@@ -1,0 +1,513 @@
+namespace router
+
+/// What `Providers.Steady` does for one account, and what it saw.
+priv struct Gauge {
+    now: u32 = 0,
+    most: u32 = 0,
+    starts: Vec<u64> = [],
+}
+
+priv struct Steady {
+    takes_ms: i64 = 0,
+    /// Accounts whose calls time out.
+    dead: Vec<str> = [],
+    seen: std.Map<str, Gauge> = std.Map.new(),
+}
+
+/// Answers every search after `takes_ms`, and measures how each account is used.
+pub layer core.Providers.Steady(steady: std.sync.Shared<std.sync.Mutex<Steady>>): core.Providers needs { core.Providers, std.sys.Clock } {
+    fn search(a: core.Account, _req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        let now_ns = std.sys.Clock.now()
+        let (takes_ms, dead) = std.sync.Shared.with_mutex(steady) { mut s =>
+            let g = s.seen.remove(a.id) ?? Gauge {}
+            g.now += 1
+            g.most = std.num.max(g.most, g.now)
+            g.starts.push(now_ns)
+            s.seen.insert(a.id.clone(), move g)
+            (s.takes_ms, s.dead.contains(a.id))
+        }
+        std.sys.Clock.sleep(std.time.millis(takes_ms))
+        std.sync.Shared.with_mutex(steady) { mut s =>
+            let g = s.seen.remove(a.id) ?? Gauge {}
+            g.now -= 1
+            s.seen.insert(a.id.clone(), move g)
+        }
+        if dead { fail core.fail_with(.Timeout) }
+        core.Reply { value: [core.fake_hit(a.provider, "https://a.com", 1)] }
+    }
+    ..
+}
+
+priv fn steady(takes_ms: i64) -> std.sync.Shared<std.sync.Mutex<Steady>> {
+    std.sync.Shared.new_mutex<Steady>(Steady { takes_ms })
+}
+
+priv fn starts(s: std.sync.Shared<std.sync.Mutex<Steady>>, account: str) -> Vec<u64> {
+    std.sync.Shared.with_mutex(s) { mut x => if x.seen.get_view(account) is .Some(g) { g.starts.clone() } else { [] } }
+}
+
+priv fn limited(account: str, p: core.ProviderId, cap: u64, keep_for_crawl: u64 = 0) -> core.Limit {
+    core.Limit { account: account.clone(), provider: p, unit: .Request, cap, reset: .MonthStart, nano_usd_per_unit: 0, keep_for_crawl }
+}
+
+priv fn reading(account: str, left: u64) -> core.QuotaRecord {
+    core.QuotaRecord {
+        account: account.clone(), unit: .Request, left, limit: 1_000, usd_left_micro: 0, renews_at_ms: .None, ends_at_ms: .None,
+        source: .Counted, read_at_ms: .None,
+    }
+}
+
+priv fn normal_five() -> core.Level {
+    shared("normal", [("you-main", 55), ("octen-main", 25), ("keenable-main", 10), ("brave-main", 5), ("tavily-main", 5)], [])
+}
+
+priv fn occupy(r: Rig, account: str, n: u32) {
+    std.sync.Shared.with_mutex(r.state) { mut s => s.running.insert(account.clone(), n) }
+}
+
+test "fifty_searches_at_once_are_all_answered_within_every_limit" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [normal_five()]
+    let most: Vec<(core.ProviderId, u32, Option<u32>)> = [(.You, 4, .None), (.Octen, 4, .Some(10)), (.Keenable, 8, .Some(5)), (.Brave, 4, .None), (.Tavily, 4, .None)]
+    for (p, parallel, rate) in most {
+        set_caps(r, p) { mut c =>
+            c.search.max_parallel = parallel
+            c.search.per_second = rate
+        }
+    }
+    let seen = steady(50)
+    defer std.sync.Shared.release_mutex(move seen)
+    let answered = std.sync.Atomic.new<u64>(0)
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        set_cap(1_000)?
+        std.tasks.parallel_for(50) { i =>
+            if (try core.Router.search(ask("$i"), core.Choice { caller: "caller ${i % 5}" })) is .Ok(_) {
+                let _ = answered.fetch_add(1, .SeqCst)
+            }
+        }
+    }
+    assert answered.load(.SeqCst) == 50
+    std.sync.Shared.with_mutex(seen) { mut s =>
+        let total: u64 = 0
+        for (p, parallel, rate) in most {
+            let .Some(g) = s.seen.get_view(core.Account.main(p).id) else { continue }
+            total += g.starts.len()
+            assert g.most <= parallel
+            if rate is .Some(max) {
+                for t in g.starts {
+                    // A little under a second, because the provider's clock is read a moment after the router's.
+                    assert g.starts.count({ x => x >= t && x < t + 900_000_000 }) <= max.to_u64()
+                }
+            }
+        }
+        assert total == 50
+    }
+}
+
+test "two_hundred_searches_follow_the_shares" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [normal_five()]
+    let seen = steady(0)
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for i in 0..200 {
+            let _ = core.Router.search(ask("$i"), core.Choice {})?
+        }
+    }
+    assert [starts(seen, id).len() for id in ["you-main", "octen-main", "keenable-main", "brave-main", "tavily-main"]] == [110, 50, 20, 10, 10]
+}
+
+test "a_full_account_is_passed_over_at_once_and_picked_again_when_it_has_room" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [shared("normal", [("you-main", 90), ("octen-main", 10)], [])]
+    let seen = steady(0)
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        occupy(r, "you-main", 4)
+        let before = std.sys.Clock.Test.reading()
+        assert core.Router.search(ask("one"), core.Choice {})?.account == "octen-main"
+        assert std.sys.Clock.Test.reading() == before
+        occupy(r, "octen-main", 4)
+        let failed = try core.Router.search(ask("two"), core.Choice {})
+        assert failed == .Err(core.GatewayError.AllFailed { attempts: [], skipped: ["you: too many calls running", "octen: too many calls running"] })
+        assert std.sys.Clock.Test.reading() - before <= 45_000_000_000
+        occupy(r, "you-main", 0)
+        occupy(r, "octen-main", 0)
+        assert core.Router.search(ask("three"), core.Choice {})?.account == "you-main"
+    }
+}
+
+test "a_backup_answers_when_the_only_member_stays_full" {
+    let r = rig()
+    defer drop_rig(move r)
+    set_caps(r, .Firecrawl) { mut c => c.crawl.per_minute = .Some(2) }
+    let wanted = core.CrawlRequest { url: "https://a.com", max_pages: 1 }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for account in ["firecrawl-main", "firecrawl-main", "tavily-main"] {
+            assert core.Router.crawl_start(wanted, core.Choice {})?.account == account
+        }
+    }
+}
+
+test "two_accounts_of_one_provider_have_their_own_slots_and_rests" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.accounts.push(core.Account { id: "exa-2", provider: .Exa })
+    r.cfg.levels = [shared("normal", [("exa-main", 1)], [.Account(core.Member { account: "exa-2", share: 1 })])]
+    on_search(r, .Exa, [.Err(core.fail_with(.RateLimited)), hit(.Exa), hit(.Exa), hit(.Exa), hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        core.Store.set_limits([limited("exa-main", .Exa, 100), limited("exa-2", .Exa, 100)])?
+        assert core.Router.search(ask("one"), core.Choice {})?.account == "exa-2"
+        std.sys.Clock.Test.advance(std.time.millis(4_900))
+        assert core.Router.search(ask("two"), core.Choice {})?.account == "exa-2"
+        std.sys.Clock.Test.advance(std.time.millis(100))
+        assert core.Router.search(ask("three"), core.Choice {})?.account == "exa-main"
+        occupy(r, "exa-main", 4)
+        assert core.Router.search(ask("four"), core.Choice {})?.account == "exa-2"
+        occupy(r, "exa-main", 0)
+    }
+}
+
+test "premium_without_quota_is_answered_and_saved_as_normal" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [shared("normal", [("octen-main", 1)], []), shared("premium", [("parallel-main", 65), ("exa-main", 35)], [.Level("normal")])]
+    on_search(r, .Octen, [hit(.Octen), hit(.Octen)])
+    on_search(r, .Parallel, [hit(.Parallel)])
+    let premium = core.Choice { level: "premium" }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        refresh(r.cfg, r.state, [reading("parallel-main", 0), reading("exa-main", 0)], JAN_1_2027_MS)
+        let fell = core.Router.search(ask("q"), premium)?
+        assert fell.level == "normal" && fell.fallback_used && fell.skipped == ["parallel: no quota left", "exa: no quota left"]
+        assert core.Router.search(ask("q"), core.Choice {})?.from_cache
+        refresh(r.cfg, r.state, [reading("parallel-main", 1), reading("exa-main", 0)], JAN_1_2027_MS)
+        let real = core.Router.search(ask("q"), premium)?
+        assert !real.from_cache && real.level == "premium"
+        assert core.Router.search(ask("q"), premium)?.from_cache
+        let _ = core.Router.search(ask("new"), premium)?
+        assert calls(r) == "search octen, search parallel, search octen"
+    }
+}
+
+test "a_normal_search_may_use_a_saved_premium_answer" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [shared("normal", [("octen-main", 1)], []), shared("premium", [("exa-main", 1)], [])]
+    on_search(r, .Exa, [hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let _ = core.Router.search(ask("q"), core.Choice { level: "premium" })?
+        let saved = core.Router.search(ask("q"), core.Choice {})?
+        assert saved.from_cache && saved.level == "premium"
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert core.Router.search(core.SearchRequest { max_age_s: .Some(59), ..ask("q") }, core.Choice {})?.cache == .Expired
+    }
+}
+
+test "when_all_fail_each_account_is_named_with_its_reason_within_the_time_of_the_call" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [normal_five()]
+    let seen = steady(15_000)
+    defer std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.with_mutex(seen) { mut s => s.dead = [core.Account.main(p).id.clone() for p in core.ProviderId.all()] }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let before = std.sys.Clock.Test.reading()
+        let failed = try core.Router.search(ask("a secret question"), core.Choice { trace_id: "t1" })
+        let .Err(.AllFailed { attempts, skipped }) = failed else { fail core.GatewayError.Cancelled }
+        assert [a.provider for a in attempts] == [.You, .Octen, .Keenable]
+        assert attempts.all({ a => a.error == .Some(.Timeout) })
+        assert skipped == ["brave: no time left", "tavily: no time left"]
+        assert std.sys.Clock.Test.reading() - before <= 45_000_000_000
+    }
+    std.sync.Shared.with_mutex(r.kept) { mut k =>
+        assert k.attempts.len() == 5 && k.attempts.all({ a => a.trace_id == "t1" && a.span_id.len() == 16 })
+        assert !"${k.attempts}".contains("secret")
+    }
+}
+
+test "the_last_credit_goes_to_one_of_twenty_calls_and_the_others_go_on" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [shared("normal", [("exa-main", 1)], [.Account(core.Member { account: "octen-main", share: 1 })])]
+    for p in [core.ProviderId.Exa, .Octen] {
+        set_caps(r, p) { mut c => c.search.max_parallel = 20 }
+    }
+    let seen = steady(20)
+    defer std.sync.Shared.release_mutex(move seen)
+    let answered = std.sync.Atomic.new<u64>(0)
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        core.Store.set_limits([limited("exa-main", .Exa, 1), limited("octen-main", .Octen, 100)])?
+        std.tasks.parallel_for(20) { i =>
+            if (try core.Router.search(ask("$i"), core.Choice {})) is .Ok(_) { let _ = answered.fetch_add(1, .SeqCst) }
+        }
+    }
+    assert answered.load(.SeqCst) == 20
+    assert starts(seen, "exa-main").len() == 1 && starts(seen, "octen-main").len() == 19
+}
+
+test "page_reads_leave_the_kept_credits_to_crawls" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [level(.Fetch, "normal", [.Firecrawl, .Exa]), level(.Crawl, "normal", [.Firecrawl])]
+    r.cfg.limits = [limited("firecrawl-main", .Firecrawl, 300, 300), limited("exa-main", .Exa, 100)]
+    on_fetch(r, .Exa, [page("text", "https://a.com"), page("text", "https://a.com")])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        core.Store.set_limits(r.cfg.limits)?
+        // First only the ledger knows, then the memory does too.
+        for i in 0..2 {
+            assert core.Router.fetch(core.FetchRequest { url: "https://a.com/$i" }, core.Choice {})?.provider == .Exa
+            assert core.Router.crawl_start(core.CrawlRequest { url: "https://a.com", max_pages: 20 }, core.Choice {})?.provider == .Firecrawl
+            refresh(r.cfg, r.state, [reading("firecrawl-main", 280)], JAN_1_2027_MS)
+        }
+    }
+}
+
+test "a_late_call_has_its_full_time_after_a_long_wait_and_a_normal_one_hears_busy" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [normal_five()]
+    let seen = steady(15_000)
+    defer std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.with_mutex(seen) { mut s => s.dead = ["you-main", "octen-main"] }
+    std.sync.Shared.with_mutex(r.door) { mut d => d.delay_ms = 50_000 }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice {})) == .Err(core.GatewayError.Busy { retry_after_s: 7 })
+        let a = core.Router.search(ask("q"), core.Choice { late: true })?
+        assert a.attempts.len() == 3 && a.wait_ms == 50_000
+        std.sync.Shared.with_mutex(seen) { mut s => s.dead = [core.Account.main(p).id.clone() for p in core.ProviderId.all()] }
+        assert (try core.Router.search(ask("other"), core.Choice { late: true })) is .Err(.AllFailed { wait_ms: 50_000, .. })
+    }
+}
+
+test "a_cancelled_call_stops_before_the_next_account_and_does_not_fail_the_one_that_joined_it" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [level(.Search, "normal", [.Exa, .Octen])]
+    let seen = steady(300)
+    defer std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.with_mutex(seen) { mut s => s.dead = ["exa-main"] }
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        set_cap(1_000)?
+        scope {
+            let first = fork { try core.Router.search(ask("q"), core.Choice { cancel: .Some(cancel) }) }
+            while starts(seen, "exa-main").is_empty() && !first.is_finished() {}
+            let joined = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            // The running provider call goes on for 300 ms, in which the second call joins.
+            cancel.cancel()
+            assert first.join_ok() == .Err(core.GatewayError.Cancelled)
+            let answer = joined.join_ok()
+            assert answer?.provider == .Octen
+        }
+        assert starts(seen, "octen-main").len() == 1
+    }
+}
+
+test "a_saved_answer_needs_no_place" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let _ = core.Router.search(ask("q"), core.Choice {})?
+        std.sync.Shared.with_mutex(r.door) { mut d => d.full = true }
+        assert core.Router.search(ask("q"), core.Choice {})?.from_cache
+        assert (try core.Router.search(ask("other"), core.Choice {})) is .Err(.Busy { .. })
+    }
+}
+
+test "a_mode_that_refuses_the_request_gets_one_try_without_it" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [core.Level { name: "normal", operation: .Search, members: [core.Member { account: "exa-main", mode: .Some("lite"), share: 1 }] }]
+    on_search(r, .Exa, [no(core.fail_with(.Unsupported)), hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("q"), core.Choice {})?
+        assert a.account == "exa-main" && !a.fallback_used
+    }
+    assert std.sync.Shared.with_mutex(r.kept) { mut k => [a.mode.clone() for a in k.attempts] } == [.Some("lite"), .None]
+    assert std.sync.Shared.with_mutex(r.kept) { mut k => [a.answered_as.clone() for a in k.attempts] } == [.None, .Some("lite")]
+}
+
+test "only_the_attempt_that_answered_is_marked" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [level(.Search, "normal", [.Exa, .Octen])]
+    on_search(r, .Exa, [.Ok(core.Reply { value: [] })])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("q"), core.Choice {})?.account == "octen-main"
+    }
+    assert std.sync.Shared.with_mutex(r.kept) { mut k => [(a.account.clone(), a.answered_as.clone()) for a in k.attempts] } == [("exa-main", .None), ("octen-main", .Some(""))]
+}
+
+test "a_renewed_account_has_its_full_share_and_an_expired_credit_is_empty_before_the_next_refresh" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [shared("normal", [("you-main", 50), ("octen-main", 50), ("exa-main", 50)], [])]
+    r.cfg.limits = [limited("you-main", .You, 1_000), limited("octen-main", .Octen, 1_000), limited("exa-main", .Exa, 1_000)]
+    let seen = steady(0)
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let soon = wall_ms() + 60_000
+        refresh(r.cfg, r.state, [
+            core.QuotaRecord { renews_at_ms: .Some(soon), ..reading("you-main", 10) }, reading("octen-main", 1_000),
+            core.QuotaRecord { ends_at_ms: .Some(soon), ..reading("exa-main", 1_000) },
+        ], JAN_1_2027_MS)
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        for i in 0..20 { let _ = core.Router.search(ask("$i"), core.Choice {})? }
+    }
+    assert [starts(seen, id).len() for id in ["you-main", "octen-main", "exa-main"]] == [10, 10, 0]
+}
+
+test "a_failed_call_costs_what_the_provider_says" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.limits = [limited("exa-main", .Exa, 100)]
+    on_search(r, .Exa, [.Err(core.ProviderError { usage: [core.Usage { unit: .Request, amount: 7, exact: true }], ..core.fail_with(.Refused) })])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        core.Store.set_limits(r.cfg.limits)?
+        assert (try core.Router.search(ask("q"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert [q.used for q in core.Store.quota(wall_ms())?] == [7]
+    }
+}
+
+test "a_block_after_a_charged_call_is_known_after_a_restart" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com", 1)], paid: true })])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let _ = core.Router.search(ask("one"), only(.Exa))?
+        std.sync.Shared.with_mutex(r.state) { mut s => s = State.new() }
+        let refused = try core.Router.search(ask("two"), only(.Exa))
+        assert refused == .Err(core.GatewayError.AllFailed { attempts: [], skipped: ["exa: stopped after a charged call"] })
+        for op in ALL_OPERATIONS {
+            assert core.Store.provider_state("exa-main", op)?.reason == .Some(.QuotaExhausted)
+        }
+    }
+}
+
+test "a_short_call_still_reaches_the_free_backup_of_a_full_level" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.call_timeout_ms = 4_500
+    r.cfg.levels = [level(.Search, "normal", [.Exa, .Octen])]
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        occupy(r, "exa-main", 4)
+        assert core.Router.search(ask("q"), core.Choice {})?.account == "octen-main"
+        occupy(r, "exa-main", 0)
+    }
+}
+
+test "an_account_that_failed_is_used_last_for_thirty_seconds" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [shared("normal", [("you-main", 90), ("octen-main", 10)], [])]
+    let seen = steady(0)
+    defer std.sync.Shared.release_mutex(move seen)
+    std.sync.Shared.with_mutex(seen) { mut s => s.dead = ["you-main"] }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Steady(seen), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("fails"), core.Choice {})?.attempts.len() == 2
+        std.sync.Shared.with_mutex(seen) { mut s => s.dead = [] }
+        std.sys.Clock.Test.advance(std.time.millis(29_999))
+        for i in 0..5 {
+            assert core.Router.search(ask("$i"), core.Choice {})?.account == "octen-main"
+        }
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert core.Router.search(ask("later"), core.Choice {})?.account == "you-main"
+    }
+}
+
+/// Answers when `gate` gives a permit, or after 5 seconds.
+priv layer core.Providers.Held(gate: std.sync.Shared<std.sync.Semaphore>): core.Providers needs { core.Providers } {
+    fn search(a: core.Account, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        let _ = std.sync.Shared.with(gate) { g => g.acquire_timeout(1, std.time.seconds(5)) }
+        core.Providers.search(a, req)?
+    }
+    ..
+}
+
+/// How many searches wait for the same search of another caller.
+priv fn joined(f: Flights<Vec<core.SearchHit>>) -> u64 {
+    std.sync.Shared.with_mutex(f.state) { mut s => if s.flights.is_empty() { 0 } else { s.flights[0].joiners.len() } }
+}
+
+test "a_cancelled_call_that_joined_another_ends_at_once_and_the_others_go_on" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa)])
+    let gate = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+    defer std.sync.Shared.release(move gate)
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Held(gate), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        set_cap(1_000)?
+        scope {
+            let first = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            while std.sync.Shared.with_mutex(r.door, { mut d => d.inside }) == 0 && !first.is_finished() {}
+            let unwanted = fork { try core.Router.search(ask("q"), core.Choice { cancel: .Some(cancel) }) }
+            let other = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            while joined(r.searches) < 2 && !first.is_finished() {}
+            cancel.cancel()
+            assert unwanted.join_ok() == .Err(core.GatewayError.Cancelled)
+            assert !first.is_finished() && joined(r.searches) == 1
+            std.sync.Shared.with(gate) { g => g.release(1) }
+            let (a, b) = (first.join_ok(), other.join_ok())
+            assert a.is_ok() && b.is_ok()
+        }
+        assert calls(r) == "search exa"
+    }
+}
+
+/// The first call waits for its place until another one has joined it, and then hears that there is none.
+priv layer core.Places.LateForTheFirst(searches: Flights<Vec<core.SearchHit>>, asked: std.sync.Shared<std.sync.Atomic<u64>>): core.Places needs { core.Places } {
+    fn enter(caller: str, line: core.Line, wait_ms: u64, cancel: Option<view core.Cancel>) -> core.Ticket fails { core.PlacesError } {
+        if std.sync.Shared.with(asked, { a => a.fetch_add(1, .SeqCst) }) == 0 {
+            while joined(searches) == 0 {}
+            fail core.PlacesError.TimedOut { retry_after_s: 7 }
+        }
+        core.Places.enter(caller, line, wait_ms, cancel)?
+    }
+    ..
+}
+
+test "a_call_that_joined_one_without_a_place_asks_for_its_own" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    let asked = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move asked)
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Places.LateForTheFirst(r.searches, asked), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        set_cap(1_000)?
+        scope {
+            let first = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            let second = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            let (a, b) = (first.join_ok(), second.join_ok())
+            assert a.is_ok() != b.is_ok()
+            assert a == .Err(core.GatewayError.Busy { retry_after_s: 7 }) || b == .Err(core.GatewayError.Busy { retry_after_s: 7 })
+        }
+        assert calls(r) == "search exa"
+    }
+}

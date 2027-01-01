@@ -51,7 +51,7 @@ test "capabilities match the provider's documents" {
     assert capabilities() == core.Capabilities {
         search: core.OpCaps {
             supported: true, browser: false, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
-            max_results: 10, max_parallel: 4, per_minute: .Some(10), resumable: false,
+            max_results: 10, max_parallel: 4, per_minute: .Some(10), per_hour: .Some(50), resumable: false,
         },
     }
     assert estimate_search(core.SearchRequest { query: "q" }) == [core.Usage { unit: .Request, amount: 1, exact: false }]

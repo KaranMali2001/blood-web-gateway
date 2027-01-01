@@ -78,7 +78,7 @@ test "capabilities_are_as_documented" {
         supported: true, include_domains: true, exclude_domains: true, country: true, language: true,
         max_results: 20, max_parallel: 4, per_minute: .Some(100),
     }
-    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(500) }
+    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(500), min_age_s: .Some(0) }
     assert c.map == core.OpCaps {} && c.crawl == core.OpCaps {}
 }
 
@@ -232,7 +232,7 @@ test "jina_fetch_sends_the_documented_request" {
     assert body_of(sent) == "{\"url\":\"https://a.com/?x=1#y\"}"
     assert sent[0].headers.get("Authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
     assert sent[0].headers.get("Accept") == .Some("application/json")
-    assert sent[0].headers.get("X-Token-Budget") == .Some("100000")
+    assert sent[0].headers.get("X-Max-Tokens") == .Some("100000")
     assert sent[0].headers.get("X-Retain-Images") == .Some("none")
     assert !sent[0].headers.contains("X-Respond-With") && !sent[0].headers.contains("X-Timeout")
     assert sent[0].timeout.total_ms == 4_000
@@ -253,18 +253,28 @@ test "jina_fetch_maps_the_reply" {
     assert page(req, "{\"data\":{\"url\":\"https://a.com/\",\"finalUrl\":\"\",\"content\":\"x\"}}")?.value.final_url == .Some("https://a.com/")
 }
 
-test "jina_fetch_cache_headers" {
-    let cases: Vec<(core.FetchRequest, Option<str>, Option<str>)> = [
-        (core.FetchRequest { url: "https://a.com/", force_refresh: true, max_age_s: .Some(300) }, .Some("true"), .None),
-        (core.FetchRequest { url: "https://a.com/", max_age_s: .Some(0) }, .Some("true"), .None),
-        (core.FetchRequest { url: "https://a.com/", max_age_s: .Some(300) }, .None, .Some("300")),
-        (core.FetchRequest { url: "https://a.com/" }, .None, .None),
+test "jina_long_page_comes_back_shortened" {
+    provide { std.sys.Host } {
+        let r = page(core.FetchRequest { url: "https://www.gutenberg.org/files/2701/2701-h/2701-h.htm" }, fixture("read_shortened.json")?)?
+        assert r.not_applied == ["length"] && r.value.text.starts_with("*** START OF")
+        assert r.usage == [core.Usage { unit: .Token, amount: 100_000, exact: true }]
+        assert page(core.FetchRequest { url: "https://example.com/" }, fixture("read_ok.json")?)?.not_applied.is_empty()
+    }
+}
+
+test "jina_fetch_cache_headers_and_age" {
+    let cases: Vec<(core.FetchRequest, Option<str>, Option<str>, core.PageAge)> = [
+        (core.FetchRequest { url: "https://a.com/", force_refresh: true, max_age_s: .Some(300) }, .Some("true"), .None, .Live),
+        (core.FetchRequest { url: "https://a.com/", max_age_s: .Some(0) }, .Some("true"), .None, .Live),
+        (core.FetchRequest { url: "https://a.com/", max_age_s: .Some(300) }, .None, .Some("300"), .UpTo { seconds: 300 }),
+        (core.FetchRequest { url: "https://a.com/" }, .None, .None, .Unknown),
     ]
     for c in cases {
         let ran = run_fetch(c.0, provider_kit.reply(200, "{\"data\":{\"content\":\"x\"}}"))
         assert ran.sent[0].headers.get("X-No-Cache") == c.1
         assert ran.sent[0].headers.get("X-Cache-Tolerance") == c.2
-        assert good(ran.got.clone())?.maybe_provider_cached == c.1.is_none()
+        let r = good(ran.got.clone())?
+        assert r.maybe_provider_cached == c.1.is_none() && r.age == c.3
     }
 }
 

@@ -93,9 +93,22 @@ priv fn was_started(ctx: Ctx) -> bool {
     !not_sent || ctx.charged_before
 }
 
-/// Every provider was skipped, so there is no request and no ledger row.
+/// Every provider was skipped, or the call got no place, so there is no request and no ledger row.
 priv fn never_sent(e: core.GatewayError) -> bool {
-    if e is .AllFailed { attempts, .. } { attempts.is_empty() } else { false }
+    match e {
+        .AllFailed { attempts, .. } => attempts.is_empty(),
+        .Busy { .. } => true,
+        .Internal { message, .. } => message == "stopped",
+        _ => false,
+    }
+}
+
+/// A call that a stop kept from being sent may be made after the next start.
+priv fn leave_if_unsent(ctx: Ctx, start: str, e: core.GatewayError) needs { core.Store, std.sys.Clock } fails { Left } {
+    if is_set(ctx.stop) && never_sent(e) {
+        save(ctx, start, std.json.encode(StartStep { not_sent: true }))?
+        fail Left {}
+    }
 }
 
 priv fn load_batches(ctx: Ctx, mut c: Crawled) {
@@ -140,12 +153,8 @@ priv fn crawl(mut ctx: Ctx, input: CrawlInput) -> Outcome needs { core.Router, c
     let answer = match try core.Router.crawl_start(input.req, choice_for(ctx, input.choice)) {
         .Ok(a) => a,
         .Err(e) => {
-            if is_set(ctx.stop) {
-                if never_sent(e) {
-                    save(ctx, "start", std.json.encode(StartStep { not_sent: true }))?
-                }
-                fail Left {}
-            }
+            leave_if_unsent(ctx, "start", e)?
+            leave_if_stopped(ctx)?
             return failed(error_text(e))
         },
     }
@@ -234,17 +243,22 @@ priv fn poll_until_done(ctx: Ctx, mut c: Crawled, handle: core.CrawlHandle) -> O
 priv fn map_site(mut ctx: Ctx, input: CrawlInput) -> Outcome needs { core.Router, core.Store, std.sys.Clock } fails { Left } {
     ctx.max_cost = input.choice.max_cost_micro_usd
     let result = MapResult { kind: "map", url: input.req.url.clone(), provider: .None, urls: [], cost_usd: usd(ctx.spent), cost_exact: ctx.spent_exact }
-    if check(ctx, true)? is .Some(l) {
+    let started = was_started(ctx)
+    if check(ctx, !started)? is .Some(l) {
         if l == .StoppedTwice {
             return failed(STOPPED_TWICE)
         }
         let status: core.JobStatus = if l == .Cancelled { .Cancelled } else { .Partial }
         return Outcome { status, result: .Some(std.json.encode(result)) }
     }
+    if started {
+        return failed("the map was interrupted and cannot be resumed; it was not repeated")
+    }
+    save(ctx, "start", std.json.encode(StartStep {}))?
     match try core.Router.map(input.req, choice_for(ctx, input.choice)) {
         .Ok(a) => {
-            if a.value.is_empty() {
-                leave_if_stopped(ctx)?
+            if a.value.is_empty() && is_set(ctx.stop) {
+                return failed("the map found no links before the gateway stopped; it was not repeated")
             }
             result.provider = .Some(a.provider.name())
             result.urls = a.value.clone()
@@ -253,7 +267,7 @@ priv fn map_site(mut ctx: Ctx, input: CrawlInput) -> Outcome needs { core.Router
             Outcome { status: .Completed, result: .Some(std.json.encode(result)) }
         },
         .Err(e) => {
-            leave_if_stopped(ctx)?
+            leave_if_unsent(ctx, "start", e)?
             failed(error_text(e))
         },
     }

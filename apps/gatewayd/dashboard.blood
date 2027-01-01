@@ -1,6 +1,84 @@
 namespace gatewayd
 
 priv const HOUR_MS: i64 = 3_600_000
+priv const REPORT_KEPT_NS: u64 = 60_000_000_000
+priv const REPORT_LOOK_MS: i64 = 200
+priv const SHARE_DAYS: u64 = 7
+
+/// What was last read from the telemetry, and what the page asks for. A month of it takes half a second to read.
+priv struct KeptReport {
+    day_ms: i64 = 0,
+    week_ms: i64 = 0,
+    /// A page is open and the report is old.
+    wanted: bool = false,
+    read_ns: u64 = 0,
+    /// `.None` before the first reading, and when the last one failed.
+    report: Option<telemetry.Report> = .None,
+}
+
+/// The last report of this day. Never waits for a new one: `read_reports` makes it.
+priv fn last_report(kept: std.sync.Shared<std.sync.Mutex<KeptReport>>, q: core.DashboardQuery) -> Option<telemetry.Report> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let day_ms = q.day_starts[q.day_starts.len() - 1]
+    let week_ms = q.day_starts[q.day_starts.len() - SHARE_DAYS]
+    std.sync.Shared.with_mutex(kept) { mut k =>
+        if k.day_ms != day_ms { k = KeptReport { day_ms, week_ms } }
+        if k.read_ns == 0 || now.saturating_sub(k.read_ns) >= REPORT_KEPT_NS { k.wanted = true }
+        k.report.clone()
+    }
+}
+
+/// The only reader of the telemetry, in a task of its own, so that no request waits for it.
+pub fn read_reports(path: str, kept: std.sync.Shared<std.sync.Mutex<KeptReport>>, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.Log }
+{
+    while !std.sync.Shared.with(stop, { s => s.load(std.sync.Ordering.SeqCst) }) {
+        let (wanted, day_ms, week_ms) = std.sync.Shared.with_mutex(kept) { mut k => (k.wanted, k.day_ms, k.week_ms) }
+        if wanted {
+            let report: Option<telemetry.Report> = match try telemetry.report(path, day_ms, week_ms) {
+                .Ok(r) => .Some(r),
+                .Err(e) => {
+                    let message = "$e"
+                    std.Log.error("telemetry_report", [.Str("message", message)])
+                    .None
+                }
+            }
+            let read_ns = std.num.max(std.sys.Clock.now(), 1)
+            std.sync.Shared.with_mutex(kept) { mut k =>
+                if k.day_ms == day_ms { k = KeptReport { day_ms, week_ms, read_ns, report: report.clone() } }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(REPORT_LOOK_MS))
+    }
+}
+
+/// The daemon has checked the session and the size before this runs, and any `Origin` that was sent. A change needs one.
+/// `turn` lets one change finish before the next, so that the saved number is the active one.
+priv fn set_limit(req: http.Request, turn: std.sync.Shared<std.sync.Mutex<()>>) -> http.Response needs { core.Places, core.Store, std.Log, std.sys.Clock } {
+    let page = "http://${req.header("Host") ?? ""}"
+    if (req.header("Origin") ?? "") != page { return http.Response.empty(403) }
+    if (req.header("Content-Type") ?? "") != "application/json" { return http.Response.empty(415) }
+    let .Some(n) = wanted_running(std.text.from_utf8_slice(req.body_bytes()) ?? "") else { return http.Response.empty(400) }
+    std.sync.Shared.with_mutex(turn) { mut _t =>
+        let old = core.Places.view().limit
+        match try core.Store.set_setting(RUNNING_SETTING, "$n", wall_ms()) {
+            .Ok(_) => {
+                core.Places.set_running(n)
+                std.Log.info("limit_changed", [.Uint("old", old.to_u64()), .Uint("new", n.to_u64())])
+                json_reply(200, "{\"running\":$n}")
+            }
+            .Err(e) => dashboard_failed(ToolFailure.from_store(e)),
+        }
+    }
+}
+
+/// Only `{"running": N}`. The text of the number is read, so 20.0 and 2e1 are refused too.
+priv fn wanted_running(body: str) -> Option<u32> {
+    let value = std.json.Value.parse(body) ?? std.json.Value.Null
+    if value.len() != 1 { return .None }
+    let n = std.num.parse_u32(member(value, "running").encode()) ?? 0
+    if n >= 4 && n <= 40 { .Some(n) } else { .None }
+}
 
 priv fn dashboard_failed(f: ToolFailure) -> http.Response needs { std.Log } {
     if !f.detail.is_empty() {
@@ -9,12 +87,14 @@ priv fn dashboard_failed(f: ToolFailure) -> http.Response needs { std.Log } {
     json_reply(if f.code == "internal" { 500 } else { 400 }, f.to_json())
 }
 
-priv fn dashboard_data(req: http.Request, ctx: ToolContext) -> http.Response needs { core.Providers, core.Store, std.os.Libc, std.sys.Clock, std.Log } {
+priv fn dashboard_data(req: http.Request, ctx: ToolContext, kept: std.sync.Shared<std.sync.Mutex<KeptReport>>) -> http.Response
+    needs { core.Providers, core.Places, core.Store, std.os.Libc, std.sys.Clock, std.Log }
+{
     let now = wall_ms()
     let answer: Result<str, ToolFailure> = try {
         let q = dashboard_query(std.text.from_utf8_slice(req.query()) ?? "", now)?
         let d = core.Store.dashboard(q) catch { e => fail ToolFailure.from_store(e) }
-        dashboard_json(ctx, q, d)
+        dashboard_json(ctx, q, d, paid_blocks(ctx.settings, now)?, last_report(kept, q))
     }
     match answer {
         .Ok(body) => json_reply(200, ctx.redactor.text(body)),
@@ -58,7 +138,7 @@ priv fn whole_number(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
 /// A provider's own message can quote a link, and the dashboard shows none.
 priv fn without_links(s: str) -> str {
     let words: Vec<str> = []
-    for word in s.split(" ") {
+    for word in std.text.split_whitespace(s) {
         words.push(if word.contains("://") { "(link)" } else { word.clone() })
     }
     std.text.join(words, " ")
@@ -76,51 +156,147 @@ priv fn push_cost(mut o: std.json.ObjectBuilder, c: core.JobCost) {
     o.push("exact", flag(c.exact))
 }
 
-priv fn dashboard_json(ctx: ToolContext, q: core.DashboardQuery, d: core.Dashboard) -> str needs { core.Providers, std.os.Libc } {
+priv fn dashboard_json(ctx: ToolContext, q: core.DashboardQuery, d: core.Dashboard, paid: std.Map<str, i64>, done: Option<telemetry.Report>) -> str needs { core.Providers, core.Places, std.os.Libc } {
     let providers: Vec<std.json.Value> = []
-    for p in core.ProviderId.all() {
-        providers.push(provider_json(ctx.settings, p, d.quota, d.states, q.now_ms))
+    for a in ctx.settings.accounts {
+        providers.push(provider_json(ctx.settings, a, d.quota, d.states, paid, q.now_ms))
     }
     let o = std.json.object()
     o.push("now_ms", whole_number(q.now_ms))
     o.push("days", count(q.days))
     o.push("providers", json_list(move providers))
-    o.push("renewals", renewals_json(ctx.settings, q.now_ms))
-    o.push("totals", totals_json(ctx.settings, q.now_ms, d))
+    o.push("renewals", renewals_json(ctx.settings, d.quota, q.now_ms))
+    o.push("totals", totals_json(ctx.settings, q.now_ms, d, paid))
     o.push("usage", usage_json(d))
     o.push("recent", recent_json(d.recent))
     o.push("jobs", jobs_json(d))
     o.push("cache", cache_json(d.cache))
     o.push("health", health_json(ctx, q.now_ms))
+    o.push("queue", queue_json(ctx.settings, core.Places.view()))
+    o.push("shares", shares_json(ctx.settings, d.quota, done, q.now_ms))
+    o.push("today", today_json(done))
     o.finish().encode()
 }
 
-priv fn renewals_json(s: Settings, now_ms: i64) -> std.json.Value {
+priv fn queue_json(s: Settings, v: core.PlacesView) -> std.json.Value {
+    let o = std.json.object()
+    o.push("running", count(v.running.to_u64()))
+    o.push("waiting_quick", count(v.waiting_quick.to_u64()))
+    o.push("waiting_slow", count(v.waiting_slow.to_u64()))
+    o.push("limit", count(v.limit.to_u64()))
+    o.push("room", count(s.queue.room.to_u64()))
+    o.finish()
+}
+
+priv fn today_json(done: Option<telemetry.Report>) -> std.json.Value {
+    let .Some(a) = done else { return .Null }
+    let (hits, busy): (u64, u64) = (0, 0)
+    for c in a.cache {
+        if c.name == "hit" || c.name == "from_search" { hits = hits.saturating_add(c.count) }
+    }
+    let errors: Vec<std.json.Value> = []
+    for c in a.results {
+        if c.name == "busy" { busy = c.count }
+        if c.name == "busy" || c.name == "ok" { continue }
+        let e = std.json.object()
+        e.push("name", text(c.name))
+        e.push("count", count(c.count))
+        errors.push(e.finish())
+    }
+    let o = std.json.object()
+    o.push("calls", count(a.calls))
+    o.push("cache_hits", count(hits))
+    o.push("waited", count(a.waited))
+    o.push("wait_avg_ms", count(a.wait.avg_ms))
+    o.push("wait_p95_ms", count(a.wait.p95_ms))
+    o.push("late", count(a.late))
+    o.push("refused", count(busy))
+    o.push("errors", json_list(move errors))
+    o.finish()
+}
+
+/// Each level with its members: the share from the settings, the weight that the router works out from the same records,
+/// and the answers of the last 7 days. `others` are answers of accounts that are no member, such as backups.
+priv fn shares_json(s: Settings, quota: Vec<core.QuotaView>, done: Option<telemetry.Report>, now_ms: i64) -> std.json.Value needs { core.Providers } {
+    let records = quota_records(s, quota, now_ms)
     let items: Vec<std.json.Value> = []
-    for l in s.limits {
-        let expires: Option<i64> = if l.reset is .Once { at_ms } { if at_ms > 0 { .Some(at_ms) } else { .None } } else { .None }
+    for l in s.levels {
+        let others: u64 = 0
+        let week = if done is .Some(a) { a.answers.filter({ w => w.level == l.name && in_level(w.operation, l.operation) }) } else { [] }
+        for w in week {
+            if !l.members.any({ m => m.account == w.account && m.mode == w.mode }) { others = others.saturating_add(w.calls) }
+        }
+        let members: Vec<std.json.Value> = []
+        for m in l.members {
+            let .Some(a) = s.accounts.find({ a => a.id == m.account }) else { continue }
+            let answered: u64 = 0
+            for w in week {
+                if w.account == m.account && w.mode == m.mode { answered = answered.saturating_add(w.calls) }
+            }
+            let o = std.json.object()
+            push_account(mut o, a.id, a.provider)
+            o.push("mode", maybe_text(m.mode))
+            o.push("share", count(m.share.to_u64()))
+            let usable = router.enough_left(s.limits, records.filter({ r => r.account == m.account }), l.operation, usual_cost(a.provider, l.operation, m.mode), now_ms)
+            o.push("weight", count(if usable { picker.Weighted.paced(m, s.limits, records, now_ms).weight } else { 0 }))
+            o.push("answered", count(answered))
+            members.push(o.finish())
+        }
         let o = std.json.object()
-        o.push("provider", text(l.provider.name()))
-        o.push("unit", text(unit_text(l.unit)))
-        o.push("renews_ms", maybe_time(l.reset.next_period_ms(now_ms)))
-        o.push("expires_ms", maybe_time(expires))
+        o.push("operation", text(operation_name(l.operation)))
+        o.push("level", text(l.name))
+        o.push("members", json_list(move members))
+        o.push("others", count(others))
+        o.push("known", flag(done.is_some()))
         items.push(o.finish())
     }
     json_list(move items)
 }
 
-priv fn totals_json(s: Settings, now_ms: i64, d: core.Dashboard) -> std.json.Value needs { core.Providers } {
-    let off: Vec<(core.ProviderId, str)> = []
-    for p in core.ProviderId.all() {
-        if unusable_reason(s, p, d.states, now_ms) is .Some(why) { off.push((p, why)) }
+/// What the router expects of a plain call, which decides whether it uses the account at all.
+priv fn usual_cost(p: core.ProviderId, op: core.Operation, mode: Option<str>) -> Vec<core.Usage> needs { core.Providers } {
+    match op {
+        .Search => core.Providers.estimate_search(p, core.SearchRequest { query: "q", mode: mode.clone() }),
+        .Fetch => core.Providers.estimate_fetch(p, core.FetchRequest { url: "https://example.com", mode: mode.clone() }),
+        .Map | .Crawl => [],
     }
-    let no_search = core.ProviderId.all().filter({ p => quota_refused(d.states, p, .Search, now_ms) })
-    let t = core.quota_totals(s.limits, d.quota, off.map({ x => x.0 }), no_search, now_ms)
+}
+
+/// A map of a site is answered by the crawl level.
+priv fn in_level(operation: str, level: core.Operation) -> bool {
+    operation == operation_name(level) || (operation == "map" && level == .Crawl)
+}
+
+priv fn renewals_json(s: Settings, quota: Vec<core.QuotaView>, now_ms: i64) -> std.json.Value {
+    let records = quota_records(s, quota, now_ms)
+    let items: Vec<std.json.Value> = []
+    for l in s.limits {
+        let .Some(r) = records.find({ r => r.account == l.account && r.unit == l.unit }) else { continue }
+        let o = std.json.object()
+        push_account(mut o, l.account, l.provider)
+        o.push("unit", text(unit_text(l.unit)))
+        o.push("renews_ms", maybe_time(r.renews_at_ms))
+        o.push("expires_ms", maybe_time(r.ends_at_ms))
+        o.push("source", text(if r.source == .Provider { "provider" } else { "counted" }))
+        o.push("read_ms", maybe_time(r.read_at_ms))
+        items.push(o.finish())
+    }
+    json_list(move items)
+}
+
+priv fn totals_json(s: Settings, now_ms: i64, d: core.Dashboard, paid: std.Map<str, i64>) -> std.json.Value needs { core.Providers } {
+    let off: Vec<(core.Account, str)> = []
+    for a in s.accounts {
+        if unusable_reason(s, a, d.states, paid, now_ms) is .Some(why) { off.push((a.clone(), why)) }
+    }
+    let no_search = s.accounts.filter({ a => quota_refused(d.states, a.id, .Search, now_ms) }).map({ a => a.id.clone() })
+    let off_ids = off.map({ x => x.0.id.clone() })
+    let t = core.quota_totals(s.limits, d.quota, off_ids, no_search, now_ms)
 
     let limits: Vec<std.json.Value> = []
     for l in t.limits {
         let o = std.json.object()
-        o.push("provider", text(l.provider.name()))
+        push_account(mut o, l.account, l.provider)
         o.push("unit", text(unit_text(l.unit)))
         push_left(mut o, l.cap_micro_usd, l.left_micro_usd, l.searches_left)
         o.push("renews", flag(l.renews))
@@ -129,21 +305,44 @@ priv fn totals_json(s: Settings, now_ms: i64, d: core.Dashboard) -> std.json.Val
     let providers: Vec<std.json.Value> = []
     for p in t.providers {
         let o = std.json.object()
-        o.push("provider", text(p.provider.name()))
+        push_account(mut o, p.account, p.provider)
         push_left(mut o, p.cap_micro_usd, p.left_micro_usd, p.searches_left)
         providers.push(o.finish())
     }
     let not_counted: Vec<std.json.Value> = []
-    for (p, why) in off {
+    for (a, why) in off {
         let o = std.json.object()
-        o.push("provider", text(p.name()))
+        push_account(mut o, a.id, a.provider)
         o.push("reason", text(without_links(why)))
+        if why == CHARGED { o.push("until_ms", end_json(paid.get_cloned(a.id))) }
         not_counted.push(o.finish())
     }
     let o = std.json.object()
     push_left(mut o, t.cap_micro_usd, t.left_micro_usd, .Some(t.searches_left))
     o.push("renewing_usd", usd(t.renewing_micro_usd))
     o.push("once_usd", usd(t.once_micro_usd))
+    let groups: Vec<std.json.Value> = []
+    for (group, sum) in core.quota_by_group(s.levels, s.limits, d.quota, off_ids, no_search, now_ms) {
+        let accounts: Vec<std.json.Value> = []
+        for a in s.accounts {
+            if core.quota_group(s.levels, a.id) != group { continue }
+            let one = std.json.object()
+            push_account(mut one, a.id, a.provider)
+            accounts.push(one.finish())
+        }
+        let g = std.json.object()
+        g.push("name", text(match group {
+            .Premium => "premium",
+            .Normal => "normal",
+            .Spare => "spare",
+        }))
+        push_left(mut g, sum.cap_micro_usd, sum.left_micro_usd, .Some(sum.searches_left))
+        g.push("renewing_usd", usd(sum.renewing_micro_usd))
+        g.push("once_usd", usd(sum.once_micro_usd))
+        g.push("accounts", json_list(move accounts))
+        groups.push(g.finish())
+    }
+    o.push("groups", json_list(move groups))
     o.push("limits", json_list(move limits))
     o.push("providers", json_list(move providers))
     o.push("not_counted", json_list(move not_counted))
@@ -159,22 +358,28 @@ priv fn push_left(mut o: std.json.ObjectBuilder, cap_micro_usd: u64, left_micro_
     })
 }
 
-/// Why a provider's quota can't be used. A rest after errors or a rate limit is no such reason, because it ends by itself.
-priv fn unusable_reason(s: Settings, p: core.ProviderId, states: Vec<(core.ProviderId, core.Operation, core.ProviderState)>, now_ms: i64) -> Option<str> needs { core.Providers } {
-    if s.off_reason(p) is .Some(why) { return .Some(why) }
-    if !s.limits.any({ l => l.provider == p }) { return .Some("no limit is configured") }
+/// Why an account's quota can't be used. A rest after errors or a rate limit is no such reason, because it ends by itself.
+priv fn unusable_reason(s: Settings, a: core.Account, states: Vec<(str, core.Operation, core.ProviderState)>, paid: std.Map<str, i64>, now_ms: i64) -> Option<str> needs { core.Providers } {
+    if s.off_reason(a.id) is .Some(why) { return .Some(why) }
+    if !s.limits.any({ l => l.account == a.id }) { return .Some("no limit is configured") }
     for (id, _, state) in states {
-        if id == p && state.reason == .Some(.AuthInvalid) { return .Some(state_reason(state)) }
+        if id == a.id && state.reason == .Some(.AuthInvalid) { return .Some(state_reason(state)) }
     }
-    let caps = core.Providers.capabilities(p)
-    if ALL_OPERATIONS.any({ op => caps.of(op).supported && !quota_refused(states, p, op, now_ms) }) { return .None }
+    let caps = core.Providers.capabilities(a.provider)
+    if ALL_OPERATIONS.any({ op => caps.of(op).supported && !quota_refused(states, a.id, op, now_ms) }) { return .None }
+    if paid.contains(a.id) { return .Some(CHARGED) }
     // The router never rests an operation that the provider lacks, so this is `unread_state`.
-    let unread = s.must_read_quota.contains(p) && ALL_OPERATIONS.all({ op => quota_refused(states, p, op, std.i64.MAX - 1) })
+    let unread = s.must_read_quota.contains(a.provider) && ALL_OPERATIONS.all({ op => quota_refused(states, a.id, op, std.i64.MAX - 1) })
     .Some(if unread { "its own count could not be read" } else { NO_QUOTA })
 }
 
-priv fn quota_refused(states: Vec<(core.ProviderId, core.Operation, core.ProviderState)>, p: core.ProviderId, op: core.Operation, now_ms: i64) -> bool {
-    states.any({ x => x.0 == p && x.1 == op && x.2.reason == .Some(.QuotaExhausted) && x.2.off_until_ms > now_ms })
+priv fn quota_refused(states: Vec<(str, core.Operation, core.ProviderState)>, account: str, op: core.Operation, now_ms: i64) -> bool {
+    states.any({ x => x.0 == account && x.1 == op && x.2.reason == .Some(.QuotaExhausted) && x.2.off_until_ms > now_ms })
+}
+
+/// `i64` max means no end.
+priv fn end_json(ms: Option<i64>) -> std.json.Value {
+    maybe_time(if ms == .Some(std.i64.MAX) { .None } else { ms })
 }
 
 priv fn maybe_time(ms: Option<i64>) -> std.json.Value {
@@ -188,7 +393,7 @@ priv fn usage_json(d: core.Dashboard) -> std.json.Value {
     let totals: Vec<std.json.Value> = []
     for u in d.usage {
         let o = std.json.object()
-        o.push("provider", text(u.provider.name()))
+        push_account(mut o, u.account, u.provider)
         o.push("calls", count(u.calls))
         o.push("failed", count(u.failed))
         push_cost(mut o, u.cost)
@@ -199,7 +404,7 @@ priv fn usage_json(d: core.Dashboard) -> std.json.Value {
     for c in d.days {
         let o = std.json.object()
         o.push("start_ms", whole_number(c.start_ms))
-        o.push("provider", text(c.provider.name()))
+        push_account(mut o, c.account, c.provider)
         push_cost(mut o, c.cost)
         days.push(o.finish())
     }
@@ -223,7 +428,7 @@ priv fn recent_json(calls: Vec<core.RecentCall>) -> std.json.Value {
     for c in calls {
         let o = std.json.object()
         o.push("at_ms", whole_number(c.at_ms))
-        o.push("provider", text(c.provider.name()))
+        push_account(mut o, c.account, c.provider)
         o.push("operation", text(operation_name(c.operation)))
         o.push("ms", match c.latency_ms {
             .Some(ms) => count(ms),

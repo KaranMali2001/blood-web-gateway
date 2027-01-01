@@ -84,6 +84,13 @@ test "money rounds up" {
     assert micro_usd(-1.0) == 0
 }
 
+test "credits keep their fraction" {
+    let want: Vec<(f64, Option<u64>)> = [(0.0, .Some(0)), (0.2, .Some(200)), (1.5, .Some(1_500)), (2.0, .Some(2_000)), (0.0001, .Some(1)), (-1.0, .None)]
+    for w in want {
+        assert milli_credits(w.0) == w.1
+    }
+}
+
 test "long text is cut at a character" {
     assert clip("héllo", 2) == "h…"
     assert snippet(" a \n\n b ") == "a b"

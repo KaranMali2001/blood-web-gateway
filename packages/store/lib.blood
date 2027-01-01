@@ -7,20 +7,29 @@ pub struct StoreOptions {
 
 /// How long a caller waits for the owner. After this the change may still happen.
 pub const REPLY_TIMEOUT_NS: u64 = 10_000_000_000
+/// A cache read that takes longer is worth less than a new call.
+pub const CACHE_TIMEOUT_NS: u64 = 1_000_000_000
+/// Between tries to put a request into a full queue.
+priv const FULL_LOOK_NS: u64 = 5_000_000
 
 /// One variant per Store function: its arguments plus the reply sink, if it has an answer.
 pub linear enum StoreReq {
     SetLimits { limits: Vec<core.Limit>, reply: std.sync.Sink<Result<(), core.StoreError>> },
-    ImportOpening { source: str, provider: core.ProviderId, usage: Vec<core.Usage>, now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
+    ImportOpening { source: str, a: core.Account, usage: Vec<core.Usage>, now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
     RepairOnStart { now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
     Reserve { r: core.Reservation, now_ms: i64, reply: std.sync.Sink<Result<u64, core.StoreError>> },
     Settle { attempt: u64, end: core.AttemptEnd, usage: Vec<core.Usage>, note: core.AttemptNote, now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
-    RecordOfficial { p: core.ProviderId, q: core.OfficialQuota, now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
+    RecordOfficial { account: str, q: core.OfficialQuota, now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
     Quota { now_ms: i64, reply: std.sync.Sink<Result<Vec<core.QuotaView>, core.StoreError>> },
-    ProviderState { p: core.ProviderId, op: core.Operation, reply: std.sync.Sink<Result<core.ProviderState, core.StoreError>> },
-    SetProviderState { p: core.ProviderId, op: core.Operation, s: core.ProviderState, reply: std.sync.Sink<Result<(), core.StoreError>> },
-    CacheGet { key: str, max_age_s: Option<u64>, now_ms: i64, reply: std.sync.Sink<Result<Option<core.CacheEntry>, core.StoreError>> },
+    ProviderState { account: str, op: core.Operation, reply: std.sync.Sink<Result<core.ProviderState, core.StoreError>> },
+    SetProviderState { account: str, op: core.Operation, s: core.ProviderState, reply: std.sync.Sink<Result<(), core.StoreError>> },
+    Setting { key: str, reply: std.sync.Sink<Result<Option<str>, core.StoreError>> },
+    SetSetting { key: str, value: str, now_ms: i64, reply: std.sync.Sink<Result<(), core.StoreError>> },
+    /// `gone` is set once nobody waits for the answer.
+    CacheGet { key: str, max_age_s: Option<u64>, now_ms: i64, gone: std.sync.Shared<std.sync.Atomic<bool>>, reply: std.sync.Sink<Result<Option<core.CacheEntry>, core.StoreError>> },
     CachePut { e: core.CacheEntry, reply: std.sync.Sink<Result<(), core.StoreError>> },
+    /// Nobody waits for this one. All texts of a search travel together, so they take one place in the queue.
+    CachePutFromSearch { pages: Vec<core.CacheEntry> },
     CacheClear { filter: core.CacheFilter, reply: std.sync.Sink<Result<u64, core.StoreError>> },
     JobCreate { id: str, kind: str, input_json: str, idempotency_key: Option<str>, now_ms: i64, reply: std.sync.Sink<Result<core.Job, core.StoreError>> },
     JobClaim { lease_ms: i64, now_ms: i64, reply: std.sync.Sink<Result<Option<core.Job>, core.StoreError>> },
@@ -47,7 +56,12 @@ pub fn StoreReq.refuse(move req: StoreReq) {
         .Quota { reply, .. } => std.sync.Sink.release(move reply),
         .ProviderState { reply, .. } => std.sync.Sink.release(move reply),
         .SetProviderState { reply, .. } => std.sync.Sink.release(move reply),
-        .CacheGet { reply, .. } => std.sync.Sink.release(move reply),
+        .Setting { reply, .. } => std.sync.Sink.release(move reply),
+        .SetSetting { reply, .. } => std.sync.Sink.release(move reply),
+        .CacheGet { gone, reply, .. } => {
+            std.sync.Shared.release_atomic(move gone)
+            std.sync.Sink.release(move reply)
+        },
         .CachePut { reply, .. } => std.sync.Sink.release(move reply),
         .CacheClear { reply, .. } => std.sync.Sink.release(move reply),
         .JobCreate { reply, .. } => std.sync.Sink.release(move reply),
@@ -60,13 +74,13 @@ pub fn StoreReq.refuse(move req: StoreReq) {
         .JobCancel { reply, .. } => std.sync.Sink.release(move reply),
         .JobGet { reply, .. } => std.sync.Sink.release(move reply),
         .Dashboard { reply, .. } => std.sync.Sink.release(move reply),
-        .CacheCount { .. } => {},
+        .CacheCount { .. } | .CachePutFromSearch { .. } => {},
     }
 }
 
-/// Keep the number of workers at or below this: `send` waits when the queue is full.
+/// More than the callers there can be at once.
 pub fn store_queue() -> std.sync.Channel<StoreReq> {
-    std.sync.Channel.new<StoreReq>(64)
+    std.sync.Channel.new<StoreReq>(128)
 }
 
 pub fn store_stop(ch: std.sync.Channel<StoreReq>) {
@@ -80,17 +94,32 @@ pub fn store_release(move ch: std.sync.Channel<StoreReq>) {
 priv fn ask<T: std.Portable>(
     ch: std.sync.Channel<StoreReq>,
     request: |move std.sync.Sink<Result<T, core.StoreError>>| -> StoreReq,
+    timeout_ns: u64 = REPLY_TIMEOUT_NS,
 ) -> T fails { core.StoreError } {
     let replies = std.sync.Channel.new<Result<T, core.StoreError>>(1)
     defer std.sync.Channel.release(move replies)
-    let req = request(replies.sink())
-    let sent = ch.send(move req)
-    match move sent {
-        .Ok(_) => {},
-        .Err(.Closed { item }) => StoreReq.refuse(move item),
-        .Err(.Full { item }) => StoreReq.refuse(move item),
+    let left_ns = timeout_ns
+    let waiting = request(replies.sink())
+    loop {
+        match ch.try_send(move waiting) {
+            .Ok(_) => break,
+            .Err(.Closed { item }) => {
+                StoreReq.refuse(move item)
+                fail core.StoreError.Stopped
+            },
+            .Err(.Full { item }) => {
+                if left_ns == 0 {
+                    StoreReq.refuse(move item)
+                    fail core.StoreError.Timeout
+                }
+                waiting = move item
+            },
+        }
+        // `Channel.send` has no time limit. Nothing can arrive yet, so the wait for a reply serves as the pause.
+        let _ = replies.recv_timeout(FULL_LOOK_NS)
+        left_ns = left_ns.saturating_sub(FULL_LOOK_NS)
     }
-    let got = replies.recv_timeout(REPLY_TIMEOUT_NS)
+    let got = replies.recv_timeout(left_ns)
     match move got {
         .Ok(.Ok(value)) => value,
         .Ok(.Err(e)) => fail e,
@@ -103,8 +132,8 @@ priv fn ask_set_limits(ch: std.sync.Channel<StoreReq>, limits: Vec<core.Limit>) 
     ask<()>(ch, { move reply => StoreReq.SetLimits { limits: limits.clone(), reply: move reply } })?
 }
 
-priv fn ask_import_opening(ch: std.sync.Channel<StoreReq>, source: str, provider: core.ProviderId, usage: Vec<core.Usage>, now_ms: i64) fails { core.StoreError } {
-    ask<()>(ch, { move reply => StoreReq.ImportOpening { source: source.clone(), provider, usage: usage.clone(), now_ms, reply: move reply } })?
+priv fn ask_import_opening(ch: std.sync.Channel<StoreReq>, source: str, a: core.Account, usage: Vec<core.Usage>, now_ms: i64) fails { core.StoreError } {
+    ask<()>(ch, { move reply => StoreReq.ImportOpening { source: source.clone(), a: a.clone(), usage: usage.clone(), now_ms, reply: move reply } })?
 }
 
 priv fn ask_repair_on_start(ch: std.sync.Channel<StoreReq>, now_ms: i64) fails { core.StoreError } {
@@ -119,24 +148,37 @@ priv fn ask_settle(ch: std.sync.Channel<StoreReq>, attempt: u64, end: core.Attem
     ask<()>(ch, { move reply => StoreReq.Settle { attempt, end, usage: usage.clone(), note: note.clone(), now_ms, reply: move reply } })?
 }
 
-priv fn ask_record_official(ch: std.sync.Channel<StoreReq>, p: core.ProviderId, q: core.OfficialQuota, now_ms: i64) fails { core.StoreError } {
-    ask<()>(ch, { move reply => StoreReq.RecordOfficial { p, q, now_ms, reply: move reply } })?
+priv fn ask_record_official(ch: std.sync.Channel<StoreReq>, account: str, q: core.OfficialQuota, now_ms: i64) fails { core.StoreError } {
+    ask<()>(ch, { move reply => StoreReq.RecordOfficial { account: account.clone(), q, now_ms, reply: move reply } })?
 }
 
 priv fn ask_quota(ch: std.sync.Channel<StoreReq>, now_ms: i64) -> Vec<core.QuotaView> fails { core.StoreError } {
     ask<Vec<core.QuotaView>>(ch, { move reply => StoreReq.Quota { now_ms, reply: move reply } })?
 }
 
-priv fn ask_provider_state(ch: std.sync.Channel<StoreReq>, p: core.ProviderId, op: core.Operation) -> core.ProviderState fails { core.StoreError } {
-    ask<core.ProviderState>(ch, { move reply => StoreReq.ProviderState { p, op, reply: move reply } })?
+priv fn ask_provider_state(ch: std.sync.Channel<StoreReq>, account: str, op: core.Operation) -> core.ProviderState fails { core.StoreError } {
+    ask<core.ProviderState>(ch, { move reply => StoreReq.ProviderState { account: account.clone(), op, reply: move reply } })?
 }
 
-priv fn ask_set_provider_state(ch: std.sync.Channel<StoreReq>, p: core.ProviderId, op: core.Operation, s: core.ProviderState) fails { core.StoreError } {
-    ask<()>(ch, { move reply => StoreReq.SetProviderState { p, op, s, reply: move reply } })?
+priv fn ask_set_provider_state(ch: std.sync.Channel<StoreReq>, account: str, op: core.Operation, s: core.ProviderState) fails { core.StoreError } {
+    ask<()>(ch, { move reply => StoreReq.SetProviderState { account: account.clone(), op, s, reply: move reply } })?
+}
+
+priv fn ask_setting(ch: std.sync.Channel<StoreReq>, key: str) -> Option<str> fails { core.StoreError } {
+    ask<Option<str>>(ch, { move reply => StoreReq.Setting { key: key.clone(), reply: move reply } })?
+}
+
+priv fn ask_set_setting(ch: std.sync.Channel<StoreReq>, key: str, value: str, now_ms: i64) fails { core.StoreError } {
+    ask<()>(ch, { move reply => StoreReq.SetSetting { key: key.clone(), value: value.clone(), now_ms, reply: move reply } })?
 }
 
 priv fn ask_cache_get(ch: std.sync.Channel<StoreReq>, key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<core.CacheEntry> fails { core.StoreError } {
-    ask<Option<core.CacheEntry>>(ch, { move reply => StoreReq.CacheGet { key: key.clone(), max_age_s, now_ms, reply: move reply } })?
+    let gone = std.sync.Shared.new_atomic<bool>(false)
+    defer {
+        std.sync.Shared.with(gone) { g => g.store(true, .SeqCst) }
+        std.sync.Shared.release_atomic(move gone)
+    }
+    ask<Option<core.CacheEntry>>(ch, { move reply => StoreReq.CacheGet { key: key.clone(), max_age_s, now_ms, gone: gone.share(), reply: move reply } }, CACHE_TIMEOUT_NS)?
 }
 
 priv fn ask_cache_put(ch: std.sync.Channel<StoreReq>, e: core.CacheEntry) fails { core.StoreError } {
@@ -188,7 +230,16 @@ priv fn ask_dashboard(ch: std.sync.Channel<StoreReq>, q: core.DashboardQuery) ->
 }
 
 priv fn tell_cache_count(ch: std.sync.Channel<StoreReq>, op: core.Operation, hit: bool, day_ms: i64) {
-    let sent = ch.try_send(StoreReq.CacheCount { op, hit, day_ms })
+    tell(ch, StoreReq.CacheCount { op, hit, day_ms })
+}
+
+priv fn tell_cache_put_from_search(ch: std.sync.Channel<StoreReq>, pages: Vec<core.CacheEntry>) {
+    tell(ch, StoreReq.CachePutFromSearch { pages: pages.clone() })
+}
+
+/// Drops the request when the queue is full.
+priv fn tell(ch: std.sync.Channel<StoreReq>, move req: StoreReq) {
+    let sent = ch.try_send(move req)
     match move sent {
         .Ok(_) => {},
         .Err(.Closed { item }) => StoreReq.refuse(move item),
@@ -198,16 +249,19 @@ priv fn tell_cache_count(ch: std.sync.Channel<StoreReq>, op: core.Operation, hit
 
 pub layer core.Store.Queue(ch: std.sync.Channel<StoreReq>): core.Store {
     fn set_limits(limits: Vec<core.Limit>) fails { core.StoreError } { ask_set_limits(ch, limits)? }
-    fn import_opening(source: str, provider: core.ProviderId, usage: Vec<core.Usage>, now_ms: i64) fails { core.StoreError } { ask_import_opening(ch, source, provider, usage, now_ms)? }
+    fn import_opening(source: str, a: core.Account, usage: Vec<core.Usage>, now_ms: i64) fails { core.StoreError } { ask_import_opening(ch, source, a, usage, now_ms)? }
     fn repair_on_start(now_ms: i64) fails { core.StoreError } { ask_repair_on_start(ch, now_ms)? }
     fn reserve(r: core.Reservation, now_ms: i64) -> u64 fails { core.StoreError } { ask_reserve(ch, r, now_ms)? }
     fn settle(attempt: u64, end: core.AttemptEnd, usage: Vec<core.Usage>, note: core.AttemptNote, now_ms: i64) fails { core.StoreError } { ask_settle(ch, attempt, end, usage, note, now_ms)? }
-    fn record_official(p: core.ProviderId, q: core.OfficialQuota, now_ms: i64) fails { core.StoreError } { ask_record_official(ch, p, q, now_ms)? }
+    fn record_official(account: str, q: core.OfficialQuota, now_ms: i64) fails { core.StoreError } { ask_record_official(ch, account, q, now_ms)? }
     fn quota(now_ms: i64) -> Vec<core.QuotaView> fails { core.StoreError } { ask_quota(ch, now_ms)? }
-    fn provider_state(p: core.ProviderId, op: core.Operation) -> core.ProviderState fails { core.StoreError } { ask_provider_state(ch, p, op)? }
-    fn set_provider_state(p: core.ProviderId, op: core.Operation, s: core.ProviderState) fails { core.StoreError } { ask_set_provider_state(ch, p, op, s)? }
+    fn provider_state(account: str, op: core.Operation) -> core.ProviderState fails { core.StoreError } { ask_provider_state(ch, account, op)? }
+    fn set_provider_state(account: str, op: core.Operation, s: core.ProviderState) fails { core.StoreError } { ask_set_provider_state(ch, account, op, s)? }
+    fn setting(key: str) -> Option<str> fails { core.StoreError } { ask_setting(ch, key)? }
+    fn set_setting(key: str, value: str, now_ms: i64) fails { core.StoreError } { ask_set_setting(ch, key, value, now_ms)? }
     fn cache_get(key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<core.CacheEntry> fails { core.StoreError } { ask_cache_get(ch, key, max_age_s, now_ms)? }
     fn cache_put(e: core.CacheEntry) fails { core.StoreError } { ask_cache_put(ch, e)? }
+    fn cache_put_from_search(pages: Vec<core.CacheEntry>) { tell_cache_put_from_search(ch, pages) }
     fn cache_clear(filter: core.CacheFilter) -> u64 fails { core.StoreError } { ask_cache_clear(ch, filter)? }
     fn job_create(id: str, kind: str, input_json: str, idempotency_key: Option<str>, now_ms: i64) -> core.Job fails { core.StoreError } { ask_job_create(ch, id, kind, input_json, idempotency_key, now_ms)? }
     fn job_claim(lease_ms: i64, now_ms: i64) -> Option<core.Job> fails { core.StoreError } { ask_job_claim(ch, lease_ms, now_ms)? }

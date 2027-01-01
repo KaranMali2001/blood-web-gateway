@@ -1,0 +1,146 @@
+namespace router
+
+priv struct Joiner { number: u64, wake: std.sync.Shared<std.sync.Semaphore> }
+
+/// One call that runs for everyone who asked the same.
+priv struct Flight<T: std.Storable> {
+    number: u64,
+    key: str,
+    /// In the order they came.
+    joiners: Vec<Joiner>,
+    /// The joiner that runs the call next, for itself.
+    turn: Option<u64> = .None,
+    outcome: Option<std.Result<core.Answer<T>, core.GatewayError>> = .None,
+}
+
+priv struct FlightState<T: std.Storable> {
+    flights: Vec<Flight<T>> = [],
+    last: u64 = 0,
+}
+
+/// Equal calls at the same moment share one run. Used instead of `std.sync.SingleFlight`, where a caller that joined cannot stop waiting.
+pub struct Flights<T: std.Storable> {
+    priv state: std.sync.Shared<std.sync.Mutex<FlightState<T>>>,
+}
+
+priv enum Boarding {
+    Fly { flight: u64 },
+    Wait { flight: u64, number: u64, wake: std.sync.Shared<std.sync.Semaphore> },
+}
+
+priv enum Landing<T: std.Storable> {
+    Fly,
+    Shared { outcome: std.Result<core.Answer<T>, core.GatewayError> },
+}
+
+pub fn Flights.new<T: std.Storable + std.Portable>() -> Flights<T> {
+    Flights { state: std.sync.Shared.new_mutex<FlightState<T>>(FlightState<T> {}) }
+}
+
+pub fn Flights.release<T: std.Storable + std.Portable>(move f: Flights<T>) {
+    let Flights { state } = move f
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let FlightState { flights, last: _ } = move s
+        std.Vec.drain_with(move flights) { move x => end_flight(move x) }
+    }
+}
+
+priv fn end_flight<T: std.Storable>(move f: Flight<T>) {
+    let Flight { number: _, key: _, joiners, turn: _, outcome: _ } = move f
+    std.Vec.drain_with(move joiners) { move j => end_joiner(move j) }
+}
+
+priv fn end_joiner(move j: Joiner) {
+    let Joiner { number: _, wake } = move j
+    std.sync.Shared.release(move wake)
+}
+
+/// Runs `work`, or waits for the same call that already runs. True when it ran `work` itself. A run that ends as cancelled or
+/// busy says nothing about those who joined it, so the next of them runs its own, within its own time.
+priv fn fly<T: std.Storable + std.Portable + std.Clone>(
+    f: Flights<T>, key: str, cancel: Option<view core.Cancel>, work: || -> std.Result<core.Answer<T>, core.GatewayError>,
+) -> (std.Result<core.Answer<T>, core.GatewayError>, bool) {
+    let boarding = std.sync.Shared.with_mutex(f.state) { mut s => s.board(key) }
+    let (flight, landing) = wait_for_turn(f, move boarding, cancel)
+    if move landing is .Shared { outcome } { return (move outcome, false) }
+    let mine = work()
+    std.sync.Shared.with_mutex(f.state) { mut s => s.land(flight, mine) }
+    (move mine, true)
+}
+
+priv fn wait_for_turn<T: std.Storable + std.Portable + std.Clone>(f: Flights<T>, move boarding: Boarding, cancel: Option<view core.Cancel>) -> (u64, Landing<T>) {
+    match move boarding {
+        .Fly { flight } => (flight, .Fly),
+        .Wait { flight, number, wake } => {
+            defer std.sync.Shared.release(move wake)
+            match cancel {
+                .Some(c) => c.waking(wake) { take(wake) },
+                .None => take(wake),
+            }
+            let cancelled = is_cancelled(cancel)
+            (flight, std.sync.Shared.with_mutex(f.state) { mut s => s.leave(flight, number, cancelled) })
+        },
+    }
+}
+
+priv fn take(wake: std.sync.Shared<std.sync.Semaphore>) {
+    std.sync.Shared.with(wake) { x => x.acquire(1) }
+}
+
+priv fn FlightState.board<T: std.Storable>(mut s: FlightState<T>, key: str) -> Boarding {
+    s.last += 1
+    let number = s.last
+    let .Some(at) = s.flights.find_index() { x => x.key == key && x.outcome is .None } else {
+        s.flights.push(Flight { number, key: key.clone(), joiners: [] })
+        return .Fly { flight: number }
+    }
+    let wake = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(0))
+    s.flights[at].joiners.push(Joiner { number, wake: wake.share() })
+    .Wait { flight: s.flights[at].number, number, wake: move wake }
+}
+
+/// Ends the wait of one joiner, whoever woke it.
+priv fn FlightState.leave<T: std.Storable + std.Clone>(mut s: FlightState<T>, flight: u64, number: u64, cancelled: bool) -> Landing<T> {
+    let .Some(at) = s.flights.find_index() { x => x.number == flight } else { return .Shared { outcome: .Err(stopped()) } }
+    if s.flights[at].joiners.find_index({ j => j.number == number }) is .Some(i) {
+        if s.flights[at].joiners.try_remove(i) is .Some(j) { end_joiner(move j) }
+    }
+    let has_turn = s.flights[at].turn == .Some(number)
+    if has_turn { s.flights[at].turn = .None }
+    if has_turn && !cancelled { return .Fly }
+    let outcome: std.Result<core.Answer<T>, core.GatewayError> = .Err(core.GatewayError.Cancelled)
+    if !cancelled { outcome = s.flights[at].outcome.clone() ?? outcome }
+    if has_turn { s.hand_over(at) }
+    s.end_if_empty(at)
+    .Shared { outcome }
+}
+
+priv fn FlightState.land<T: std.Storable + std.Clone>(mut s: FlightState<T>, flight: u64, outcome: std.Result<core.Answer<T>, core.GatewayError>) {
+    let .Some(at) = s.flights.find_index() { x => x.number == flight } else { return }
+    let own = match outcome {
+        .Err(.Cancelled) | .Err(.Busy { .. }) => true,
+        _ => false,
+    }
+    if own && !s.flights[at].joiners.is_empty() {
+        s.hand_over(at)
+        return
+    }
+    s.flights[at].outcome = .Some(outcome.clone())
+    for j in s.flights[at].joiners { std.sync.Shared.with(j.wake) { x => x.release(1) } }
+    s.end_if_empty(at)
+}
+
+priv fn FlightState.hand_over<T: std.Storable>(mut s: FlightState<T>, at: u64) {
+    if s.flights[at].joiners.is_empty() {
+        s.flights[at].outcome = .Some(.Err(core.GatewayError.Cancelled))
+        return
+    }
+    s.flights[at].turn = .Some(s.flights[at].joiners[0].number)
+    std.sync.Shared.with(s.flights[at].joiners[0].wake) { x => x.release(1) }
+}
+
+priv fn FlightState.end_if_empty<T: std.Storable>(mut s: FlightState<T>, at: u64) {
+    if s.flights[at].outcome is .Some(_) && s.flights[at].joiners.is_empty() {
+        if s.flights.try_remove(at) is .Some(x) { end_flight(move x) }
+    }
+}

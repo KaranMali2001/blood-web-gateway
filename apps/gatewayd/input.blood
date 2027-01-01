@@ -1,5 +1,8 @@
 namespace gatewayd
 
+/// Fields of the first version, which agents may still send.
+priv const PROVIDER_FIELDS: [str; 4] = ["provider", "mode", "fallback_policy", "fallback_providers"]
+
 priv fn bad(field: str, message: str) -> ToolFailure {
     ToolFailure { code: "invalid_input", field: .Some(field.clone()), message: message.clone() }
 }
@@ -14,7 +17,7 @@ pub fn check_args(schema: str, raw: str) -> std.json.Value fails { ToolFailure }
     let known = member(rules, "properties")
     for key in keys.view_of() {
         if known.get_first_view(key) is .None {
-            fail bad(key, "unknown field $key")
+            fail bad(key, if PROVIDER_FIELDS.any({ f => f == key }) { "$key is no longer a field: the gateway chooses the provider" } else { "unknown field $key" })
         }
     }
     if rules.get_view("required") is .Some(.List { items }) {
@@ -194,29 +197,14 @@ priv fn max_cost(args: std.json.Value) -> Option<u64> {
     member(args, "max_cost_usd").as_f64().map { move usd => (usd * 1_000_000.0 + 0.000_001).to_u64() }
 }
 
-pub fn choice_of(args: std.json.Value) -> core.Choice fails { ToolFailure } {
-    let provider = core.ProviderId.parse(text_of(args, "provider") ?? "auto")
-    let mode: core.Mode = match text_of(args, "mode") ?? "" {
-        "" => if provider is .Some(_) { .Prefer } else { .Auto },
-        sent => {
-            if provider is .None {
-                fail bad("mode", "mode needs a provider")
-            }
-            if sent == "only" { .Only } else { .Prefer }
-        }
+/// For whom a call is made, and the id that ties its records together.
+pub struct Asker { pub caller: str, pub trace_id: str }
+
+pub fn choice_of(args: std.json.Value, asker: Asker) -> core.Choice {
+    core.Choice {
+        caller: asker.caller.clone(), trace_id: asker.trace_id.clone(),
+        level: text_of(args, "level") ?? "normal", max_cost_micro_usd: max_cost(args),
     }
-    let policy: core.FallbackPolicy = match text_of(args, "fallback_policy") ?? "" {
-        "none" => .None,
-        "on_error" => .OnError,
-        "on_low_quality" => .OnLowQuality,
-        "always_compare" => .AlwaysCompare,
-        _ => if mode == .Only { .None } else { .OnError },
-    }
-    let fallback: Vec<core.ProviderId> = []
-    for name in texts_of(args, "fallback_providers") {
-        if core.ProviderId.parse(name) is .Some(p) { fallback.push(p) }
-    }
-    core.Choice { mode, provider, policy, fallback: move fallback, max_cost_micro_usd: max_cost(args) }
 }
 
 pub fn search_request(args: std.json.Value) -> core.SearchRequest fails { ToolFailure } {
@@ -246,6 +234,9 @@ pub fn fetch_request(args: std.json.Value) -> core.FetchRequest needs { core.Url
     if force_refresh && page_range(args).offset > 0 {
         fail bad("force_refresh", "force_refresh works only with offset 0")
     }
+    if text_of(args, "find") is .Some(find) {
+        if !has_words(find) { fail bad("find", "find must have at least one word") }
+    }
     core.FetchRequest {
         url: checked_url(args)?,
         format: if text_of(args, "format") == .Some("text") { .Text } else { .Markdown },
@@ -262,10 +253,10 @@ pub struct PageRange {
 }
 
 pub fn page_range(args: std.json.Value) -> PageRange {
-    PageRange { offset: whole_of(args, "offset") ?? 0, max_chars: whole_of(args, "max_chars") ?? 20_000 }
+    PageRange { offset: whole_of(args, "offset") ?? 0, max_chars: whole_of(args, "max_chars") ?? (if text_of(args, "find") is .Some(_) { 4_000 } else { 20_000 }) }
 }
 
-pub fn research_request(args: std.json.Value) -> core.ResearchRequest {
+pub fn research_request(args: std.json.Value, asker: Asker) -> core.ResearchRequest {
     let (searches, pages): (u32, u32) = match text_of(args, "depth") ?? "standard" {
         "quick" => (1, 3),
         "deep" => (5, 10),
@@ -280,19 +271,15 @@ pub fn research_request(args: std.json.Value) -> core.ResearchRequest {
         queries: move queries,
         max_searches: whole_of(args, "max_searches").map({ move n => n.to_u32() }) ?? searches,
         max_pages: whole_of(args, "max_pages").map({ move n => n.to_u32() }) ?? pages,
-        choice: core.Choice { max_cost_micro_usd: max_cost(args) },
+        choice: choice_of(args, asker),
     }
 }
 
 pub fn crawl_request(args: std.json.Value) -> core.CrawlRequest needs { core.UrlGuard } fails { ToolFailure } {
     let map_only = text_of(args, "action") == .Some("map")
-    let max_pages = whole_of(args, "max_pages")
-    if !map_only && max_pages is .None {
-        fail bad("max_pages", "max_pages is required for a crawl")
-    }
     core.CrawlRequest {
         url: checked_url(args)?,
-        max_pages: (max_pages ?? 100).to_u32(),
+        max_pages: (whole_of(args, "max_pages") ?? (if map_only { 100 } else { 20 })).to_u32(),
         max_depth: (whole_of(args, "max_depth") ?? 2).to_u32(),
         map_only,
     }

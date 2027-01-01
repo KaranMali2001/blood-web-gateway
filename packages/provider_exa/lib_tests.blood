@@ -77,11 +77,11 @@ test "exa: search sends the exact body" {
     let call = search_call(req)
     assert call.url == "https://api.exa.ai/search"
     assert call.headers.get("x-api-key") == .Some(provider_kit.TEST_KEY)
-    assert sent(call) == "{\"query\":\"q\",\"type\":\"auto\",\"numResults\":10,\"contents\":{\"highlights\":true,\"maxAgeHours\":1},\"includeDomains\":[\"a.com\"],\"excludeDomains\":[\"b.com\"],\"startPublishedDate\":\"2026-12-25T00:00:00.000Z\",\"userLocation\":\"IN\"}"
+    assert sent(call) == "{\"query\":\"q\",\"type\":\"auto\",\"numResults\":10,\"contents\":{\"highlights\":true,\"text\":{\"maxCharacters\":100000},\"maxAgeHours\":1},\"includeDomains\":[\"a.com\"],\"excludeDomains\":[\"b.com\"],\"startPublishedDate\":\"2026-12-25T00:00:00.000Z\",\"userLocation\":\"IN\"}"
 }
 
 test "exa: search sends only required fields by default" {
-    assert sent(search_call(core.SearchRequest { query: "q", num_results: 0 })) == "{\"query\":\"q\",\"type\":\"auto\",\"numResults\":1,\"contents\":{\"highlights\":true}}"
+    assert sent(search_call(core.SearchRequest { query: "q", num_results: 0 })) == "{\"query\":\"q\",\"type\":\"auto\",\"numResults\":1,\"contents\":{\"highlights\":true,\"text\":{\"maxCharacters\":100000}}}"
     assert sent(search_call(core.SearchRequest { query: "q", num_results: 9_999 })).contains("\"numResults\":100,")
 }
 
@@ -222,9 +222,9 @@ test "exa: capabilities values" {
     let c = capabilities()
     assert c.search == core.OpCaps {
         supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true,
-        max_results: 100, max_parallel: 4, per_minute: .Some(600),
+        max_results: 100, max_parallel: 8, per_second: .Some(10), per_minute: .Some(600),
     }
-    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(6_000) }
+    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(6_000), min_age_s: .Some(0) }
     assert !c.map.supported && !c.crawl.supported
 }
 
@@ -276,7 +276,7 @@ test "exa: max age rounds down to hours and force refresh is 0" {
         let req = core.FetchRequest { url: "https://x.test/a", max_age_s: .Some(w.0) }
         assert sent(fetch_call(req)) == "{\"urls\":[\"https://x.test/a\"],\"text\":true,\"maxAgeHours\":${w.1}}"
         let ask = core.SearchRequest { query: "q", max_age_s: .Some(w.0) }
-        assert sent(search_call(ask)).contains("\"contents\":{\"highlights\":true,\"maxAgeHours\":${w.1}}")
+        assert sent(search_call(ask)).contains("\"contents\":{\"highlights\":true,\"text\":{\"maxCharacters\":100000},\"maxAgeHours\":${w.1}}")
     }
     let fresh = core.FetchRequest { url: "https://x.test/a", max_age_s: .Some(7_200), force_refresh: true }
     assert sent(fetch_call(fresh)).contains("\"maxAgeHours\":0}")
@@ -299,17 +299,74 @@ test "exa: every status tag maps" {
         assert e.kind == w.1 && e.message == "exa fetch: ${w.0} 500" && e.may_have_billed
     }
     let untagged = fetch_error(provider_kit.reply(200, "{\"results\":[],\"statuses\":[{\"status\":\"error\"}]}"), page())
-    assert untagged.kind == .Other && !untagged.may_have_billed
+    assert untagged.kind == .Other && untagged.may_have_billed
 }
 
-test "exa: fetch crawled is not marked cached" {
-    let body = "{\"results\":[{\"text\":\"a\"}],\"statuses\":[{\"status\":\"success\",\"source\":\"crawled\"}]}"
-    assert !fetch_reply(body, page())?.maybe_provider_cached
-    assert fetch_reply("{\"results\":[{\"text\":\"a\"}]}", page())?.maybe_provider_cached
+test "exa: only a crawled page is live, and a cached one promises no age" {
+    let want: Vec<(str, core.PageAge)> = [("crawled", .Live), ("cached", .Unknown)]
+    for w in want {
+        let body = "{\"results\":[{\"text\":\"a\"}],\"statuses\":[{\"status\":\"success\",\"source\":\"${w.0}\"}]}"
+        let r = fetch_reply(body, core.FetchRequest { url: "https://x.test/a", max_age_s: .Some(3_600) })?
+        assert r.age == w.1 && r.maybe_provider_cached == (w.1 == .Unknown)
+    }
+    let silent = fetch_reply("{\"results\":[{\"text\":\"a\"}]}", page())?
+    assert silent.age == .Unknown && silent.maybe_provider_cached
 }
 
 test "exa: text format is not applied" {
     let req = core.FetchRequest { url: "https://x.test/a", format: .Text }
     assert fetch_reply("{\"results\":[{\"text\":\"a\"}]}", req)?.not_applied == ["format"]
     assert fetch_reply("{\"results\":[{\"text\":\"a\"}]}", page())?.not_applied.is_empty()
+}
+
+test "exa: lite keeps every filter it takes, and costs 4,000 micro-dollars" {
+    let req = core.SearchRequest {
+        query: "q", mode: .Some("lite"), freshness_days: .Some(7), country: .Some("in"),
+        include_domains: ["a.com"], exclude_domains: ["b.com"],
+    }
+    assert sent(search_call(req)) == "{\"query\":\"q\",\"type\":\"lite\",\"numResults\":10,\"contents\":{\"highlights\":true},\"includeDomains\":[\"a.com\"],\"excludeDomains\":[\"b.com\"],\"startPublishedDate\":\"2026-12-25T00:00:00.000Z\",\"userLocation\":\"IN\"}"
+    assert sent(search_call(core.SearchRequest { patient: true, ..req.clone() })).contains("\"text\":{\"maxCharacters\":100000}")
+    assert estimate_search(req)[0].amount == 4_000
+    assert estimate_search(core.SearchRequest { query: "q", mode: .Some("lite"), num_results: 12 })[0].amount == 6_000
+    provide { std.sys.SystemFs } {
+        assert search_reply(fixture("search_lite.json"), req)?.usage == [core.Usage { unit: .MicroUsd, amount: 4_000, exact: true }]
+    }
+}
+
+test "exa: lite with a page age and unknown modes fail without a call" {
+    let want: Vec<(core.SearchRequest, core.ErrorKind)> = [
+        (core.SearchRequest { query: "q", mode: .Some("lite"), max_age_s: .Some(3_600) }, .Unsupported),
+        (core.SearchRequest { query: "q", mode: .Some("lite"), force_refresh: true }, .Unsupported),
+        (core.SearchRequest { query: "q", mode: .Some("fast") }, .BadRequest),
+    ]
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        for w in want {
+            assert provider_kit.error_of(try search(provider_kit.test_config(), w.0)).kind == w.1
+        }
+        let read = core.FetchRequest { url: "https://x.test/a", mode: .Some("lite") }
+        assert provider_kit.error_of(try fetch(provider_kit.test_config(), read)).kind == .BadRequest
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "exa: page text comes beside the hits, and only a whole one is marked complete" {
+    let body = sent(search_call(core.SearchRequest { query: "q" }))
+    assert body.contains("\"contents\":{\"highlights\":true,\"text\":{\"maxCharacters\":100000}}")
+    let full = std.text.repeat("a", 99_999)
+    let cut = std.text.repeat("a", 100_000)
+    let found = "{\"results\":[{\"url\":\"https://a.com/1\",\"title\":\"One\",\"text\":\"$full\"},{\"url\":\"https://a.com/2\",\"text\":\"$cut\"},{\"url\":\"https://a.com/3.pdf\",\"text\":\"a\"},{\"url\":\"https://a.com/4\"}]}"
+    let r = search_reply(found, core.SearchRequest { query: "q" })?
+    assert [(p.url.clone(), p.complete, p.age) for p in r.pages] == [
+        ("https://a.com/1", true, core.PageAge.Unknown), ("https://a.com/2", false, .Unknown), ("https://a.com/3.pdf", false, .Unknown),
+    ]
+    assert r.pages[0].text == full && r.pages[0].title == .Some("One")
+    assert r.value.len() == 4 && r.value.all({ h => h.snippet.is_empty() })
+}
+
+test "exa: a cached page after a forced refresh comes back with its cost and no known age" {
+    let req = core.FetchRequest { url: "https://x.test/a", force_refresh: true }
+    let body = "{\"results\":[{\"text\":\"a\"}],\"statuses\":[{\"status\":\"success\",\"source\":\"cached\"}],\"costDollars\":{\"total\":0.001}}"
+    let r = fetch_reply(body, req)?
+    assert r.age == .Unknown && r.usage == [core.Usage { unit: .MicroUsd, amount: 1_000, exact: true }]
+    assert fetch_reply(body.replace("cached", "crawled"), req)?.age == .Live
 }

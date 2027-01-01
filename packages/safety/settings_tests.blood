@@ -3,18 +3,18 @@ namespace safety
 priv fn all_keys() -> Secrets {
     let secrets = Secrets.empty()
     for p in core.ProviderId.all() {
-        secrets.keys.push((p, "made-up-${p.name()}"))
+        secrets.keys.push((p.name(), "made-up-${p.name()}"))
     }
     secrets
 }
 
-priv fn provider(s: Settings, p: core.ProviderId) -> view ProviderSettings {
-    for i in 0..s.providers.len() {
-        if s.providers[i].provider == p {
-            return s.providers[i]
+priv fn provider(s: Settings, p: core.ProviderId) -> view AccountSettings {
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].account == core.Account.main(p) {
+            return s.accounts[i]
         }
     }
-    s.providers[0]
+    s.accounts[0]
 }
 
 priv fn off_reason(s: Settings, p: core.ProviderId) -> str {
@@ -37,51 +37,85 @@ priv fn example() -> str needs { std.sys.Fs } {
     std.text.from_utf8_slice(std.sys.Fs.read("config/gateway.example.toml") ?? []) ?? ""
 }
 
+/// The example of version 1, as released: `git show main:config/gateway.example.toml`.
+priv fn version_1() -> str needs { std.sys.Fs } {
+    std.text.from_utf8_slice(std.sys.Fs.read("packages/safety/fixtures/gateway.v1.toml") ?? []) ?? ""
+}
+
+priv const OLD_ROUTING: str = "routing lists are no longer used; see [levels]"
 priv const CREDITS: str = "unit = \"credit\", period = \"month\", cap = 10, usd_per_unit = 0.001"
 
-test "example file gives the nine limits" {
+priv fn released_limits() -> Vec<core.Limit> {
+    [
+        core.Limit { account: "exa-main", provider: .Exa, unit: .MicroUsd, cap: 10_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        core.Limit { account: "octen-main", provider: .Octen, unit: .MicroUsd, cap: 5_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000 },
+        core.Limit { account: "tavily-main", provider: .Tavily, unit: .MilliCredit, cap: 1_000_000, reset: .MonthStart, nano_usd_per_unit: 8_000 },
+        core.Limit { account: "brave-main", provider: .Brave, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 5_000_000 },
+        core.Limit { account: "you-main", provider: .You, unit: .MicroUsd, cap: 10_000_000, reset: .Once { at_ms: 1_806_537_600_000 }, nano_usd_per_unit: 1_000 },
+        core.Limit { account: "jina-main", provider: .Jina, unit: .Token, cap: 10_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 50 },
+        core.Limit { account: "serpapi-main", provider: .SerpApi, unit: .Request, cap: 250, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 25_000_000 },
+        core.Limit { account: "brightdata-main", provider: .BrightData, unit: .Request, cap: 4_500, reset: .MonthStart, nano_usd_per_unit: 1_500_000 },
+        core.Limit { account: "firecrawl-main", provider: .Firecrawl, unit: .MilliCredit, cap: 1_000_000, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 2_000 },
+        core.Limit { account: "parallel-main", provider: .Parallel, unit: .MicroUsd, cap: 4_500_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        core.Limit { account: "keenable-main", provider: .Keenable, unit: .Request, cap: 100_000, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 4_000_000 },
+    ]
+}
+
+test "a version 1 file keeps its limits, on main accounts" {
     provide { std.sys.Host } {
-        let s = parse_settings(example(), all_keys())?
-        assert s.warnings.is_empty()
-        let you_end = std.time.days_from_civil(std.time.parse_date("2027-04-01")?) * 86_400_000
-        assert you_end == 1_806_537_600_000
-        let expected: Vec<core.Limit> = [
-            core.Limit { provider: .Exa, unit: .MicroUsd, cap: 10_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
-            core.Limit { provider: .Octen, unit: .MicroUsd, cap: 5_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000 },
-            core.Limit { provider: .Tavily, unit: .Credit, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 8_000_000 },
-            core.Limit { provider: .Brave, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 5_000_000 },
-            core.Limit { provider: .You, unit: .MicroUsd, cap: 10_000_000, reset: .Once { at_ms: you_end }, nano_usd_per_unit: 1_000 },
-            core.Limit { provider: .Jina, unit: .Token, cap: 10_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 50 },
-            core.Limit { provider: .SerpApi, unit: .Request, cap: 250, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 25_000_000 },
-            core.Limit { provider: .BrightData, unit: .Request, cap: 4_500, reset: .MonthStart, nano_usd_per_unit: 1_500_000 },
-            core.Limit { provider: .Firecrawl, unit: .Credit, cap: 1_000, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 2_000_000 },
-        ]
-        assert s.providers.len() == expected.len()
+        let s = parse_settings(version_1(), all_keys())?
+        let expected = released_limits()
+        assert s.accounts.len() == expected.len()
         for i in 0..expected.len() {
-            assert s.providers[i].provider == expected[i].provider
-            assert s.providers[i].limits == [expected[i]]
-            assert s.providers[i].off_reason == .None
-            let .Some(c) = s.providers[i].config else { fail std.Malformed { at: i } }
+            let a = s.accounts[i]
+            assert a.account == core.Account.main(expected[i].provider)
+            if expected[i].provider == .Parallel || expected[i].provider == .Keenable {
+                assert a.limits.is_empty()
+                assert a.off_reason == .Some("no limit set in gateway.toml")
+                continue
+            }
+            assert a.limits == [expected[i].clone()]
+            assert a.off_reason == .None
+            let .Some(c) = a.config else { fail std.Malformed { at: i } }
             assert c.key.expose().to_owned() == "made-up-${expected[i].provider.name()}"
             assert c.zone == (if expected[i].provider == .BrightData { "gateway_serp" } else { "" })
             assert c.base_url == .None
         }
+        assert s.levels == parse_settings("", all_keys())?.levels
+        assert s.queue.running == 16
+        assert s.max_attempts == 3
+        assert !s.allow_paid
+        assert s.warnings == [OLD_ROUTING]
+    }
+}
+
+test "the example file is what the defaults say" {
+    provide { std.sys.Host } {
+        let s = parse_settings(example(), all_keys())?
+        assert s.warnings.is_empty()
+        let expected = released_limits()
+        assert s.accounts.len() == expected.len()
+        for i in 0..expected.len() {
+            let kept: u64 = if expected[i].provider == .Firecrawl { 300_000 } else { 0 }
+            assert s.accounts[i].limits == [core.Limit { keep_for_crawl: kept, ..expected[i].clone() }]
+            assert s.accounts[i].off_reason == .None
+        }
+        let defaults = parse_settings("", all_keys())?
+        assert s.levels == defaults.levels
+        assert s.queue == defaults.queue
     }
 }
 
 test "defaults fill missing keys" {
     provide { std.sys.Host } {
-        for text in ["", example(), "[daemon]\n[routing]\nsearch = []\n[cache]"] {
+        for text in ["", example(), "[daemon]\n[routing]\n[cache]"] {
             let s = parse_settings(text, all_keys())?
             assert s.port == 43_127
             assert s.workers == 16
             assert s.call_timeout_ms == 45_000
             assert s.attempt_timeout_ms == 15_000
-            assert s.search == [.Exa, .Octen, .Brave, .You, .Tavily, .Firecrawl, .SerpApi, .BrightData, .Jina]
-            assert s.fetch == [.Tavily, .Exa, .You, .Firecrawl, .Jina]
-            assert s.fetch_browser == [.Firecrawl]
-            assert s.crawl == [.Firecrawl, .Tavily]
-            assert s.max_attempts == 3
+            assert s.queue == QueueSettings { running: 20, room: 100, wait_ms: 15_000, late_after_ms: 5_000, late_wait_ms: 60_000 }
+            assert s.max_attempts == 11
             assert !s.allow_paid
             assert s.cache_enabled
             assert s.cache_max_bytes == 1_073_741_824
@@ -99,8 +133,10 @@ test "given values replace the defaults" {
 port = 5000
 workers = 64
 call_timeout_ms = 9000
+[queue]
+running = 30
+late_after_ms = 0
 [routing]
-search = ["jina", "brave"]
 max_attempts = 9
 allow_paid = true
 [cache]
@@ -111,7 +147,7 @@ search_ttl = "30d"
     assert s.port == 5_000
     assert s.workers == 64
     assert s.attempt_timeout_ms == 9_000
-    assert s.search == [.Jina, .Brave]
+    assert s.queue == QueueSettings { running: 30, room: 100, wait_ms: 9_000, late_after_ms: 0, late_wait_ms: 60_000 }
     assert s.max_attempts == 9
     assert s.allow_paid
     assert !s.cache_enabled
@@ -142,31 +178,30 @@ test "broken toml stops" {
 
 test "bad routing value warns" {
     let s = parse_settings("""
+[queue]
+running = 41
+room = 3
+wait_ms = 45001
 [routing]
-search = ["brave", "made-up", "brave", "exa"]
-fetch = ["made-up"]
+search = ["brave", "made-up"]
 crawl = "tavily"
-max_attempts = 10
+max_attempts = 12
 allow_paid = "yes"
 [cache]
 enabled = 1
 max_bytes = 5
 page_ttl = "0s"
 """, all_keys())?
-    assert s.search == [.Brave, .Exa]
-    assert s.fetch == [.Tavily, .Exa, .You, .Firecrawl, .Jina]
-    assert s.crawl == [.Firecrawl, .Tavily]
-    assert s.max_attempts == 3
+    assert s.max_attempts == 11
     assert !s.allow_paid
     assert s.cache_enabled
     assert s.cache_max_bytes == 1_073_741_824
     assert s.page_ttl_ms == 21_600_000
     assert s.warnings == [
-        "unknown provider left out: routing.search.1",
-        "repeated provider left out: routing.search.2",
-        "unknown provider left out: routing.fetch.0",
-        "no usable provider in routing.fetch; using the default",
-        "bad setting: routing.crawl; using the default",
+        "bad setting: queue.running; using the default",
+        "bad setting: queue.room; using the default",
+        "bad setting: queue.wait_ms; using the default",
+        "routing lists are no longer used; see [levels]",
         "bad setting: routing.max_attempts; using the default",
         "bad setting: routing.allow_paid; using the default",
         "bad setting: cache.enabled; using the default",
@@ -194,13 +229,16 @@ test "bad limits name their key" {
         ("unit = \"euro\", period = \"month\", cap = 10, usd_per_unit = 1", "unit"),
         ("unit = \"credit\", period = \"month\", usd_per_unit = 1", "cap"),
         ("unit = \"credit\", period = \"month\", cap = -1, usd_per_unit = 1", "cap"),
-        ("unit = \"credit\", period = \"month\", cap = 1.5, usd_per_unit = 1", "cap"),
+        ("unit = \"credit\", period = \"month\", cap = 1.0005, usd_per_unit = 1", "cap"),
+        ("unit = \"request\", period = \"month\", cap = 1.5, usd_per_unit = 1", "cap"),
         ("unit = \"credit\", period = \"month\", cap = nan, usd_per_unit = 1", "cap"),
         ("unit = \"credit\", period = \"month\", cap = 1000000000001, usd_per_unit = 1", "cap"),
         ("unit = \"usd\", period = \"month\", cap = 0.0000001, usd_per_unit = 1", "cap"),
         ("unit = \"credit\", period = \"month\", cap = 10", "usd_per_unit"),
         ("unit = \"credit\", period = \"month\", cap = 10, usd_per_unit = -0.1", "usd_per_unit"),
         ("unit = \"usd\", period = \"month\", cap = 10, usd_per_unit = 2", "usd_per_unit"),
+        ("$CREDITS, keep_for_crawl = 11", "keep_for_crawl"),
+        ("$CREDITS, keep_for_crawl = -1", "keep_for_crawl"),
         ("unit = \"credit\", cap = 10, usd_per_unit = 1", "period"),
         ("unit = \"credit\", period = \"year\", cap = 10, usd_per_unit = 1", "period"),
     ]
@@ -214,6 +252,13 @@ test "bad limits name their key" {
     let list = parse_settings("[providers.exa]\nlimits = [{ $CREDITS }, 5]", all_keys())?
     assert off_reason(list, .Exa) == "bad setting: providers.exa.limits.1"
     assert off_reason(exa_with("unit = \"credit\", period = \"month\", cap = 10, usd_per_unit = 0")?, .Exa) == "on"
+}
+
+test "credits are written whole and counted in thousandths" {
+    let s = exa_with("unit = \"credit\", period = \"month\", cap = 1000.25, usd_per_unit = 0.008, keep_for_crawl = 300")?
+    assert provider(s, .Exa).limits == [
+        core.Limit { account: "exa-main", provider: .Exa, unit: .MilliCredit, cap: 1_000_250, reset: .MonthStart, nano_usd_per_unit: 8_000, keep_for_crawl: 300_000 },
+    ]
 }
 
 test "off reasons follow their order" {
@@ -317,5 +362,25 @@ test "reset rules" {
     ]
     for c in bad {
         assert off_reason(exa_with("$base, ${c.0}")?, .Exa) == "bad setting: providers.exa.limits.0.${c.1}"
+    }
+}
+
+test "an account with a provider's bare name is refused" {
+    assert refusal("[accounts.exa]\nprovider = \"exa\"\n[accounts.exa-main]\nprovider = \"exa\"")
+        == "gateway.toml: accounts.exa has the bare name of a provider; call it exa-main or exa-2"
+}
+
+test "a misspelled key stops an account and only warns in an old block" {
+    let cases: Vec<(str, str)> = [
+        ("enabeld = false\nlimits = [{ $CREDITS }]", "enabeld"),
+        ("limits = [{ $CREDITS }, { unit = \"request\", period = \"once\", expire = \"2027-04-01\", cap = 1, usd_per_unit = 1 }]", "limits.1.expire"),
+        ("limits = [{ $CREDITS, keep_for_crawls = 3 }]", "limits.0.keep_for_crawls"),
+        ("limits = [{ caps = 3 }]", "limits.0.caps"),
+        ("limit = [{ $CREDITS }]", "limit"),
+    ]
+    for c in cases {
+        assert refusal("[accounts.exa-2]\nprovider = \"exa\"\n${c.0}") == "gateway.toml: unknown key accounts.exa-2.${c.1}"
+        let old = parse_settings("[providers.exa]\n${c.0}", all_keys())?
+        assert old.warnings == ["unknown key providers.exa.${c.1} is ignored"]
     }
 }

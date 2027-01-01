@@ -3,13 +3,17 @@ namespace live_check
 priv fn unit_name(u: core.Unit) -> str {
     match u {
         .MicroUsd => "usd",
-        .Credit => "credit",
+        .MilliCredit => "credit",
         .Request => "request",
         .Token => "token",
     }
 }
 
 fn amount_text(u: core.Usage) -> str {
+    if u.unit == .MilliCredit {
+        // The usage file keeps whole credits.
+        return "${u.amount / core.MILLI_PER_CREDIT + (if u.amount % core.MILLI_PER_CREDIT == 0 { 0 } else { 1 })}"
+    }
     if u.unit != .MicroUsd {
         return "${u.amount}"
     }
@@ -25,10 +29,11 @@ fn usage_text(usage: Vec<core.Usage>) -> str {
     if parts.is_empty() { "not reported" } else { std.text.join(parts, ", ") }
 }
 
-fn usage_lines(time: str, p: core.ProviderId, operation: str, usage: Vec<core.Usage>) -> str {
+fn usage_lines(time: str, a: core.Account, operation: str, usage: Vec<core.Usage>) -> str {
     let out: str = ""
+    let account = if a.is_main() { "" } else { ", \"account\": \"${a.id}\"" }
     for u in usage {
-        out.push("{\"time\": \"$time\", \"provider\": \"${p.name()}\", \"operation\": \"$operation\", \"unit\": \"${unit_name(u.unit)}\", \"amount\": ${amount_text(u)}}\n")
+        out.push("{\"time\": \"$time\", \"provider\": \"${a.provider.name()}\"$account, \"operation\": \"$operation\", \"unit\": \"${unit_name(u.unit)}\", \"amount\": ${amount_text(u)}}\n")
     }
     out
 }

@@ -106,17 +106,31 @@ priv fn with_router(setup: Setup, token: view std.Redacted<str>) -> u8
 {
     let state = std.sync.Shared.new_mutex<router.State>(router.State.new())
     defer std.sync.Shared.release_mutex(move state)
-    let searches = std.sync.SingleFlight.new<str, core.Answer<Vec<core.SearchHit>>, core.GatewayError>()
-    defer std.sync.SingleFlight.release(move searches)
-    let fetches = std.sync.SingleFlight.new<str, core.Answer<core.FetchedPage>, core.GatewayError>()
-    defer std.sync.SingleFlight.release(move fetches)
+    let searches = router.Flights.new<Vec<core.SearchHit>>()
+    defer router.Flights.release(move searches)
+    let fetches = router.Flights.new<core.FetchedPage>()
+    defer router.Flights.release(move fetches)
     let job_cfg = jobs.Config {}
     provide { core.UrlGuard.Live, core.Providers.Live(setup.providers) } {
         let settings = setup.settings.clone()
         settings.off.append_move(wrong_units(settings))
         let router_cfg = router.Config { off: settings.off.clone(), ..setup.router.clone() }
-        provide { core.Router.Live(router_cfg, state, searches, fetches) } { provide { core.Router.Counted(setup.router.cache_enabled) } { provide { core.Jobs.Live(job_cfg) } {
-            run_daemon(settings, token, job_cfg, setup.usage_path, setup.redactor.clone(), state)
-        } } }
+        let telemetry_path = settings.telemetry_path()
+        let running = settings.queue.running
+        let recorder = telemetry.Recorder.new(VERSION)
+        defer telemetry.Recorder.release(move recorder)
+        let code: u8 = 1
+        // The saver has a scope of its own: the daemon may have to cancel everything in its scope, and the last records are still to be saved.
+        scope {
+            let saving = fork { telemetry.saver(recorder, telemetry.SaverConfig { path: telemetry_path.clone() }) }
+            provide { core.Places.Live(running), core.Telemetry.Live(recorder) } { provide { core.Router.Live(router_cfg, state, searches, fetches) } {
+                provide { core.Router.Counted(setup.router.cache_enabled) } { provide { core.Jobs.Live(job_cfg) } {
+                    code = run_daemon(settings, token, job_cfg, setup.usage_path, setup.redactor.clone(), state)
+                } }
+            } }
+            recorder.stop()
+            saving.join_ok()
+        }
+        code
     }
 }

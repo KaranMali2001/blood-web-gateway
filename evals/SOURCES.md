@@ -12,3 +12,14 @@
 - MCP transport: https://modelcontextprotocol.io/specification/2025-06-18/basic/transports.md
 
 The gateway's `web_search` reply shape is assumed: `structuredContent.results[]` (or the same as JSON text) with `title`, `url`, `snippet`.
+
+Added for the provider test (V18), read 1 Jan 2027. The requests copy the adapters in `packages/provider_*`, whose `SOURCES.md` list their docs.
+
+- Parallel: https://docs.parallel.ai/getting-started/pricing.md, https://docs.parallel.ai/search/modes.md (`fast` $1 per 1,000, 10 results included)
+- Keenable: https://docs.keenable.ai/pricing (100,000 free requests a month)
+- Exa: https://exa.ai/docs/admin/pricing.md (`lite` $4, `auto` $7 per 1,000)
+- You.com: https://you.com/docs/openapi/web-search.json (`extraction.extraction_mode: highlights`), https://you.com/docs/administration/billing.md
+- Brave: `extra_snippets` on the web search reference page, https://api-dashboard.search.brave.com/documentation/pricing/index.html.md
+- Octen: `result_type: dynamic` on the search reference page
+- Bright Data: https://docs.brightdata.com/products/serp-api/features.md (`x-unblock-resolve-links`, about 37 to 42 s more at 10; `brd_json=parsed_light`)
+- Tavily: https://docs.tavily.com/documentation/api-reference/endpoint/usage.md, /documentation/rate-limits.md (`/usage`: 10 readings in 10 minutes)

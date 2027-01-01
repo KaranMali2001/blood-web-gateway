@@ -1,0 +1,204 @@
+namespace telemetry
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Counted {
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct Times {
+    pub avg_ms: u64 = 0,
+    pub p95_ms: u64 = 0,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct AccountReport {
+    pub account: str,
+    pub provider: str,
+    pub operation: str,
+    /// Calls that were sent, so without `skipped`.
+    pub calls: u64 = 0,
+    pub ok: u64 = 0,
+    /// Times this account was passed over.
+    pub skipped: u64 = 0,
+    /// Of the calls that worked.
+    pub time: Times = Times {},
+    pub cost_micro_usd: u64 = 0,
+    pub errors: Vec<Counted> = [],
+}
+
+/// One name and label of `minutes` over the whole period. The average is `sum / count`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct GaugeReport {
+    pub name: str,
+    pub label: str,
+    pub count: u64,
+    pub sum: u64,
+    pub max: u64,
+}
+
+/// How many answers one account gave in one level. `mode` is the one its level names.
+@derive(std.Eq, std.Show, std.Json, sql.Row)
+pub struct Answered {
+    pub operation: str,
+    pub level: str,
+    pub account: str,
+    pub mode: Option<str>,
+    pub calls: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Report {
+    pub from_ms: i64,
+    pub calls: u64 = 0,
+    /// `ok` and the error codes, most frequent first.
+    pub results: Vec<Counted> = [],
+    /// Cache results, most frequent first. `hit` and `from_search` are the calls the cache answered.
+    pub cache: Vec<Counted> = [],
+    /// Calls that had to wait for a place.
+    pub waited: u64 = 0,
+    /// Of all calls, also those that didn't wait.
+    pub wait: Times = Times {},
+    pub total: Times = Times {},
+    /// Every attempt counts, also when the record of its call was dropped.
+    pub accounts: Vec<AccountReport> = [],
+    pub gauges: Vec<GaugeReport> = [],
+    /// Calls answered as a task.
+    pub late: u64 = 0,
+    /// Since `answers_from_ms`.
+    pub answers: Vec<Answered> = [],
+}
+
+@derive(sql.Row)
+priv struct CallRow {
+    wait_ms: u64,
+    total_ms: u64,
+    cache: str,
+    result: str,
+    late: bool,
+}
+
+@derive(sql.Row)
+priv struct AttemptRow {
+    account: str,
+    provider: str,
+    operation: str,
+    ms: u64,
+    cost: u64,
+    skipped: bool,
+    error: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct GaugeRow {
+    name: str,
+    label: str,
+    count: u64,
+    sum: u64,
+    max: u64,
+}
+
+/// Reads `path` on a connection of its own, in one read-only transaction. Empty while there is no file.
+pub fn report(path: str, from_ms: i64, answers_from_ms: i64) -> Report needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    let out = Report { from_ms }
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return out }
+    provide { sql.sqlite.Open(path, busy_ms: 1_000) } {
+        sql.tx_with(.ReadOnly) { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                read_calls(mut out)?
+                read_accounts(mut out)?
+                read_gauges(mut out)?
+                out.answers = read_answers(answers_from_ms)?
+            }
+        }?
+    }
+    out
+}
+
+priv fn read_calls(mut out: Report) needs { sql.Db } fails { sql.Error } {
+    let from_ms = out.from_ms
+    let waits: Vec<u64> = []
+    let totals: Vec<u64> = []
+    for r in sql"SELECT json_extract(attributes, '$.\"gateway.wait_ms\"') AS wait_ms, duration_us / 1000 AS total_ms, json_extract(attributes, '$.\"gateway.cache\"') AS cache, coalesce(json_extract(attributes, '$.\"error.type\"'), 'ok') AS result, coalesce(json_extract(attributes, '$.\"gateway.late\"'), 0) AS late FROM spans WHERE kind = 2 AND start_ms >= $from_ms".query_as<CallRow>()? {
+        out.calls += 1
+        if r.wait_ms > 0 { out.waited += 1 }
+        if r.late { out.late += 1 }
+        waits.push(r.wait_ms)
+        totals.push(r.total_ms)
+        count_one(mut out.cache, r.cache)
+        count_one(mut out.results, r.result)
+    }
+    most_first(mut out.cache)
+    most_first(mut out.results)
+    out.wait = times(mut waits)
+    out.total = times(mut totals)
+}
+
+priv fn read_answers(from_ms: i64) -> Vec<Answered> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT json_extract(a.attributes, '$.\"gateway.operation\"') AS operation, json_extract(c.attributes, '$.\"gateway.level\"') AS level, json_extract(a.attributes, '$.\"gateway.account\"') AS account, nullif(json_extract(a.attributes, '$.\"gateway.answered_as\"'), '') AS mode, COUNT(*) AS calls FROM spans a JOIN spans c ON c.trace_id = a.trace_id AND c.kind = 2 WHERE a.kind = 3 AND a.start_ms >= $from_ms AND json_extract(a.attributes, '$.\"gateway.answered_as\"') IS NOT NULL GROUP BY 1, 2, 3, 4".query_as<Answered>()?
+}
+
+priv fn read_accounts(mut out: Report) needs { sql.Db } fails { sql.Error } {
+    let from_ms = out.from_ms
+    let speeds: Vec<Vec<u64>> = []
+    for r in sql"SELECT json_extract(attributes, '$.\"gateway.account\"') AS account, json_extract(attributes, '$.\"gateway.provider\"') AS provider, json_extract(attributes, '$.\"gateway.operation\"') AS operation, duration_us / 1000 AS ms, json_extract(attributes, '$.\"gateway.cost_micro_usd\"') AS cost, json_extract(attributes, '$.\"gateway.skipped\"') IS NOT NULL AS skipped, json_extract(attributes, '$.\"error.type\"') AS error FROM spans WHERE kind = 3 AND start_ms >= $from_ms".query_as<AttemptRow>()? {
+        let at: u64 = 0
+        while at < out.accounts.len() && !(out.accounts[at].account == r.account && out.accounts[at].operation == r.operation) { at += 1 }
+        if at == out.accounts.len() {
+            out.accounts.push(AccountReport { account: r.account.clone(), provider: r.provider.clone(), operation: r.operation.clone() })
+            speeds.push([])
+        }
+        add_attempt(mut out.accounts[at], mut speeds[at], r)
+    }
+    for i in 0..speeds.len() {
+        out.accounts[i].time = times(mut speeds[i])
+        most_first(mut out.accounts[i].errors)
+    }
+    out.accounts.sort_by() { a, b => if a.account == b.account { a.operation.cmp(b.operation) } else { a.account.cmp(b.account) } }
+}
+
+priv fn add_attempt(mut a: AccountReport, mut speeds: Vec<u64>, r: AttemptRow) {
+    a.cost_micro_usd = a.cost_micro_usd.saturating_add(r.cost)
+    if r.skipped {
+        a.skipped += 1
+        return
+    }
+    a.calls += 1
+    match r.error {
+        .Some(kind) => count_one(mut a.errors, kind),
+        .None => {
+            a.ok += 1
+            speeds.push(r.ms)
+        },
+    }
+}
+
+priv fn count_one(mut list: Vec<Counted>, name: str) {
+    for c in mut list {
+        if c.name == name {
+            c.count += 1
+            return
+        }
+    }
+    list.push(Counted { name: name.clone(), count: 1 })
+}
+
+priv fn most_first(mut list: Vec<Counted>) {
+    list.sort_by() { a, b => if a.count == b.count { a.name.cmp(b.name) } else { b.count.cmp(a.count) } }
+}
+
+priv fn times(mut ms: Vec<u64>) -> Times {
+    if ms.is_empty() { return Times {} }
+    ms.sort_u64()
+    let sum: u64 = 0
+    for n in ms { sum = sum.saturating_add(n) }
+    Times { avg_ms: sum / ms.len(), p95_ms: ms.get_cloned((ms.len() * 95 + 99) / 100 - 1) ?? 0 }
+}
+
+priv fn read_gauges(mut out: Report) needs { sql.Db } fails { sql.Error } {
+    let from_ms = out.from_ms
+    for g in sql"SELECT name, labels AS label, sum(count) AS count, sum(sum) AS sum, max(max) AS max FROM minutes WHERE minute_ms >= $from_ms GROUP BY name, labels ORDER BY name, labels".query_as<GaugeRow>()? {
+        out.gauges.push(GaugeReport { name: g.name.clone(), label: g.label.clone(), count: g.count, sum: g.sum, max: g.max })
+    }
+}

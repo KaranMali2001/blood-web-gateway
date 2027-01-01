@@ -4,7 +4,7 @@ pub const SNIPPET_CHARS: u64 = 500
 
 /// The only names allowed in `Reply.not_applied` and `Reply.post_filtered`.
 pub fn hint_names() -> Vec<str> {
-    ["include_domains", "exclude_domains", "freshness_days", "country", "language", "format"]
+    ["include_domains", "exclude_domains", "freshness_days", "country", "language", "format", "length", "max_age_s"]
 }
 
 /// Removes the key, also in its URL-encoded form.
@@ -72,7 +72,16 @@ pub fn micro_usd(usd: f64) -> u64 {
     if !(usd > 0.0) || usd > 1_000_000.0 {
         return 0
     }
-    let scaled = usd * 1_000_000.0
+    round_up(usd * 1_000_000.0)
+}
+
+/// Reported credits in thousandths, rounded up. `.None` for an amount that can't be right.
+pub fn milli_credits(credits: f64) -> Option<u64> {
+    if !(credits >= 0.0 && credits < 1_000_000_000.0) { return .None }
+    .Some(round_up(credits * core.MILLI_PER_CREDIT.to_f64()))
+}
+
+priv fn round_up(scaled: f64) -> u64 {
     let whole = (scaled + 0.000001).to_u64()
     if scaled - whole.to_f64() > 0.000001 { whole + 1 } else { whole }
 }

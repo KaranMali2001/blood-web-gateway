@@ -1,0 +1,21 @@
+{
+ "success": true,
+ "data": {
+  "web": [
+   {
+    "url": "https://www.firecrawl.dev/",
+    "title": "Firecrawl",
+    "description": "D",
+    "position": 1
+   },
+   {
+    "url": "https://docs.firecrawl.dev/features/search",
+    "title": "Search",
+    "description": "E",
+    "position": 2
+   }
+  ]
+ },
+ "id": "s2",
+ "creditsUsed": 2
+}

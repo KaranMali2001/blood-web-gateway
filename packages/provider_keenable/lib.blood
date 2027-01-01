@@ -1,0 +1,233 @@
+namespace provider_keenable
+
+priv const MAX_RESULTS: u32 = 50
+priv const MAX_EXCLUDE: u64 = 1_000
+priv const SNIPPET_MAX_LENGTH: u32 = 1_000
+/// Characters of up to 4 bytes, so a cut page still fits in `provider_kit.MAX_RESPONSE_BYTES`.
+priv const MAX_PAGE_CHARS: u64 = 2_000_000
+priv const MAX_AGE_S: u64 = 2_592_000
+priv const PRICE_SKU: str = "search.pro"
+
+@derive(std.Json)
+priv struct Spent { sku: Option<str>, credits: Option<f64>, paid: Option<bool> }
+@derive(std.Json)
+priv struct Hit { title: Option<str>, url: Option<str>, snippet: Option<str>, published_at: Option<str> }
+@derive(std.Json)
+priv struct Found { results: Option<Vec<Hit>>, usage: Option<Spent> }
+@derive(std.Json)
+priv struct Failure { status: Option<u16>, code: Option<str>, message: Option<str>, retry_after_seconds: Option<u64> }
+@derive(std.Json)
+priv struct Page {
+    url: Option<str>, title: Option<str>, content: Option<str>, published_at: Option<str>,
+    truncated: Option<bool>, stale: Option<bool>, usage: Option<Spent>, error: Option<Failure>,
+}
+@derive(std.Json)
+priv struct Pages { results: Option<Vec<Page>> }
+
+@derive(std.Json)
+priv struct Money { amount_decimal: str }
+@derive(std.Json)
+priv struct Price { sku: str, unit_price: Money }
+@derive(std.Json)
+priv struct Balance { available: Money }
+@derive(std.Json)
+priv struct Account { balance: Balance }
+@derive(std.Json)
+priv struct Billing { prices: Vec<Price>, account: Option<Account> }
+
+@derive(std.Json)
+priv struct ErrorBody { code: Option<str> }
+
+/// Searches and page reads share 10 requests a second, and the router counts them apart.
+priv const PER_SECOND_EACH: u32 = 5
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true,
+            max_results: MAX_RESULTS, max_parallel: 8, per_second: .Some(PER_SECOND_EACH),
+        },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 8, per_second: .Some(PER_SECOND_EACH), min_age_s: .Some(0) },
+    }
+}
+
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Request, amount: 1, exact: false }]
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
+    provider_kit.check_mode(.Keenable, req.mode, ["pro", "realtime"])?
+    let mode = req.mode.clone() ?? "pro"
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let sent = provider_kit.SentDomains { include: true, exclude: exclude.len() <= MAX_EXCLUDE }
+
+    // The docs forbid the `site` field next to `site:` in the query.
+    let one_site = include.len() == 1 && !req.query.contains("site:")
+    let query = req.query.clone()
+    if !include.is_empty() && !one_site {
+        query = "$query site:${std.text.join(include, " OR site:")}"
+    }
+    let ask = std.json.object()
+    ask.push("query", provider_kit.json_value(query))
+    ask.push("mode", provider_kit.json_value(mode))
+    ask.push("max_results", provider_kit.json_value(std.num.clamp(req.num_results, 1, MAX_RESULTS)))
+    ask.push("snippet_max_length", provider_kit.json_value(SNIPPET_MAX_LENGTH))
+    ask.push("disable_cards", provider_kit.json_value(true))
+    if one_site { ask.push("site", provider_kit.json_value(include[0])) }
+    if sent.exclude && !exclude.is_empty() { ask.push("exclude_domains", provider_kit.json_value(exclude)) }
+    if req.freshness_days is .Some(d) { ask.push("published_after", provider_kit.json_value("${std.num.max(d, 1)}d")) }
+    let not_applied: Vec<str> = []
+    if req.country is .Some(_) { not_applied.push("country") }
+    if req.language is .Some(_) { not_applied.push("language") }
+    if req.max_age_s is .Some(_) { not_applied.push("max_age_s") }
+
+    let res = provider_kit.send(cfg, post("https://api.keenable.ai/v1/search", ask.finish().encode(), req.timeout_ms), special)?
+    let found = provider_kit.decode<Found>(res)?
+    let .Some(results) = found.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let links: Vec<provider_kit.Link> = []
+    for r in results {
+        links.push(provider_kit.Link {
+            url: r.url.clone(), title: r.title.clone(), text: r.snippet.clone(), published_at: provider_kit.non_empty(r.published_at),
+        })
+    }
+    let (hits, skipped) = provider_kit.web_hits(links, .Keenable)
+    let g = provider_kit.guard_domains(move hits, include, exclude, sent)
+    core.Reply {
+        value: g.hits.clone(), usage: requests(found.usage), request_id: request_id(res),
+        post_filtered: g.post_filtered.clone(), not_applied: move not_applied, dropped: skipped.saturating_add(g.dropped),
+        maybe_provider_cached: true, paid: was_paid(found.usage),
+    }
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Request, amount: 1, exact: false }]
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    provider_kit.check_mode(.Keenable, req.mode, [])?
+    let max_age_s: Option<u64> = if req.force_refresh { .Some(0) } else { req.max_age_s.map { move s => std.num.min(s, MAX_AGE_S) } }
+    let content = std.json.object()
+    content.push("max_chars", provider_kit.json_value(MAX_PAGE_CHARS))
+    let urls: Vec<str> = [req.url.clone()]
+    let ask = std.json.object()
+    ask.push("urls", provider_kit.json_value(urls))
+    ask.push("content", content.finish())
+    if max_age_s is .Some(s) {
+        let retrieval = std.json.object()
+        retrieval.push("max_age_hours", provider_kit.json_value(s.to_f64() / 3_600.0))
+        ask.push("retrieval", retrieval.finish())
+    }
+
+    let res = provider_kit.send(cfg, post("https://api.keenable.ai/v1/fetch", ask.finish().encode(), req.timeout_ms), special)?
+    let pages = provider_kit.decode<Pages>(res)?.results.clone() ?? []
+    let .Some(page) = pages.get_cloned(0) else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    if page.error is .Some(e) { fail page_error(e, cfg.key.expose()) }
+    let .Some(text) = provider_kit.non_empty(page.content) else { fail provider_kit.bad_reply(res.status, "empty page") }
+    let not_applied: Vec<str> = []
+    if req.format is .Text { not_applied.push("format") }
+    if page.truncated == .Some(true) { not_applied.push("length") }
+    let age = page_age(page, if req.force_refresh { .None } else { max_age_s })
+    core.Reply {
+        value: core.FetchedPage {
+            title: provider_kit.non_empty(page.title), text, url: req.url.clone(),
+            final_url: provider_kit.non_empty(page.url).filter { u => u != req.url },
+            published_at: provider_kit.non_empty(page.published_at),
+        },
+        usage: requests(page.usage), request_id: request_id(res), not_applied: move not_applied,
+        maybe_provider_cached: age != .Live, age, paid: was_paid(page.usage),
+    }
+}
+
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url: "https://api.keenable.ai/v1/billing", auth: .Header { name: "X-API-Key" }, timeout_ms: 10_000,
+    }, special)?
+    let billing = provider_kit.decode<Billing>(res)?
+    let .Some(account) = billing.account else { fail provider_kit.bad_reply(res.status, "reply has no account") }
+    let .Some(left) = nano_usd(account.balance.available.amount_decimal) else { fail provider_kit.bad_reply(res.status, "balance is not a number") }
+    for p in billing.prices {
+        if p.sku == PRICE_SKU && nano_usd(p.unit_price.amount_decimal) is .Some(price) && price > 0 {
+            return core.OfficialQuota { unit: .Request, remaining: left / price }
+        }
+    }
+    fail provider_kit.bad_reply(res.status, "reply has no price for a search")
+}
+
+priv fn post(url: str, body: str, timeout_ms: u64) -> provider_kit.Call {
+    provider_kit.Call { url: url.clone(), auth: .Header { name: "X-API-Key" }, body_json: .Some(body.clone()), timeout_ms }
+}
+
+priv fn request_id(res: http.ClientResponse) -> Option<str> {
+    res.header("X-Request-Id")
+}
+
+priv fn requests(spent: Option<Spent>) -> Vec<core.Usage> {
+    let .Some(s) = spent else { return [] }
+    let .Some(credits) = s.credits else { return [] }
+    if !(credits >= 0.0 && credits <= 1_000_000.0) { return [] }
+    [core.Usage { unit: .Request, amount: credits.ceil().to_u64(), exact: true }]
+}
+
+priv fn was_paid(spent: Option<Spent>) -> bool {
+    if spent is .Some(s) { s.paid ?? false } else { false }
+}
+
+priv fn page_age(page: Page, asked_s: Option<u64>) -> core.PageAge {
+    if page.stale == .Some(true) { return .Unknown }
+    let .Some(spent) = page.usage else { return .Unknown }
+    if spent.sku == .Some("fetch.live") { return .Live }
+    if asked_s is .Some(seconds) && spent.sku == .Some("fetch") && page.stale == .Some(false) { return .UpTo { seconds } }
+    .Unknown
+}
+
+priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    if status < 400 { return .None }
+    let .Ok(e) = try std.json.decode<ErrorBody>(body) else { return .None }
+    let .Some(code) = e.code else { return .None }
+    .Some(kind_of(status, code))
+}
+
+priv fn kind_of(status: u16, code: str) -> core.ErrorKind {
+    match code {
+        "credentials_forbidden" => .AuthInvalid,
+        "private_url_not_allowed" => .BadRequest,
+        "search_failed_upstream" => .ServerError,
+        "target_timeout" => .Timeout,
+        "content_not_extracted" => .Refused,
+        c if c.starts_with("target_") => .Refused,
+        _ => provider_kit.default_kind(status),
+    }
+}
+
+priv fn page_error(e: Failure, key: str) -> core.ProviderError {
+    let status = e.status ?? 0
+    let code = e.code.clone() ?? "no code"
+    let kind = kind_of(status, code)
+    core.ProviderError {
+        kind,
+        http_status: .Some(200),
+        retry_after_ms: e.retry_after_seconds.map { move s => s.saturating_mul(1_000) },
+        message: provider_kit.clip(provider_kit.redact("keenable fetch: $status $code ${e.message.clone() ?? ""}", key), 300),
+        may_have_billed: kind is .ServerError | .Timeout | .Other,
+    }
+}
+
+/// Exact, because the docs give amounts as decimal strings with up to nine places. Debt counts as 0.
+priv fn nano_usd(text: str) -> Option<u64> {
+    let negative = text.starts_with("-")
+    let digits = if negative { text[1..text.len()].clone() } else { text.clone() }
+    let dot = digits.find(".") ?? digits.len()
+    let places = if dot < digits.len() { digits[dot + 1..digits.len()].clone() } else { "0" }
+    if places.len() > 9 { return .None }
+    let .Some(whole) = opt_u64(digits[0..dot]) else { return .None }
+    let .Some(part) = opt_u64("$places${"0".repeat(9 - places.len())}") else { return .None }
+    if negative { return .Some(0) }
+    .Some(whole.saturating_mul(1_000_000_000).saturating_add(part))
+}
+
+priv fn opt_u64(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}

@@ -96,7 +96,7 @@ test "capabilities match the provider's documents" {
             supported: true, browser: false, include_domains: true, exclude_domains: true, freshness: true, country: true, language: false,
             max_results: 100, max_parallel: 2, per_minute: .Some(10), resumable: false,
         },
-        fetch: core.OpCaps { supported: true, browser: true, max_results: 10, max_parallel: 2, per_minute: .Some(10) },
+        fetch: core.OpCaps { supported: true, browser: true, max_results: 10, max_parallel: 2, per_minute: .Some(10), min_age_s: .Some(0) },
         map: core.OpCaps { supported: true, max_results: 100, max_parallel: 2, per_minute: .Some(10) },
         crawl: core.OpCaps { supported: true, max_results: 100, max_parallel: 2, per_minute: .Some(2), resumable: true },
     }
@@ -106,7 +106,7 @@ test "search sends the exact body" {
     let req = core.SearchRequest {
         query: "rust \"async\"", num_results: 5, freshness_days: .Some(7), country: .Some("in"), include_domains: ["A.com"], exclude_domains: ["b.com"], timeout_ms: 9_000,
     }
-    assert body_of(.Search { req: req.clone() }) == "{\"query\":\"rust \\\"async\\\"\",\"limit\":5,\"sources\":[\"web\"],\"includeDomains\":[\"a.com\"],\"excludeDomains\":[\"b.com\"],\"tbs\":\"qdr:w\",\"country\":\"IN\",\"timeout\":9000}"
+    assert body_of(.Search { req: req.clone() }) == "{\"query\":\"rust \\\"async\\\"\",\"limit\":10,\"sources\":[\"web\"],\"includeDomains\":[\"a.com\"],\"tbs\":\"qdr:w\",\"country\":\"IN\",\"timeout\":9000}"
     assert body_of(.Search { req: a_search() }) == "{\"query\":\"q\",\"limit\":10,\"sources\":[\"web\"],\"timeout\":15000}"
     let r = run(provider_kit.reply(200, "{}"), .Search { req: req.clone() })
     assert r.sent[0].url == "https://api.firecrawl.dev/v2/search" && r.sent[0].timeout.total_ms == 9_000
@@ -118,7 +118,7 @@ test "search maps the reply" {
         let r = search_ok("search_ok", a_search())?
         assert r.value[0] == core.SearchHit { title: "T", url: "https://a.com/x", snippet: "D", rank: 1, provider: .Firecrawl }
         assert r.value.len() == 2 && r.request_id == .Some("s1") && r.maybe_provider_cached
-        assert r.usage == [core.Usage { unit: .Credit, amount: 2, exact: true }]
+        assert r.usage == [core.Usage { unit: .MilliCredit, amount: 2_000, exact: true }]
         assert search_ok("search_ok", core.SearchRequest { query: "q", num_results: 1 })?.value.len() == 1
         let missing = search_ok("search_missing_fields", a_search())?
         assert missing.dropped == 1 && missing.value.len() == 1 && missing.value[0].title == "https://a.com/x" && missing.usage.is_empty()
@@ -135,9 +135,22 @@ test "a hit outside the domain filters is dropped and counted" {
     }
 }
 
+test "never sends both domain lists, and drops a blocked site it paid for" {
+    provide { std.sys.SystemFs } {
+        let both = core.SearchRequest { query: "q", include_domains: ["firecrawl.dev"], exclude_domains: ["docs.firecrawl.dev"] }
+        let body = body_of(.Search { req: both.clone() })
+        assert body.contains("\"includeDomains\":[\"firecrawl.dev\"]") && !body.contains("excludeDomains")
+        let r = search_ok("search_both_lists", both)?
+        assert r.value.len() == 1 && r.value[0].url == "https://www.firecrawl.dev/"
+        assert r.dropped == 1 && r.post_filtered == ["exclude_domains"]
+        assert r.usage == [core.Usage { unit: .MilliCredit, amount: 2_000, exact: true }]
+        assert body_of(.Search { req: core.SearchRequest { query: "q", exclude_domains: ["b.com"] } }).contains("\"excludeDomains\":[\"b.com\"]")
+    }
+}
+
 test "search estimate rounds per 10" {
     for w in [(1u32, 2u64), (10, 2), (11, 4), (100, 20), (0, 2), (500, 20)] {
-        assert estimate_search(core.SearchRequest { query: "q", num_results: w.0 }) == [core.Usage { unit: .Credit, amount: w.1, exact: false }]
+        assert estimate_search(core.SearchRequest { query: "q", num_results: w.0 }) == [core.Usage { unit: .MilliCredit, amount: w.1 * 1_000, exact: false }]
     }
 }
 
@@ -181,7 +194,20 @@ test "fetch sends the exact body" {
     assert body_of(.Fetch { req: a_fetch() }) == "{\"url\":\"https://a.com/x\",\"formats\":[\"markdown\"],\"onlyMainContent\":true,\"maxAge\":21600000,\"timeout\":15000,\"parsers\":[{\"type\":\"pdf\",\"maxPages\":10}]}"
     let fast = run(provider_kit.reply(200, "{}"), .Fetch { req: core.FetchRequest { url: "https://a.com", timeout_ms: 10 } })
     assert fast.sent[0].url == "https://api.firecrawl.dev/v2/scrape" && fast.sent[0].timeout.total_ms == 1_000
-    assert estimate_fetch(a_fetch()) == [core.Usage { unit: .Credit, amount: 11, exact: false }]
+    assert estimate_fetch(a_fetch()) == [core.Usage { unit: .MilliCredit, amount: 11_000, exact: false }]
+}
+
+test "the age of a page follows the cache field, then maxAge" {
+    let minute = core.FetchRequest { url: "https://a.com", max_age_s: .Some(60) }
+    let live = core.FetchRequest { url: "https://a.com", force_refresh: true }
+    let cases: Vec<(core.FetchRequest, str, core.PageAge)> = [
+        (minute.clone(), "\"miss\"", .Live), (minute.clone(), "\"hit\"", .UpTo { seconds: 60 }), (minute.clone(), "null", .UpTo { seconds: 60 }),
+        (live.clone(), "null", .Live), (live.clone(), "\"hit\"", .Unknown),
+    ]
+    for c in cases {
+        let r = fetch_body("{\"success\":true,\"data\":{\"markdown\":\"x\",\"metadata\":{\"cacheState\":${c.1}}}}", c.0)?
+        assert r.age == c.2 && r.maybe_provider_cached == (c.2 != .Live)
+    }
 }
 
 test "fetch always sends maxAge" {
@@ -206,7 +232,7 @@ test "fetch maps the reply" {
         assert r.value == core.FetchedPage {
             title: .Some("Title"), text: "# Title\ntext", url: "https://a.com/x", final_url: .Some("https://a.com/x/"), content_type: .Some("text/html"),
         }
-        assert r.usage == [core.Usage { unit: .Credit, amount: 1, exact: true }] && r.not_applied.is_empty()
+        assert r.usage == [core.Usage { unit: .MilliCredit, amount: 1_000, exact: true }] && r.not_applied.is_empty()
         assert fetch_body(fixture("scrape_ok"), core.FetchRequest { url: "https://a.com/x", format: .Text })?.not_applied == ["format"]
     }
 }
@@ -227,6 +253,13 @@ test "target status maps by kind" {
             assert e.kind == w.1 && e.may_have_billed == w.2 && e.http_status == .Some(w.0)
         }
         assert provider_kit.error_of(try fetch_body(fixture("scrape_target_404"), a_fetch())).http_status == .Some(404)
+    }
+}
+
+test "a refused page costs what the reply says, or one credit when it says nothing" {
+    for (field, want) in [(",\"creditsUsed\":3", core.Usage.credits(3, true)), (",\"creditsUsed\":0", core.Usage.credits(0, true)), ("", core.Usage.credits(1, false))] {
+        let e = provider_kit.error_of(try fetch_body("{\"success\":true,\"data\":{\"markdown\":\"\",\"metadata\":{\"statusCode\":403$field}}}", a_fetch()))
+        assert e.kind == .Refused && e.usage == [want]
     }
 }
 
@@ -270,21 +303,21 @@ test "map sends no depth and keeps one site" {
             let r = map(provider_kit.test_config(), a_crawl())?
             assert r.value == ["https://a.com/p", "https://www.a.com/q"] && r.dropped == 2 && r.usage.is_empty()
         }
-        assert estimate_crawl(.Map, a_crawl()) == [core.Usage { unit: .Credit, amount: 1, exact: false }]
+        assert estimate_crawl(.Map, a_crawl()) == [core.Usage { unit: .MilliCredit, amount: 1_000, exact: false }]
     }
 }
 
 test "crawl always sends limit and depth" {
     provide { std.sys.SystemFs } {
-        assert body_of(.Start { req: a_crawl() }) == "{\"url\":\"https://a.com/docs\",\"limit\":20,\"maxDiscoveryDepth\":2,\"crawlEntireDomain\":false,\"allowExternalLinks\":false,\"allowSubdomains\":false,\"scrapeOptions\":{\"formats\":[\"markdown\"],\"onlyMainContent\":true,\"maxAge\":21600000,\"parsers\":[{\"type\":\"pdf\",\"maxPages\":1}]}}"
+        assert body_of(.Start { req: a_crawl() }) == "{\"url\":\"https://a.com/docs\",\"limit\":20,\"maxDiscoveryDepth\":2,\"crawlEntireDomain\":false,\"allowExternalLinks\":false,\"allowSubdomains\":false,\"ignoreQueryParameters\":true,\"scrapeOptions\":{\"formats\":[\"markdown\"],\"onlyMainContent\":true,\"maxAge\":21600000,\"parsers\":[{\"type\":\"pdf\",\"maxPages\":1}]}}"
         for w in [(0u32, 1u64), (100, 100), (std.u32.MAX, 100)] {
             let req = core.CrawlRequest { url: "https://a.com", max_pages: w.0, max_depth: 0 }
             assert body_of(.Start { req: req.clone() }).contains("\"limit\":${w.1},\"maxDiscoveryDepth\":0,")
-            assert estimate_crawl(.Crawl, req) == [core.Usage { unit: .Credit, amount: 2 * w.1, exact: false }]
+            assert estimate_crawl(.Crawl, req) == [core.Usage { unit: .MilliCredit, amount: 2_000 * w.1, exact: false }]
         }
         assert estimate_crawl(.Search, a_crawl()).is_empty()
         provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, fixture("crawl_start")))) } {
-            assert start_crawl(provider_kit.test_config(), a_crawl())?.value == core.CrawlHandle { provider: .Firecrawl, provider_job_id: JOB }
+            assert start_crawl(provider_kit.test_config(), a_crawl())?.value == core.CrawlHandle { account: "firecrawl-main", provider: .Firecrawl, provider_job_id: JOB }
         }
     }
 }
@@ -368,7 +401,7 @@ test "usage only when done" {
     provide { std.sys.SystemFs } {
         assert poll_body(fixture("crawl_page_next"), .None)?.usage.is_empty()
         assert poll_body(fixture("crawl_scraping"), .None)?.usage.is_empty()
-        assert poll_body(fixture("crawl_completed"), .None)?.usage == [core.Usage { unit: .Credit, amount: 3, exact: true }]
+        assert poll_body(fixture("crawl_completed"), .None)?.usage == [core.Usage { unit: .MilliCredit, amount: 3_000, exact: true }]
     }
 }
 
@@ -396,9 +429,9 @@ priv fn quota(body: str) -> core.OfficialQuota fails { core.ProviderError } {
 
 test "official quota reads the counts" {
     provide { std.sys.SystemFs } {
-        assert quota(fixture("credit_usage"))? == core.OfficialQuota { unit: .Credit, remaining: 1_500, resets_at_ms: .Some(1_802_217_600_000) }
-        assert quota("{\"success\":true,\"data\":{\"remainingCredits\":-3.5,\"billingPeriodEnd\":null}}")? == core.OfficialQuota { unit: .Credit, remaining: 0 }
-        assert quota("{\"success\":true,\"data\":{\"remainingCredits\":9.9}}")?.remaining == 9
+        assert quota(fixture("credit_usage"))? == core.OfficialQuota { unit: .MilliCredit, remaining: 1_500_000, resets_at_ms: .Some(1_802_217_600_000) }
+        assert quota("{\"success\":true,\"data\":{\"remainingCredits\":-3.5,\"billingPeriodEnd\":null}}")? == core.OfficialQuota { unit: .MilliCredit, remaining: 0 }
+        assert quota("{\"success\":true,\"data\":{\"remainingCredits\":9.5}}")?.remaining == 9_500
         assert run(provider_kit.reply(200, "{}"), .Quota).sent[0].url == "https://api.firecrawl.dev/v2/team/credit-usage"
     }
 }

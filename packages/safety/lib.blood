@@ -40,9 +40,9 @@ pub fn load(dir: str) -> Loaded needs { std.sys.Fs } fails { SetupError } {
     }
     let settings = parse_settings(text, secrets)?
     if problem is .Some(why) {
-        for i in 0..settings.providers.len() {
-            if settings.providers[i].off_reason == .Some(NO_KEY) {
-                settings.providers[i].off_reason = .Some("$NO_KEY ($why)")
+        for i in 0..settings.accounts.len() {
+            if settings.accounts[i].off_reason == .Some(NO_KEY) {
+                settings.accounts[i].off_reason = .Some("$NO_KEY ($why)")
             }
         }
         settings.warnings.push(why.clone())

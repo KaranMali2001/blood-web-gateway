@@ -1,19 +1,33 @@
 namespace router
 
 priv const MS: u64 = 1_000_000
-priv const MINUTE_NS: u64 = 60_000_000_000
-priv const REST_MS: i64 = 60_000
-priv const REST_AFTER: u32 = 5
-priv const SLOT_WAIT_NS: u64 = 5_000_000_000
+priv const SECOND_NS: u64 = 1_000_000_000
 priv const MIN_LEFT_MS: u64 = 1_000
-/// Time for the checks and the wait for a free slot before a patient attempt.
+priv const LOOK_AGAIN_MS: i64 = 50
+/// Time for the checks and a short wait before a patient attempt.
 priv const PATIENT_SPARE_MS: u64 = 5_000
 
 /// What lives only while the daemon runs.
 pub struct State {
-    priv running: std.Map<core.ProviderId, u32> = std.Map.new(),
-    priv starts: std.Map<(core.ProviderId, core.Operation), Vec<u64>> = std.Map.new(),
-    priv testing: Vec<(core.ProviderId, core.Operation)> = [],
+    /// The calls running now, by account.
+    priv running: std.Map<str, u32> = std.Map.new(),
+    /// When the calls in the rate windows began.
+    priv starts: std.Map<(str, core.Operation), Vec<u64>> = std.Map.new(),
+    priv testing: Vec<(str, core.Operation)> = [],
+    /// When an account last failed.
+    priv trouble: std.Map<(str, core.Operation), u64> = std.Map.new(),
+    priv rests: std.Map<(str, core.Operation), core.ProviderState> = std.Map.new(),
+    /// Until when an account gets no call because one was charged.
+    priv paid: std.Map<str, i64> = std.Map.new(),
+    priv loaded: bool = false,
+    /// Rests that changed and are not in the store yet, and whether a call is saving one.
+    priv unsaved: Vec<(str, core.Operation)> = [],
+    priv saving: bool = false,
+    /// By account: what was left at the last refresh, less the calls since.
+    priv records: std.Map<str, Vec<core.QuotaRecord>> = std.Map.new(),
+    /// By operation, level, account and mode.
+    priv weights: std.Map<(core.Operation, str, str, str), u64> = std.Map.new(),
+    priv turns: std.Map<(core.Operation, str), picker.Turn> = std.Map.new(),
     priv crawls: std.Map<str, OpenCrawl> = std.Map.new(),
     priv stopping: bool = false,
 }
@@ -35,22 +49,37 @@ priv struct OpenCrawl {
     row: u64,
     request_id: Option<str>,
     latency_ms: u64,
+    expected: Vec<core.Usage>,
 }
 
-/// One call to the router, while it walks the providers.
+/// One call to the router, while it walks the levels.
 priv struct Walk {
     op: core.Operation,
     choice: core.Choice,
     wants: Wants,
-    list: Vec<core.ProviderId>,
-    deadline_ns: u64,
+    seats: Vec<Seat>,
+    started_ns: u64,
+    limit_ms: u64,
+    /// Counts from the start of the call, or for a late one from the moment it got its place.
+    deadline_ns: u64 = 0,
+    wait_ms: u64 = 0,
     attempts: Vec<core.Attempt> = [],
+    /// Records of the attempts that worked. They wait for the end of the walk, when it is known which one answered.
+    worked: Vec<core.AttemptRecord> = [],
     skipped: Vec<str> = [],
-    story: std.OrderedMap<core.ProviderId, str> = std.OrderedMap.new(),
+    story: std.OrderedMap<str, str> = std.OrderedMap.new(),
+    /// Accounts that had their turn. A call that may have been charged is never sent to the same account again.
+    tried: Vec<str> = [],
+    /// Why an account was full when last looked at.
+    full: std.Map<str, str> = std.Map.new(),
+    /// From then on a full level is passed over.
+    overflow_ns: Option<u64> = .None,
+    /// The seat that gets one more try before any other.
+    again: Option<u64> = .None,
     retried: bool = false,
 }
 
-/// How one provider is called this time.
+/// How one account is called this time.
 @derive(Copy)
 priv struct Terms {
     caps: core.OpCaps,
@@ -73,13 +102,6 @@ priv enum Step<T: std.Storable> {
     Answered { reply: core.Reply<T> },
 }
 
-@derive(Copy)
-priv enum StateChange {
-    Keep,
-    Failure,
-    Off { until_ms: i64 },
-}
-
 priv fn wall_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000
 }
@@ -100,16 +122,37 @@ priv fn spent(w: Walk) -> u64 {
     sum
 }
 
-priv fn skip(mut w: Walk, p: core.ProviderId, why: str) {
-    let text = "${p.name()}: $why"
-    if w.story.get_view(p).is_none() {
-        w.story.insert(p, text.clone())
-    }
-    w.skipped.push(text)
+/// The provider's name, which is enough for its main account.
+priv fn label(a: core.Account) -> str {
+    if a.is_main() { a.provider.name() } else { a.id.clone() }
 }
 
-priv fn tell(mut w: Walk, p: core.ProviderId, why: str) {
-    w.story.insert(p, "${p.name()}: $why")
+/// Each account's reason is given once.
+priv fn skip(mut w: Walk, at: u64, why: str) needs { core.Telemetry, std.sys.Clock } {
+    let seat = w.seats[at].clone()
+    let text = "${label(seat.account)}: $why"
+    if w.story.get_view(seat.account.id).is_some() {
+        return
+    }
+    w.story.insert(seat.account.id.clone(), text.clone())
+    w.skipped.push(text)
+    // What follows the bracket can be text from the settings.
+    let short = std.text.split(why, " (")[0].clone()
+    core.Telemetry.attempt(core.AttemptRecord { skipped: .Some(short), ..blank_record(w, seat) })
+}
+
+priv fn tell(mut w: Walk, a: core.Account, why: str) {
+    w.story.insert(a.id.clone(), "${label(a)}: $why")
+}
+
+priv fn blank_record(w: Walk, seat: Seat) -> core.AttemptRecord needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    core.AttemptRecord {
+        trace_id: w.choice.trace_id.clone(),
+        span_id: hash("${w.choice.trace_id}\n${w.started_ns}\n$now_ns\n${seat.account.id}\n${w.attempts.len()}")[0..16].clone(),
+        account: seat.account.id.clone(), provider: seat.account.provider, operation: w.op, mode: seat.mode.clone(),
+        started_ms: wall_ms(), why: seat.why.clone(),
+    }
 }
 
 priv fn reason(w: Walk) -> Option<str> {
@@ -117,12 +160,20 @@ priv fn reason(w: Walk) -> Option<str> {
 }
 
 priv fn all_failed(w: Walk) -> core.GatewayError {
-    core.GatewayError.AllFailed { attempts: w.attempts.clone(), skipped: w.skipped.clone() }
+    core.GatewayError.AllFailed { attempts: w.attempts.clone(), skipped: w.skipped.clone(), wait_ms: w.wait_ms }
 }
 
-/// The caller named this provider, or a background job is waiting.
-priv fn may_wait(choice: core.Choice, p: core.ProviderId) -> bool {
-    (choice.mode != .Auto && choice.provider == .Some(p)) || choice.job_id.is_some()
+/// Call it once, however the walk ended. `answered` is the seat that gave the answer, if any did.
+priv fn send_worked(w: Walk, answered: Option<Seat>) needs { core.Telemetry } {
+    for note in w.worked {
+        let as_mode: Option<str> = if answered is .Some(s) && s.account.id == note.account { .Some(s.level_mode.clone() ?? "") } else { .None }
+        core.Telemetry.attempt(core.AttemptRecord { answered_as: as_mode, ..note.clone() })
+    }
+}
+
+/// The caller named this account, or a background job is waiting.
+priv fn may_wait(choice: core.Choice) -> bool {
+    choice.only_account.is_some() || choice.job_id.is_some()
 }
 
 priv fn terms_for(cfg: Config, w: Walk, p: core.ProviderId, caps: core.OpCaps) -> Terms needs { std.sys.Clock } {
@@ -130,7 +181,7 @@ priv fn terms_for(cfg: Config, w: Walk, p: core.ProviderId, caps: core.OpCaps) -
         return Terms { caps, patient: true, timeout_ms: cfg.crawl_once_timeout_ms }
     }
     let left = left_ms(w)
-    let patient = may_wait(w.choice, p)
+    let patient = may_wait(w.choice)
     let limit = cfg.attempt_timeout_ms
     for x in cfg.patient_ms {
         if x.0 == p {
@@ -141,121 +192,96 @@ priv fn terms_for(cfg: Config, w: Walk, p: core.ProviderId, caps: core.OpCaps) -
     Terms { caps, patient, timeout_ms: std.num.max(std.num.min(limit, left), 1) }
 }
 
-priv fn read_state(p: core.ProviderId, op: core.Operation) -> core.ProviderState needs { core.Store } fails { core.GatewayError } {
-    let read = try core.Store.provider_state(p, op)
-    let .Ok(s) = read else { fail ledger_down() }
-    s
+priv fn ledger_down(wait_ms: u64 = 0) -> core.GatewayError {
+    core.GatewayError.Internal { message: "the ledger is not available", wait_ms }
 }
 
-priv fn ledger_down() -> core.GatewayError {
-    core.GatewayError.Internal { message: "the ledger is not available" }
-}
-
-/// One attempt at one provider: every check, the ledger row, the call and its bookkeeping.
+/// One attempt with the account that was claimed: the ledger row, the call and its bookkeeping.
 priv fn attempt<T: std.Storable>(
     cfg: Config,
     state: std.sync.Shared<std.sync.Mutex<State>>,
-    states: std.sync.Shared<std.sync.Mutex<()>>,
     mut w: Walk,
-    p: core.ProviderId,
-    estimate: |core.ProviderId, Terms| -> Vec<core.Usage>,
-    call: |core.ProviderId, Terms| -> std.Result<core.Reply<T>, core.ProviderError>,
+    move claim: Claim,
+    call: |Seat, Terms| -> std.Result<core.Reply<T>, core.ProviderError>,
     review: |T| -> Review,
-) -> Step<T> needs { core.Providers, core.Store, std.sys.Clock } fails { core.GatewayError } {
+) -> Step<T> needs { core.Store, core.Telemetry, std.sys.Clock, std.Log } fails { core.GatewayError } {
     let op = w.op
-    let caps = core.Providers.capabilities(p).of(op)
-    if cannot_use(cfg, p, op, caps, w.wants) is .Some(why) {
-        return .Skipped { why: why.clone() }
-    }
-
-    let seen = read_state(p, op)?
-    if seen.off_until_ms > wall_ms() {
-        return .Skipped { why: rest_reason(seen.reason) }
-    }
-    let testing = seen.failures >= REST_AFTER
-    if testing && !begin_test(state, p, op) {
-        return .Skipped { why: RESTING.clone() }
-    }
-    defer if testing { end_test(state, p, op) }
-    if testing {
-        // Another call may have finished its test between the read and the claim.
-        let again = read_state(p, op)?
-        if again.off_until_ms > wall_ms() {
-            return .Skipped { why: rest_reason(again.reason) }
-        }
-    }
-
-    let expected = estimate(p, terms_for(cfg, w, p, caps))
-    if w.choice.max_cost_micro_usd is .Some(max) {
-        if too_dear(cfg, p, expected, spent(w), max) is .Some(why) {
-            return .Skipped { why: why.clone() }
-        }
-    }
-
-    let claimed = std.sys.Clock.now()
-    if !claim_start(state, p, op, caps.per_minute, claimed) {
-        return .Skipped { why: "per-minute limit reached" }
-    }
-    let started = false
-    defer if !started { move_start(state, p, op, claimed, .None) }
-    if !wait_for_slot(state, p, std.num.min(cfg.max_parallel, caps.max_parallel), w.deadline_ns) {
-        return .Skipped { why: "too many calls running" }
-    }
-    defer free_slot(state, p)
-    // The wait for a slot can take seconds, so the check in `walk` is not enough.
-    if is_stopping(state) {
-        return .Skipped { why: STOPPING }
-    }
+    let (at, since_ns, tests) = (claim.at, claim.since_ns, claim.tests)
+    defer give_back(state, move claim)
+    let seat = w.seats[at].clone()
+    let a = seat.account.clone()
+    let expected = seat.expected.clone()
+    let sent = false
+    defer if !sent { move_start(state, a.id, op, since_ns, .None) }
 
     let reserved = try core.Store.reserve(core.Reservation {
-        provider: p, operation: op, estimate: expected.clone(), job_id: w.choice.job_id.clone(), fallback_reason: reason(w),
+        account: a.id.clone(), provider: a.provider, operation: op, estimate: expected.clone(), job_id: w.choice.job_id.clone(), fallback_reason: reason(w),
     }, wall_ms())
     let row = match reserved {
         .Ok(id) => id,
-        .Err(.LimitReached { .. }) => return .Skipped { why: "no quota left" },
-        .Err(.NoLimit { .. }) => return .Skipped { why: no_limit_reason(cfg, p) },
-        .Err(_) => fail ledger_down(),
+        .Err(.LimitReached { .. }) => return .Skipped { why: NO_QUOTA.clone() },
+        .Err(.NoLimit { .. }) => return .Skipped { why: no_limit_reason(cfg, a.id) },
+        .Err(_) => fail ledger_down(w.wait_ms),
     }
 
-    started = true
+    let note = blank_record(w, seat)
+    if tests { note.why = "test" }
+    sent = true
     let before = std.sys.Clock.now()
-    move_start(state, p, op, claimed, .Some(before))
-    let result = call(p, terms_for(cfg, w, p, caps))
+    move_start(state, a.id, op, since_ns, .Some(before))
+    let result = call(seat, terms_for(cfg, w, a.provider, seat.caps))
     let elapsed_ms = ms_since(before)
+    note.ms = elapsed_ms
     match move result {
         .Ok(reply) => {
-            record_success(states, p, op)
-            let note = core.AttemptNote { request_id: reply.request_id.clone(), latency_ms: elapsed_ms }
+            record_success(state, a.id, op)
+            if reply.paid {
+                let until_ms = next_period_ms(cfg.limits, a.id, wall_ms())
+                save_paid(state, a.id, until_ms)
+                record_failure(state, a.id, ALL_OPERATIONS, .QuotaExhausted, .Off { until_ms })
+            }
+            let ledger_note = core.AttemptNote { request_id: reply.request_id.clone(), latency_ms: elapsed_ms }
             let charged = if reply.usage.is_empty() { expected.clone() } else { reply.usage.clone() }
-            let done = attempt_row(cfg, p, elapsed_ms, charged)
+            let done = attempt_row(cfg, a, elapsed_ms, charged)
+            note.age = reply.age
+            note.cost_micro_usd = done.cost_micro_usd
             match review(reply.value) {
                 .Fine => {
-                    settle(row, .Settled, reply.usage, note)
+                    settle(row, .Settled, reply.usage, ledger_note)
+                    lower(state, a.id, charged)
                     w.attempts.push(done)
+                    w.worked.push(note)
                     .Answered { reply: move reply }
                 },
                 .Open { key } => {
                     std.sync.Shared.with_mutex(state) { mut s =>
-                        s.crawls.insert(key.clone(), OpenCrawl { row, request_id: reply.request_id.clone(), latency_ms: elapsed_ms })
+                        s.crawls.insert(key.clone(), OpenCrawl { row, request_id: reply.request_id.clone(), latency_ms: elapsed_ms, expected: expected.clone() })
                     }
-                    w.attempts.push(core.Attempt { cost_micro_usd: cost_of(cfg, p, expected), cost_exact: false, ..done })
+                    let cost = cost_of(cfg, a.id, expected)
+                    w.attempts.push(core.Attempt { cost_micro_usd: cost, cost_exact: false, ..done })
+                    w.worked.push(core.AttemptRecord { cost_micro_usd: cost, ..note })
                     .Answered { reply: move reply }
                 },
                 .Blocked { problem } => {
-                    settle(row, .Settled, reply.usage, core.AttemptNote { error: .Some(.Refused), ..note })
+                    settle(row, .Settled, reply.usage, core.AttemptNote { error: .Some(.Refused), ..ledger_note })
+                    lower(state, a.id, charged)
                     w.attempts.push(core.Attempt { error: .Some(.Refused), message: "final URL is not allowed: $problem", ..done })
+                    core.Telemetry.attempt(core.AttemptRecord { error: .Some(.Refused), ..note })
                     .Blocked
                 },
             }
         },
         .Err(e) => {
-            let end = end_of(e)
-            settle(row, end, [], core.AttemptNote { latency_ms: elapsed_ms, error: .Some(e.kind), http_status: e.http_status })
-            record_failure(states, p, op, e.kind, change_for(cfg, p, e, wall_ms()))
-            w.attempts.push(core.Attempt {
-                error: .Some(e.kind), message: e.message.clone(),
-                ..attempt_row(cfg, p, elapsed_ms, if end == .Unknown { expected } else { [] })
-            })
+            let known = !e.usage.is_empty()
+            let end = if known { core.AttemptEnd.Settled } else { end_of(e) }
+            let charged: Vec<core.Usage> = if known { e.usage.clone() } else if end == .Unknown { expected } else { [] }
+            settle(row, end, e.usage, core.AttemptNote { latency_ms: elapsed_ms, error: .Some(e.kind), http_status: e.http_status })
+            lower(state, a.id, charged)
+            if is_trouble(e.kind) { note_trouble(state, a.id, op) }
+            record_failure(state, a.id, if e.kind == .AuthInvalid { ALL_OPERATIONS } else { [op] }, e.kind, change_for(cfg, a.id, e, wall_ms()))
+            let failed = core.Attempt { error: .Some(e.kind), message: e.message.clone(), ..attempt_row(cfg, a, elapsed_ms, charged) }
+            core.Telemetry.attempt(core.AttemptRecord { error: .Some(e.kind), http_status: e.http_status, cost_micro_usd: failed.cost_micro_usd, ..note })
+            w.attempts.push(failed)
             .Failed { kind: e.kind }
         },
     }
@@ -266,9 +292,9 @@ priv fn settle(row: u64, end: core.AttemptEnd, usage: Vec<core.Usage>, note: cor
     let _ = try core.Store.settle(row, end, usage, note, wall_ms())
 }
 
-priv fn attempt_row(cfg: Config, p: core.ProviderId, elapsed_ms: u64, charged: Vec<core.Usage>) -> core.Attempt {
-    let cost = cost_of(cfg, p, charged)
-    core.Attempt { provider: p, elapsed_ms, cost_micro_usd: cost, cost_exact: cost == 0 || charged.all({ u => u.exact }) }
+priv fn attempt_row(cfg: Config, a: core.Account, elapsed_ms: u64, charged: Vec<core.Usage>) -> core.Attempt {
+    let cost = cost_of(cfg, a.id, charged)
+    core.Attempt { account: a.id.clone(), provider: a.provider, elapsed_ms, cost_micro_usd: cost, cost_exact: cost == 0 || charged.all({ u => u.exact }) }
 }
 
 priv fn is_2xx(status: Option<u16>) -> bool {
@@ -292,101 +318,17 @@ priv fn end_of(e: core.ProviderError) -> core.AttemptEnd {
     if end == .SettledFree && e.may_have_billed { .Unknown } else { end }
 }
 
-priv fn change_for(cfg: Config, p: core.ProviderId, e: core.ProviderError, now_ms: i64) -> StateChange {
-    match e.kind {
-        .Refused | .BadRequest | .Unsupported => .Keep,
-        .ConnectFailed | .ServerError | .BadReply => .Failure,
-        .Timeout => if is_2xx(e.http_status) { .Keep } else { .Failure },
-        .Other => if is_dead_page(e) { .Keep } else { .Failure },
-        .RateLimited => {
-            let wait = std.num.min(e.retry_after_ms ?? 60_000, std.i64.MAX.to_u64())
-            .Off { until_ms: now_ms.saturating_add(wait.to_i64()) }
-        },
-        .QuotaExhausted => .Off { until_ms: next_period_ms(cfg, p, now_ms) },
-        .AuthInvalid => .Off { until_ms: std.i64.MAX },
-    }
+priv fn take_crawl(state: std.sync.Shared<std.sync.Mutex<State>>, handle: core.CrawlHandle) -> Option<OpenCrawl> {
+    std.sync.Shared.with_mutex(state) { mut s => s.crawls.remove(crawl_key(handle)) }
 }
 
-priv fn record_success(states: std.sync.Shared<std.sync.Mutex<()>>, p: core.ProviderId, op: core.Operation) needs { core.Store, std.sys.Clock } {
-    std.sync.Shared.with_mutex(states) { mut _one =>
-        let read = try core.Store.provider_state(p, op)
-        if read is .Ok(s) {
-            if (s != core.ProviderState {}) && s.off_until_ms <= wall_ms() {
-                let _ = try core.Store.set_provider_state(p, op, core.ProviderState {})
-            }
-        }
-    }
+priv fn crawl_key(handle: core.CrawlHandle) -> str {
+    "${handle.account}/${handle.provider_job_id}"
 }
 
-priv fn record_failure(
-    states: std.sync.Shared<std.sync.Mutex<()>>,
-    p: core.ProviderId,
-    op: core.Operation,
-    kind: core.ErrorKind,
-    change: StateChange,
-) needs { core.Store, std.sys.Clock } {
-    if change is .Keep {
-        return
-    }
-    let ops: Vec<core.Operation> = if kind == .AuthInvalid { [.Search, .Fetch, .Map, .Crawl] } else { [op] }
-    std.sync.Shared.with_mutex(states) { mut _one =>
-        for o in ops {
-            let read = try core.Store.provider_state(p, o)
-            if read is .Ok(old) {
-                let _ = try core.Store.set_provider_state(p, o, next_state(old, kind, change, wall_ms()))
-            }
-        }
-    }
-}
-
-/// Never shortens a rest that is already longer.
-priv fn next_state(old: core.ProviderState, kind: core.ErrorKind, change: StateChange, now_ms: i64) -> core.ProviderState {
-    let (failures, until_ms): (u32, i64) = match change {
-        .Keep => (old.failures, 0),
-        .Off { until_ms } => (old.failures, until_ms),
-        .Failure => {
-            let n = old.failures.saturating_add(1)
-            (n, if n >= REST_AFTER { now_ms.saturating_add(REST_MS) } else { 0 })
-        },
-    }
-    if until_ms > old.off_until_ms || (kind == .AuthInvalid && until_ms == old.off_until_ms) {
-        core.ProviderState { failures, off_until_ms: until_ms, reason: .Some(kind) }
-    } else {
-        core.ProviderState { failures, ..old }
-    }
-}
-
-priv fn begin_test(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation) -> bool {
+priv fn move_start(state: std.sync.Shared<std.sync.Mutex<State>>, account: str, op: core.Operation, from_ns: u64, to_ns: Option<u64>) {
     std.sync.Shared.with_mutex(state) { mut s =>
-        let free = !s.testing.contains((p, op))
-        if free {
-            s.testing.push((p, op))
-        }
-        free
-    }
-}
-
-priv fn end_test(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation) {
-    std.sync.Shared.with_mutex(state) { mut s => s.testing.retain { x => x != (p, op) } }
-}
-
-priv fn claim_start(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation, per_minute: Option<u32>, now_ns: u64) -> bool {
-    let .Some(max) = per_minute else { return true }
-    std.sync.Shared.with_mutex(state) { mut s =>
-        let recent = s.starts.remove((p, op)) ?? []
-        recent.retain { t => now_ns.saturating_sub(t) < MINUTE_NS }
-        let free = recent.len() < max.to_u64()
-        if free {
-            recent.push(now_ns)
-        }
-        s.starts.insert((p, op), recent)
-        free
-    }
-}
-
-priv fn move_start(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation, from_ns: u64, to_ns: Option<u64>) {
-    std.sync.Shared.with_mutex(state) { mut s =>
-        if s.starts.remove((p, op)) is .Some(recent) {
+        if s.starts.remove((account.clone(), op)) is .Some(recent) {
             let kept = recent.clone()
             if kept.find_index({ t => t == from_ns }) is .Some(i) {
                 let _ = kept.try_remove(i)
@@ -394,39 +336,7 @@ priv fn move_start(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.Provid
                     kept.push(t)
                 }
             }
-            s.starts.insert((p, op), kept)
+            s.starts.insert((account.clone(), op), kept)
         }
     }
-}
-
-priv fn wait_for_slot(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, max: u32, deadline_ns: u64) -> bool needs { std.sys.Clock } {
-    let until = std.num.min(std.sys.Clock.now().saturating_add(SLOT_WAIT_NS), deadline_ns.saturating_sub(MIN_LEFT_MS * MS))
-    loop {
-        let free = std.sync.Shared.with_mutex(state) { mut s =>
-            let n = s.running.lookup(p) ?? 0
-            if n < max {
-                s.running.insert(p, n + 1)
-            }
-            n < max
-        }
-        if free {
-            return true
-        }
-        if std.sys.Clock.now() >= until {
-            return false
-        }
-        std.sys.Clock.sleep(std.time.millis(50))
-    }
-}
-
-priv fn free_slot(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId) {
-    std.sync.Shared.with_mutex(state) { mut s => s.running.insert(p, (s.running.lookup(p) ?? 1).saturating_sub(1)) }
-}
-
-priv fn take_crawl(state: std.sync.Shared<std.sync.Mutex<State>>, handle: core.CrawlHandle) -> Option<OpenCrawl> {
-    std.sync.Shared.with_mutex(state) { mut s => s.crawls.remove(crawl_key(handle)) }
-}
-
-priv fn crawl_key(handle: core.CrawlHandle) -> str {
-    "${handle.provider.name()}/${handle.provider_job_id}"
 }

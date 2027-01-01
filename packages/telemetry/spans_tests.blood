@@ -1,0 +1,8 @@
+namespace telemetry
+
+test "a new span list is empty and has dropped nothing" {
+    let spans = span_list()
+    defer otel.SharedBatchProcessor.release(move spans)
+    assert spans.stats().dropped == 0
+    assert spans.take_batch(0).is_empty()
+}

@@ -4,7 +4,9 @@ const LANGUAGES: str = "ar bg bn ca cs da de el en es es-419 et eu fi fr gu iw h
 const MAX_RESULTS: u32 = 20
 const MAX_SITES: u64 = 5
 const TOKENS_PER_TEN_RESULTS: u64 = 10_000
-const FETCH_TOKEN_BUDGET: u64 = 100_000
+const FETCH_MAX_TOKENS: u64 = 100_000
+/// Jina does not say that it cut a page. The count shows it, but counting the cut text again can differ by a few tokens.
+const COUNT_SLACK: u64 = 10
 const TARGET_ERROR: str = "Target URL returned error "
 const BALANCE_MARK: str = "[Balance left]"
 
@@ -42,7 +44,7 @@ pub fn capabilities() -> core.Capabilities {
             supported: true, include_domains: true, exclude_domains: true, country: true, language: true,
             max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(100),
         },
-        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(500) },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(500), min_age_s: .Some(0) },
     }
 }
 
@@ -53,7 +55,7 @@ pub fn estimate_search(req: core.SearchRequest) -> Vec<core.Usage> {
 }
 
 pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
-    [core.Usage { unit: .Token, amount: FETCH_TOKEN_BUDGET, exact: false }]
+    [core.Usage { unit: .Token, amount: FETCH_MAX_TOKENS, exact: false }]
 }
 
 priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
@@ -82,6 +84,7 @@ priv fn no_results(e: core.ProviderError) -> bool {
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
+    provider_kit.check_mode(.Jina, req.mode, [])?
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let wanted = std.num.max(req.num_results, 1)
@@ -152,17 +155,21 @@ priv fn refused(status: u16, message: str) -> core.ProviderError {
 }
 
 pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    provider_kit.check_mode(.Jina, req.mode, [])?
     if req.browser { fail provider_kit.unsupported("browser") }
     let skip_cache = req.force_refresh || req.max_age_s == .Some(0)
 
     let headers: Vec<(str, str)> = [
-        ("Accept", "application/json"), ("X-Token-Budget", "$FETCH_TOKEN_BUDGET"), ("X-Retain-Images", "none"),
+        ("Accept", "application/json"), ("X-Max-Tokens", "$FETCH_MAX_TOKENS"), ("X-Retain-Images", "none"),
     ]
     if req.format == .Text { headers.push(("X-Respond-With", "text")) }
+    let age: core.PageAge = .Unknown
     if skip_cache {
         headers.push(("X-No-Cache", "true"))
-    } else if req.max_age_s is .Some(age) {
-        headers.push(("X-Cache-Tolerance", "$age"))
+        age = .Live
+    } else if req.max_age_s is .Some(seconds) {
+        headers.push(("X-Cache-Tolerance", "$seconds"))
+        age = .UpTo { seconds }
     }
 
     let ask = std.json.object()
@@ -178,6 +185,8 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
     let found = if plain.is_some() { plain } else { provider_kit.non_empty(page.content) }
     let .Some(text) = found else { fail refused(res.status, "jina: no content") }
     let landed = provider_kit.non_empty(page.final_url) ?? provider_kit.non_empty(page.url) ?? req.url.clone()
+    let usage = billed(got.meta, page.usage)
+    let shortened = usage.any { u => u.amount >= FETCH_MAX_TOKENS - COUNT_SLACK }
     core.Reply {
         value: core.FetchedPage {
             title: provider_kit.non_empty(page.title),
@@ -186,8 +195,10 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
             final_url: if landed == req.url { .None } else { .Some(landed) },
             published_at: page.published_time.clone(),
         },
-        usage: billed(got.meta, page.usage),
+        usage: move usage,
+        not_applied: if shortened { ["length"] } else { [] },
         maybe_provider_cached: !skip_cache,
+        age,
     }
 }
 

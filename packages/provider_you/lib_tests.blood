@@ -80,7 +80,7 @@ test "capabilities_are_as_documented" {
         supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
         max_results: 100, max_parallel: 4, per_minute: .Some(600),
     }
-    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4 }
+    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, min_age_s: .Some(0) }
     assert c.map == core.OpCaps {} && c.crawl == core.OpCaps {}
 }
 
@@ -112,10 +112,8 @@ test "search_maps_the_reply" {
         }
         assert r.value[1].snippet == "The guide" && r.value[1].published_at == .None
         assert r.request_id == .Some("00000000-0000-0000-0000-000000000000")
-        assert r.dropped == 1 && r.not_applied.is_empty() && r.post_filtered.is_empty() && !r.maybe_provider_cached
+        assert r.dropped == 1 && r.not_applied.is_empty() && r.post_filtered.is_empty() && r.maybe_provider_cached
     }
-    assert found(core.SearchRequest { query: "q", force_refresh: true }, many(1))?.maybe_provider_cached
-    assert found(core.SearchRequest { query: "q", max_age_s: .Some(5) }, many(1))?.maybe_provider_cached
 }
 
 test "search_empty_is_success" {
@@ -246,20 +244,18 @@ test "you_fetch_sends_lite_and_clamped_timeout" {
         let sent = run_fetch(core.FetchRequest { url: "https://a.com/?x=1#y", timeout_ms: ms }, provider_kit.reply(200, "{}")).sent
         assert sent[0].url == "https://ydc-index.io/v1/extract" && sent[0].method == .Post
         assert sent[0].headers.get("X-API-Key") == .Some(provider_kit.TEST_KEY)
-        assert body_of(sent) == "{\"url\":\"https://a.com/?x=1#y\",\"full_page\":{\"extraction_formats\":[\"markdown\"]},\"parse_effort\":\"lite\",\"timeout\":$seconds}"
+        assert body_of(sent) == "{\"url\":\"https://a.com/?x=1#y\",\"full_page\":{\"extraction_formats\":[\"markdown\"]},\"extraction_source\":\"fetch\",\"parse_effort\":\"lite\",\"timeout\":$seconds}"
     }
 }
 
-test "you_fetch_source_and_cached_flag" {
+test "you_fetch_always_asks_for_the_live_page" {
     let body = "{\"contents\":{\"full_page\":{\"markdown\":\"x\"}}}"
-    for req in [core.FetchRequest { url: "https://a.com/", force_refresh: true }, core.FetchRequest { url: "https://a.com/", max_age_s: .Some(60) }] {
+    for req in [core.FetchRequest { url: "https://a.com/" }, core.FetchRequest { url: "https://a.com/", max_age_s: .Some(60) }] {
         let ran = run_fetch(req, provider_kit.reply(200, body))
         assert body_of(ran.sent).contains("\"extraction_source\":\"fetch\"")
-        assert !good(ran.got.clone())?.maybe_provider_cached
+        let r = good(ran.got.clone())?
+        assert r.age == .Live && !r.maybe_provider_cached
     }
-    let plain = run_fetch(core.FetchRequest { url: "https://a.com/" }, provider_kit.reply(200, body))
-    assert !body_of(plain.sent).contains("extraction_source")
-    assert good(plain.got.clone())?.maybe_provider_cached
 }
 
 test "you_fetch_without_contents_is_refused" {

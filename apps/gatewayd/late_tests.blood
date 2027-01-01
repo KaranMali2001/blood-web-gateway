@@ -1,0 +1,71 @@
+namespace gatewayd
+
+/// Opens a call, tells its client to come back and ends it with a result of this size. False if it was not accepted.
+priv fn kept_call(mut d: LateDesk, id: str, size: u64) -> bool needs { std.sys.Clock } {
+    let opened = d.open(id)
+    let .Some(cancel) = move opened else { return false }
+    core.Cancel.release(move cancel)
+    let _ = d.tell(id)
+    d.finish(id, mcp.Tool.Result.text("x".repeat(size)))
+}
+
+priv fn status_of(d: LateDesk, id: str) -> str needs { std.sys.Clock } {
+    match d.find(id) {
+        .Some(t) => t.status().to_str(),
+        .None => "unknown",
+    }
+}
+
+test "a result is kept for 60 minutes after its end, and 200 calls fill the desk" {
+    provide { std.sys.Clock.Test } {
+        let d = LateDesk.new()
+        defer LateDesk.end(move d)
+        for n in 0..200 { assert kept_call(mut d, "call $n", 10) }
+        assert !kept_call(mut d, "one more", 10)
+        std.sys.Clock.Test.advance(std.time.seconds(59 * 60))
+        d.forget_old()
+        assert status_of(d, "call 0") == "completed"
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert status_of(d, "call 0") == "unknown"
+        assert kept_call(mut d, "one more", 10)
+    }
+}
+
+test "results never hold more than 64 MB, and every accepted one is kept" {
+    provide { std.sys.Clock.Test } {
+        let d = LateDesk.new()
+        defer LateDesk.end(move d)
+        let accepted: u64 = 0
+        let held: u64 = 0
+        while kept_call(mut d, "big $accepted", 1_000_000) {
+            let .Some(t) = d.find("big $accepted") else { break }
+            if t.state is .Completed { result } {
+                assert result.as_bytes().len() > 1_000_000
+                held += result.as_bytes().len()
+            }
+            accepted += 1
+        }
+        assert accepted == 67 && held <= 67_108_864
+    }
+}
+
+test "a cancel is final, and a call that ends first is answered normally" {
+    provide { std.sys.Clock.Test } {
+        let d = LateDesk.new()
+        defer LateDesk.end(move d)
+        let opened = d.open("a")
+        let assert .Some(cancel) = move opened
+        let job: Option<str> = .None
+        assert !d.cancel("a", mut job)
+        assert d.tell("a") is .Some(_)
+        assert d.cancel("a", mut job) && cancel.is_cancelled()
+        core.Cancel.release(move cancel)
+        assert d.finish("a", mcp.Tool.Result.text("too late")) && status_of(d, "a") == "cancelled"
+
+        let second = d.open("b")
+        let assert .Some(unused) = move second
+        core.Cancel.release(move unused)
+        assert !d.finish("b", mcp.Tool.Result.text("in time"))
+        assert d.tell("b") is .None
+    }
+}

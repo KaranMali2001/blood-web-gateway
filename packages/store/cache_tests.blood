@@ -187,3 +187,27 @@ test "other files in pages stay" {
         } }?
     }? }
 }
+
+test "a full cache drops texts from a search before pages that were read" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(StoreOptions { dir: dir.clone(), max_cache_bytes: 1_028 }) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.cache_put(page("read", "11", T0, T0 + DAY))?
+            core.Store.cache_put_from_search([page("one", "22", T0 + 1, T0 + DAY), page("two", "33", T0 + 2, T0 + DAY)])
+            assert core.Store.cache_get("one", .None, T0 + 3)? is .None
+            assert core.Store.cache_get("two", .None, T0 + 3)? is .Some(_)
+            core.Store.cache_put(page("later", "44", T0 + 3, T0 + DAY))?
+            assert core.Store.cache_get("two", .None, T0 + 3)? is .None
+            assert core.Store.cache_get("read", .None, T0 + 3)? is .Some(_)
+            assert core.Store.cache_get("later", .None, T0 + 3)? is .Some(_)
+        } }?
+    }? }
+}
+
+test "page texts never make a search wait for a full queue" {
+    let ch = store_queue()
+    defer store_release(move ch)
+    provide { core.Store.Queue(ch) } {
+        for _ in 0..200 { core.Store.cache_put_from_search([page("k", "{}", T0, T0 + DAY)]) }
+    }
+    assert ch.len() == 128
+}

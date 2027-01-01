@@ -52,6 +52,10 @@ test "no error shows a key" {
             ("[cache]\nsearch_ttl = made-up-brave", secrets.clone(), 0o600),
             ("[cache]\nsearch_ttl = $misplaced\n[routing]\nsearch = [$misplaced]\ncrawl = $misplaced", secrets.clone(), 0o600),
             ("[providers.brave]\nenabled = $misplaced\n[providers.exa]\nlimits = [{ unit = $misplaced }]", secrets.clone(), 0o600),
+            ("[accounts]\nexa = $misplaced", secrets.clone(), 0o600),
+            ("[accounts.exa-main]\nprovider = $misplaced", secrets.clone(), 0o600),
+            ("[queue]\nrunning = $misplaced\n[levels.search.premium]\nmembers = [{ account = $misplaced, share = 1 }]\nbackup = [$misplaced]", secrets.clone(), 0o600),
+            ("[levels.search.premium]\nmembers = [{ account = \"exa-main\", share = $misplaced }]", secrets.clone(), 0o600),
             ("[providers.brightdata]\nunlocker_zone = $misplaced\n[providers.exa]\nlimits = [$misplaced]", secrets.clone(), 0o600),
         ]
         for c in setups {

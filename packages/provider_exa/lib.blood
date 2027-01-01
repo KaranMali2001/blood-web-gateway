@@ -3,11 +3,14 @@ namespace provider_exa
 priv const MAX_RESULTS: u32 = 100
 priv const MAX_DOMAINS: u64 = 1_200
 priv const MAX_URL_CHARS: u64 = 2_048
+priv const MAX_TEXT_CHARS: u64 = 100_000
+/// Above this many results the texts could outgrow the largest reply we take.
+priv const MAX_RESULTS_WITH_TEXT: u32 = 20
 
 @derive(std.Json, Copy)
 priv struct Cost { total: Option<f64> }
 @derive(std.Json)
-priv struct Hit { title: Option<str>, url: Option<str>, highlights: Option<Vec<str>>, publishedDate: Option<str> }
+priv struct Hit { title: Option<str>, url: Option<str>, highlights: Option<Vec<str>>, text: Option<str>, publishedDate: Option<str> }
 @derive(std.Json)
 priv struct Found { requestId: Option<str>, results: Option<Vec<Hit>>, costDollars: Option<Cost> }
 @derive(std.Json)
@@ -23,9 +26,9 @@ pub fn capabilities() -> core.Capabilities {
     core.Capabilities {
         search: core.OpCaps {
             supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true,
-            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(600),
+            max_results: MAX_RESULTS, max_parallel: 8, per_second: .Some(10), per_minute: .Some(600),
         },
-        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(6_000) },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(6_000), min_age_s: .Some(0) },
     }
 }
 
@@ -36,10 +39,14 @@ priv fn result_count(req: core.SearchRequest) -> u32 {
 /// The most this search can cost.
 pub fn estimate_search(req: core.SearchRequest) -> Vec<core.Usage> {
     let extra = result_count(req).saturating_sub(10).to_u64()
-    [core.Usage { unit: .MicroUsd, amount: 7_000 + 1_000 * extra, exact: false }]
+    let base: u64 = if req.mode == .Some("lite") { 4_000 } else { 7_000 }
+    [core.Usage { unit: .MicroUsd, amount: base + 1_000 * extra, exact: false }]
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.Exa, req.mode, ["auto", "lite", "auto+text"])?
+    let mode = req.mode.clone() ?? "auto"
+    if mode == "lite" && (req.force_refresh || req.max_age_s is .Some(_)) { fail provider_kit.unsupported("page age with lite") }
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let sent = provider_kit.SentDomains { include: include.len() <= MAX_DOMAINS, exclude: exclude.len() <= MAX_DOMAINS }
@@ -47,10 +54,16 @@ pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<V
 
     let contents = std.json.object()
     contents.push("highlights", provider_kit.json_value(true))
+    // Text makes `lite` about twice as slow, so only a job, which reads the pages next, asks for it.
+    if (mode != "lite" || req.patient) && result_count(req) <= MAX_RESULTS_WITH_TEXT {
+        let text = std.json.object()
+        text.push("maxCharacters", provider_kit.json_value(MAX_TEXT_CHARS))
+        contents.push("text", text.finish())
+    }
     if provider_kit.max_age_hours(req.max_age_s, req.force_refresh) is .Some(h) { contents.push("maxAgeHours", provider_kit.json_value(h)) }
     let ask = std.json.object()
     ask.push("query", provider_kit.json_value(req.query))
-    ask.push("type", provider_kit.json_value("auto"))
+    ask.push("type", provider_kit.json_value(if mode == "lite" { "lite" } else { "auto" }))
     ask.push("numResults", provider_kit.json_value(result_count(req)))
     ask.push("contents", contents.finish())
     if sent.include && !include.is_empty() { ask.push("includeDomains", provider_kit.json_value(include)) }
@@ -84,8 +97,28 @@ pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<V
     core.Reply {
         value: g.hits.clone(), usage: cost_usage(found.costDollars), request_id: provider_kit.non_empty(found.requestId),
         post_filtered: g.post_filtered.clone(), not_applied: move not_applied, dropped: skipped + g.dropped,
-        maybe_provider_cached: true,
+        maybe_provider_cached: true, pages: page_texts(results),
     }
+}
+
+priv fn page_texts(results: Vec<Hit>) -> Vec<core.SearchPage> {
+    let out: Vec<core.SearchPage> = []
+    for r in results {
+        let .Some(url) = provider_kit.non_empty(r.url) else { continue }
+        let .Some(text) = provider_kit.non_empty(r.text) else { continue }
+        out.push(core.SearchPage {
+            url, title: provider_kit.non_empty(r.title), published_at: provider_kit.non_empty(r.publishedDate),
+            // Exa gives the full page text up to the limit, except for a long PDF, which may end early without a sign.
+            // Bytes are never fewer than characters, however Exa counts those.
+            complete: text.len() < MAX_TEXT_CHARS && !may_be_pdf(url),
+            text,
+        })
+    }
+    out
+}
+
+priv fn may_be_pdf(url: str) -> bool {
+    std.text.ascii_lower_str(url).contains("pdf")
 }
 
 pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
@@ -94,6 +127,7 @@ pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
 
 pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
     if req.browser { fail provider_kit.unsupported("browser") }
+    provider_kit.check_mode(.Exa, req.mode, [])?
     if std.text.char_count(req.url) > MAX_URL_CHARS { fail core.ProviderError { kind: .BadRequest, message: "the URL is over 2048 characters" } }
     let urls: Vec<str> = [req.url.clone()]
     let ask = std.json.object()
@@ -104,11 +138,11 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
     let res = provider_kit.send(cfg, call("https://api.exa.ai/contents", ask.finish().encode(), req.timeout_ms), provider_kit.no_special_errors)?
     let got = provider_kit.decode<Contents>(res)?
     let usage = cost_usage(got.costDollars)
-    let cached = true
-    for s in got.statuses.clone() ?? [] {
-        if s.status == .Some("error") { fail status_error(s.error, cfg.key.expose(), usage.any { u => u.amount > 0 }) }
-        if s.source == .Some("crawled") { cached = false }
+    let statuses = got.statuses.clone() ?? []
+    for s in statuses {
+        if s.status == .Some("error") { fail status_error(s.error, cfg.key.expose(), usage.is_empty() || usage.any { u => u.amount > 0 }) }
     }
+    let live = !statuses.is_empty() && !(statuses.any { s => s.source != .Some("crawled") })
     let pages = got.results.clone() ?? []
     let .Some(page) = pages.get_cloned(0) else { fail provider_kit.bad_reply(res.status, "reply has no results") }
     let .Some(text) = provider_kit.non_empty(page.text) else { fail provider_kit.bad_reply(res.status, "empty page") }
@@ -122,7 +156,9 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
         usage,
         request_id: provider_kit.non_empty(got.requestId),
         not_applied: if req.format is .Text { ["format"] } else { [] },
-        maybe_provider_cached: cached,
+        maybe_provider_cached: !live,
+        // Exa returns a copy of any age when the fresh read fails, so a cached page has no known age.
+        age: if live { .Live } else { .Unknown },
     }
 }
 

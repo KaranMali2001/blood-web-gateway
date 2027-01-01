@@ -51,11 +51,10 @@ python3 apps/gatewayd/dashboard_demo.py /tmp/gatewayd
 3. Add its name to `ProviderId` in `packages/core/types.blood`. The compiler then shows most of the places that need it, such as `packages/registry`.
 4. Add it by hand to:
    - `packages/registry/package.blood`;
-   - the default orders in `packages/router/lib.blood` and `packages/safety/settings.blood`;
-   - the tool schemas in `apps/gatewayd/catalog.blood`;
+   - the default accounts, limits and levels in `packages/safety`;
    - the names and colours in `apps/gatewayd/dashboard_page.blood`;
    - `config/gateway.example.toml`, with its price, free allowance and the page that says so;
-   - `.env.example`, `scripts/import_keys.py` and `apps/live_check/keys.blood`;
+   - `.env.example` and `scripts/import_keys.py`;
    - `apps/gatewayd/daemon_client.py` and `apps/gatewayd/fake_providers.py`, for the tests.
 5. Run everything with `--strict`.
 

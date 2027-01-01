@@ -2,12 +2,13 @@ namespace live_check
 
 priv const USAGE: str = """
 usage: live_check [--root DIR] <provider> <operation> [<query-or-url>] [options]
+  any         --account ID   another key of the provider: exa-2 is EXA_2_API_KEY in .env; <provider>-main when left out
   --root DIR  the folder with .env and evals/usage.jsonl; the current folder when left out
   search      --country XX --language xx --days N --include a.com --exclude b.com --count N (1 to 10) --patient
-  search, fetch            --max-age SECONDS --force-refresh
+  search, fetch            --max-age SECONDS --force-refresh --mode NAME
   map, crawl, crawl-once   --pages N (1 to 3) --depth N (1 to 2)
   crawl                    --cancel
-  quota       (no query, no options)
+  quota       (no query)
 """
 priv const CRAWL_WAIT_NS: u64 = 90_000_000_000
 priv const POLL_EVERY_S: i64 = 5
@@ -36,7 +37,7 @@ struct Outcome {
     usage: Vec<core.Usage>,
 }
 
-fn run(args: Vec<str>, keys: std.Map<core.ProviderId, core.ProviderConfig>, usage_path: str) -> u8 needs { core.Providers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+fn run(args: Vec<str>, keys: std.Map<str, core.ProviderConfig>, usage_path: str) -> u8 needs { core.Providers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let ask = parse_ask(args) catch { BadArgs { message } => return refuse(message) }
     let fd = std.sys.Fs.open(usage_path, .Append) catch { std.sys.IoError { .. } => return refuse("cannot open the usage file, so no call was made") }
     defer std.sys.Fs.close_quiet(move fd)
@@ -47,7 +48,7 @@ fn run(args: Vec<str>, keys: std.Map<core.ProviderId, core.ProviderConfig>, usag
     code
 }
 
-priv fn single(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd: std.os.Fd) -> u8 needs { core.Providers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn single(ask: Ask, keys: std.Map<str, core.ProviderConfig>, fd: std.os.Fd) -> u8 needs { core.Providers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let name = match ask.op { .Search => "search", .Fetch => "fetch", .Map => "map", .CrawlOnce => "crawl_once", _ => "quota" }
     match try call(ask, keys) {
         .Ok(o) => {
@@ -56,14 +57,14 @@ priv fn single(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd
             }
             let usage = charged(o.usage, estimate(ask), !(ask.op is .Quota))
             say_line("usage: ${usage_text(usage)}", keys)
-            log_call(fd, ask.provider, name, usage)
+            log_call(fd, ask.account, name, usage)
         }
         .Err(e) => {
             say_line(error_text(e), keys)
             if was_sent(e) {
-                let usage = charged([], estimate(ask), e.may_have_billed)
+                let usage = charged(e.usage, estimate(ask), e.may_have_billed)
                 say_line("usage: ${usage_text(usage)}", keys)
-                let _ = log_call(fd, ask.provider, name, usage)
+                let _ = log_call(fd, ask.account, name, usage)
             }
             1
         }
@@ -71,16 +72,16 @@ priv fn single(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd
 }
 
 /// Each call gets its own usage line. The cost goes on the last one, where the total is known.
-priv fn crawl(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd: std.os.Fd) -> u8 needs { core.Providers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let p = ask.provider
-    let started = try core.Providers.start_crawl(p, ask.crawl)
+priv fn crawl(ask: Ask, keys: std.Map<str, core.ProviderConfig>, fd: std.os.Fd) -> u8 needs { core.Providers, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let a = ask.account.clone()
+    let started = try core.Providers.start_crawl(a, ask.crawl)
     let handle = match move started {
         .Err(e) => {
             say_line(error_text(e), keys)
             if was_sent(e) {
-                let usage = charged([], estimate(ask), e.may_have_billed)
+                let usage = charged(e.usage, estimate(ask), e.may_have_billed)
                 say_line("usage: ${usage_text(usage)}", keys)
-                let _ = log_call(fd, p, "start_crawl", usage)
+                let _ = log_call(fd, a, "start_crawl", usage)
             }
             return 1
         }
@@ -89,7 +90,7 @@ priv fn crawl(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd:
             r.value.clone()
         }
     }
-    let code = log_call(fd, p, "start_crawl", charged([], [], false))
+    let code = log_call(fd, a, "start_crawl", charged([], [], false))
     let deadline = std.sys.Clock.now() + CRAWL_WAIT_NS
     let cursor: Option<str> = .None
     let cost: Vec<core.Usage> = []
@@ -101,7 +102,7 @@ priv fn crawl(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd:
             .Err(e) => {
                 say_line(error_text(e), keys)
                 if was_sent(e) {
-                    let _ = log_call(fd, p, "poll_crawl", charged([], [], false))
+                    let _ = log_call(fd, a, "poll_crawl", charged([], [], false))
                 }
                 code = 1
                 break
@@ -119,7 +120,7 @@ priv fn crawl(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd:
                 }
                 done = r.value.done
                 cursor = r.value.cursor.clone()
-                let logged = log_call(fd, p, "poll_crawl", if done { charged(cost, estimate(ask), true) } else { charged([], [], false) })
+                let logged = log_call(fd, a, "poll_crawl", if done { charged(cost, estimate(ask), true) } else { charged([], [], false) })
                 code = std.num.max(code, logged)
             }
         }
@@ -135,15 +136,15 @@ priv fn crawl(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>, fd:
                 code = std.num.max(code, 1)
             }
         }
-        let _ = log_call(fd, p, "cancel_crawl", charged(cost, estimate(ask), true))
+        let _ = log_call(fd, a, "cancel_crawl", charged(cost, estimate(ask), true))
     }
     say_line("usage: ${usage_text(charged(cost, estimate(ask), true))}", keys)
     code
 }
 
-priv fn log_call(fd: std.os.Fd, p: core.ProviderId, operation: str, usage: Vec<core.Usage>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn log_call(fd: std.os.Fd, a: core.Account, operation: str, usage: Vec<core.Usage>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let now = std.time.format_rfc3339(std.sys.Clock.wall())
-    match try std.sys.Fs.write_all(fd, usage_lines("${now[0..19]}Z", p, operation, usage)) {
+    match try std.sys.Fs.write_all(fd, usage_lines("${now[0..19]}Z", a, operation, usage)) {
         .Ok(_) => 0,
         .Err(_) => refuse("the usage file could not be written; add this call by hand"),
     }
@@ -151,20 +152,20 @@ priv fn log_call(fd: std.os.Fd, p: core.ProviderId, operation: str, usage: Vec<c
 
 priv fn estimate(ask: Ask) -> Vec<core.Usage> needs { core.Providers } {
     match ask.op {
-        .Search => core.Providers.estimate_search(ask.provider, ask.search),
-        .Fetch => core.Providers.estimate_fetch(ask.provider, ask.fetch),
-        .Map => core.Providers.estimate_crawl(ask.provider, .Map, ask.crawl),
-        .Crawl | .CrawlOnce => core.Providers.estimate_crawl(ask.provider, .Crawl, ask.crawl),
+        .Search => core.Providers.estimate_search(ask.account.provider, ask.search),
+        .Fetch => core.Providers.estimate_fetch(ask.account.provider, ask.fetch),
+        .Map => core.Providers.estimate_crawl(ask.account.provider, .Map, ask.crawl),
+        .Crawl | .CrawlOnce => core.Providers.estimate_crawl(ask.account.provider, .Crawl, ask.crawl),
         .Quota => [],
     }
 }
 
-priv fn call(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> Outcome needs { core.Providers } fails { core.ProviderError } {
-    let p = ask.provider
+priv fn call(ask: Ask, keys: std.Map<str, core.ProviderConfig>) -> Outcome needs { core.Providers } fails { core.ProviderError } {
+    let a = ask.account.clone()
     let lines: Vec<str> = []
     match ask.op {
         .Search => {
-            let r = core.Providers.search(p, ask.search)?
+            let r = core.Providers.search(a, ask.search)?
             lines.push("${r.value.len()} results | ${facts(r)}")
             let hosts: Vec<str> = []
             for hit in r.value {
@@ -178,13 +179,13 @@ priv fn call(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> O
             Outcome { lines, usage: r.usage.clone() }
         }
         .Fetch => {
-            let r = core.Providers.fetch(p, ask.fetch)?
+            let r = core.Providers.fetch(a, ask.fetch)?
             lines.push(facts(r))
             lines.push(page_text(r.value, keys))
             Outcome { lines, usage: r.usage.clone() }
         }
         .Map => {
-            let r = core.Providers.map(p, ask.crawl)?
+            let r = core.Providers.map(a, ask.crawl)?
             lines.push("${r.value.len()} URLs | ${facts(r)}")
             for url in r.value {
                 if lines.len() <= 3 {
@@ -194,7 +195,7 @@ priv fn call(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> O
             Outcome { lines, usage: r.usage.clone() }
         }
         .CrawlOnce => {
-            let r = core.Providers.crawl_once(p, ask.crawl)?
+            let r = core.Providers.crawl_once(a, ask.crawl)?
             lines.push("${r.value.pages.len()} pages, done: ${r.value.done} | ${facts(r)}")
             for page in r.value.pages {
                 if lines.len() <= 3 {
@@ -204,8 +205,8 @@ priv fn call(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> O
             Outcome { lines, usage: r.usage.clone() }
         }
         _ => {
-            let q = core.Providers.official_quota(p)?
-            lines.push("remaining: ${amount_text(core.Usage { unit: q.unit, amount: q.remaining, exact: true })} ${q.unit}")
+            let q = core.Providers.official_quota(a)?
+            lines.push("remaining: ${amount_text(core.Usage { unit: q.unit, amount: q.remaining, exact: true })} ${unit_name(q.unit)}")
             if q.used is .Some(n) {
                 lines.push("used: ${amount_text(core.Usage { unit: q.unit, amount: n, exact: true })}")
             }
@@ -215,7 +216,15 @@ priv fn call(ask: Ask, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> O
 }
 
 priv fn facts<T>(r: core.Reply<T>) -> str {
-    "not_applied: ${names(r.not_applied)} | post_filtered: ${names(r.post_filtered)} | dropped: ${r.dropped} | maybe_provider_cached: ${r.maybe_provider_cached}"
+    "not_applied: ${names(r.not_applied)} | post_filtered: ${names(r.post_filtered)} | dropped: ${r.dropped} | maybe_provider_cached: ${r.maybe_provider_cached} | age: ${age_text(r.age)}${if r.paid { " | PAID" } else { "" }}"
+}
+
+priv fn age_text(age: core.PageAge) -> str {
+    match age {
+        .Live => "live",
+        .UpTo { seconds } => "up to $seconds s",
+        .Unknown => "unknown",
+    }
 }
 
 priv fn names(list: Vec<str>) -> str {
@@ -227,12 +236,12 @@ priv fn names(list: Vec<str>) -> str {
     if out.is_empty() { "none" } else { std.text.join(out, ", ") }
 }
 
-priv fn page_text(page: core.FetchedPage, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> str {
+priv fn page_text(page: core.FetchedPage, keys: std.Map<str, core.ProviderConfig>) -> str {
     "${one_line(page.title.clone() ?? "", keys)} | ${page.url} | ${one_line(page.text, keys)}"
 }
 
 /// Redacts before it cuts, so a key at the cut cannot leak in part.
-priv fn one_line(text: str, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> str {
+priv fn one_line(text: str, keys: std.Map<str, core.ProviderConfig>) -> str {
     let out: str = ""
     let n: u64 = 0
     for c in redact_all(text, keys).chars() {
@@ -253,7 +262,7 @@ priv fn error_text(e: core.ProviderError) -> str {
     }
 }
 
-priv fn say_line(line: str, keys: std.Map<core.ProviderId, core.ProviderConfig>) needs { std.sys.Stdio } {
+priv fn say_line(line: str, keys: std.Map<str, core.ProviderConfig>) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("${redact_all(line, keys)}\n")? } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("output could not be written")
     }
