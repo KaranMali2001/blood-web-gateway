@@ -1,0 +1,270 @@
+namespace gatewayd
+
+priv const BRIDGE_WORKERS: u64 = 24
+priv const END_WAIT_NS: u64 = 2_000_000_000
+priv const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+priv const LF: u8 = 10
+priv const CR: u8 = 13
+priv const SPACE: u8 = 32
+priv const LOST: str = "The connection to gatewayd was lost. The call may have run and may have cost something."
+
+/// No reuse of connections: a restarted daemon leaves dead ones behind, and the client may repeat a request on a new one.
+priv const BRIDGE_CLIENT: http.ClientReactorConfig = http.ClientReactorConfig { max_idle_per_host: 0, ..LOOPBACK }
+priv const CALL_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 90_000, total_ms: 90_000, idle_ms: 90_000 }
+/// For the handshake and notifications, which hold up later messages.
+priv const SHORT_LIMIT: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+
+priv struct Daemon { url: str, token_path: str }
+
+priv struct Message {
+    line: Vec<u8>,
+    method: str,
+    /// `.None` for a notification.
+    id: Option<std.json.Value>,
+    tool: Option<str>,
+    /// Set by clients of revision 2026-07-28 and later, which have no handshake.
+    version: Option<str>,
+    cancels: Option<std.json.Value>,
+}
+
+/// An older client's handshake, kept to repeat it after the daemon forgot the session.
+priv struct Session { hello: Vec<u8> = [], id: Option<str> = .None, version: str = "", renewals: u64 = 0 }
+
+priv struct Waiting { id: std.json.Value, cancelled: bool = false }
+
+priv struct Problem { code: i64 = -32_000, message: str }
+
+/// Forwards newline-delimited JSON-RPC between stdin/stdout and the daemon's /mcp.
+pub fn run_stdio(port: u16, token_path: str) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks }
+{
+    let daemon = Daemon { url: "http://127.0.0.1:$port/mcp", token_path: token_path.clone() }
+    let session = std.sync.Mutex.new(Session {})
+    defer { let _ = std.sync.Mutex.into_inner(move session) }
+    let waiting: std.sync.Mutex<Vec<Waiting>> = std.sync.Mutex.new([])
+    defer { let _ = std.sync.Mutex.into_inner(move waiting) }
+    // Everything from stdin, in order. Apart from `queue`, so that a stuck handshake or notification never holds up the reader.
+    let arrived = std.sync.Channel.new<Message>(0)
+    defer std.sync.Channel.release(move arrived)
+    let queue = std.sync.Channel.new<Message>(0)
+    defer std.sync.Channel.release(move queue)
+    let unsorted = std.sync.Atomic.new<u64>(0)
+    defer { let _ = std.sync.Atomic.into_inner(move unsorted) }
+    let code: u8 = 0
+    scope {
+        let workers = fork {
+            std.tasks.for_n_bounded(BRIDGE_WORKERS, BRIDGE_WORKERS) { _i =>
+                loop {
+                    match try queue.recv() {
+                        .Err(_) => break,
+                        .Ok(m) => answer(daemon, session, waiting, m),
+                    }
+                }
+            }
+        }
+        let sorter = fork {
+            loop {
+                let .Ok(m) = (try arrived.recv()) else { break }
+                if m.id is .None {
+                    notify(daemon, session, m)
+                } else if m.method == "initialize" {
+                    answer(daemon, session, waiting, m)
+                } else {
+                    let _ = queue.send(move m)
+                }
+                let _ = unsorted.fetch_sub(1, .SeqCst)
+            }
+        }
+        code = read_messages(waiting, arrived, unsorted)
+        let until = std.sys.Clock.now() + END_WAIT_NS
+        while (unsorted.load(.SeqCst) > 0 || waiting.with({ mut w => !w.is_empty() })) && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        sorter.cancel()
+        workers.cancel()
+    }
+    code
+}
+
+/// Returns the exit code once stdin has ended.
+priv fn read_messages(waiting: view std.sync.Mutex<Vec<Waiting>>, arrived: std.sync.Channel<Message>, unsorted: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Stdio, std.os.Libc }
+{
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_MESSAGE_BYTES))
+    loop {
+        let next = reader.next_line_bytes() catch {
+            std.io.TooLong { .. } => return failed(1, "gatewayd stdio stops: a message is longer than $MAX_MESSAGE_BYTES bytes"),
+            std.sys.IoError { .. } => return failed(1, "gatewayd stdio stops: stdin cannot be read"),
+        }
+        let .Some(line) = move next else { return 0 }
+        if line.view_of().trim_ascii().is_empty() { continue }
+        let .Some(m) = read_message(move line) else {
+            let error = error_line(.Null, Problem { code: -32_700, message: "not a JSON-RPC message" })
+            waiting.with { mut _w => write_line(error) }
+            continue
+        }
+        if m.id is .Some(id) {
+            waiting.with { mut w => w.push(Waiting { id: id.clone() }) }
+        } else if m.cancels is .Some(id) {
+            waiting.with { mut w =>
+                if place_of(w, id) is .Some(at) { w[at].cancelled = true }
+            }
+        }
+        let _ = unsorted.fetch_add(1, .SeqCst)
+        let _ = arrived.send(move m)
+    }
+}
+
+priv fn read_message(move line: Vec<u8>) -> Option<Message> {
+    let .Ok(v) = (try std.json.Value.parse_bytes(line)) else { return .None }
+    let .Some(method) = member(v, "method").as_str() else { return .None }
+    let id: Option<std.json.Value> = if v.get_first_view("id") is .Some(id) { .Some(id.to_owned()) } else { .None }
+    let params = member(v, "params")
+    let cancels: Option<std.json.Value> = if method == "notifications/cancelled" { .Some(member(params, "requestId")) } else { .None }
+    .Some(Message {
+        line, method, id, cancels,
+        tool: member(params, "name").as_str(),
+        version: member(member(params, "_meta"), VERSION_KEY).as_str(),
+    })
+}
+
+priv fn notify(daemon: Daemon, session: view std.sync.Mutex<Session>, m: Message)
+    needs { http.Client, std.sys.Fs }
+{
+    let now = session.with { mut s => s.clone() }
+    if m.cancels is .Some(_) && (m.version is .Some(_) || now.id is .None) { return }
+    let _ = try send_message(daemon, m, now, SHORT_LIMIT)
+}
+
+priv fn answer(daemon: Daemon, session: view std.sync.Mutex<Session>, waiting: view std.sync.Mutex<Vec<Waiting>>, m: Message)
+    needs { http.Client, std.sys.Fs, std.sys.Stdio, std.os.Libc }
+{
+    let id = m.id.clone() ?? .Null
+    // A call cancelled while it was queued must not reach a paid provider.
+    let wanted = waiting.with { mut w => if place_of(w, id) is .Some(at) { !w[at].cancelled } else { false } }
+    let line: Vec<u8> = if !wanted { [] } else {
+        match try forward(daemon, session, m, id) {
+            .Ok(line) => line,
+            .Err(problem) => error_line(id, problem),
+        }
+    }
+    waiting.with { mut w =>
+        let .Some(at) = place_of(w, id) else { return }
+        if !w[at].cancelled { write_line(line) }
+        let _ = try w.remove(at)
+    }
+}
+
+priv fn place_of(w: Vec<Waiting>, id: std.json.Value) -> Option<u64> {
+    for i in 0..w.len() {
+        if w[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The reply, without its line end.
+priv fn forward(daemon: Daemon, session: view std.sync.Mutex<Session>, m: Message, id: std.json.Value) -> Vec<u8>
+    needs { http.Client, std.sys.Fs } fails { Problem }
+{
+    if m.method == "initialize" {
+        return session.with { mut s => handshake(daemon, mut s, m, id)? }
+    }
+    let now = session.with { mut s => s.clone() }
+    let reply = send_message(daemon, m, now, CALL_LIMIT)?
+    if reply.status == 404 && m.version is .None && now.id is .Some(_) {
+        // Safe to send again: the daemon refuses an unknown session before it runs a tool.
+        let renewed = session.with { mut s => renew(daemon, mut s, now.renewals)? }
+        return reply_line(daemon, send_message(daemon, m, renewed, CALL_LIMIT)?, id)?
+    }
+    reply_line(daemon, reply, id)?
+}
+
+priv fn handshake(daemon: Daemon, mut s: Session, m: Message, id: std.json.Value) -> Vec<u8> needs { http.Client, std.sys.Fs } fails { Problem } {
+    let reply = send_message(daemon, m, Session {}, SHORT_LIMIT)?
+    let line = reply_line(daemon, reply, id)?
+    let body = std.json.Value.parse_bytes(line) catch { _ => fail Problem { message: LOST } }
+    if member(member(body, "result"), "protocolVersion").as_str() is .Some(version) {
+        s = Session { hello: m.line.clone(), id: reply.header("Mcp-Session-Id"), version, renewals: s.renewals + 1 }
+    }
+    line
+}
+
+/// Repeats the handshake once for all workers that lost the same session.
+priv fn renew(daemon: Daemon, mut s: Session, lost: u64) -> Session needs { http.Client, std.sys.Fs } fails { Problem } {
+    if s.renewals == lost {
+        let .Some(hello) = read_message(s.hello.clone()) else { fail Problem { message: LOST } }
+        let _ = handshake(daemon, mut s, hello, hello.id.clone() ?? .Null)?
+        let line = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        let .Some(ready) = read_message(line) else { fail Problem { message: LOST } }
+        let _ = send_message(daemon, ready, s, SHORT_LIMIT)?
+    }
+    s.clone()
+}
+
+priv fn send_message(daemon: Daemon, m: Message, s: Session, limit: http.ClientTimeout) -> http.ClientResponse
+    needs { http.Client, std.sys.Fs } fails { Problem }
+{
+    // Read each time: the daemon may create the file after the bridge has started.
+    let found = read_token(daemon.token_path) catch { e => fail Problem { message: e.message } }
+    let .Some(token) = found else { fail Problem { message: NOT_RUNNING } }
+    let req = request(daemon, m, s, token) catch { _ => fail Problem { code: -32_602, message: "unknown tool" } }
+    http.Client.execute(req.with_timeout(limit).with_max_response_bytes(MAX_REPLY_BYTES)) catch {
+        http.ClientError.Request { kind: .Connect { .. }, .. } => fail Problem { message: NOT_RUNNING },
+        _ => fail Problem { message: LOST },
+    }
+}
+
+priv fn request(daemon: Daemon, m: Message, s: Session, token: view std.Redacted<str>) -> http.ClientRequest fails { http.InvalidHeader } {
+    let req = http.ClientRequest.post(daemon.url)
+        .with_bytes_body(m.line.clone())
+        .with_header("Content-Type", "application/json")?
+        .with_header("Accept", "application/json, text/event-stream")?
+        .with_bearer(token.expose())?
+    if m.version is .Some(version) {
+        req = req.with_header("MCP-Protocol-Version", version)?.with_header("Mcp-Method", m.method)?
+        if m.tool is .Some(tool) { req = req.with_header("Mcp-Name", tool)? }
+        return req
+    }
+    if !s.version.is_empty() { req = req.with_header("MCP-Protocol-Version", s.version)? }
+    if s.id is .Some(id) { req = req.with_header("Mcp-Session-Id", id)? }
+    req
+}
+
+priv fn reply_line(daemon: Daemon, reply: http.ClientResponse, id: std.json.Value) -> Vec<u8> fails { Problem } {
+    let body = (try std.json.Value.parse_bytes(reply.body)).ok() ?? .Null
+    if body.get_first_view("id") is .Some(got) && got.to_owned() == id {
+        return reply.body.clone()
+    }
+    fail Problem {
+        message: match reply.status {
+            401 => "gatewayd refused the token in ${daemon.token_path}.",
+            503 => "The gateway is busy. Try again in a few seconds.",
+            _ => LOST,
+        }
+    }
+}
+
+priv fn error_line(id: std.json.Value, p: Problem) -> Vec<u8> {
+    let error = std.json.object()
+    error.push("code", std.json.Value.from_i64(p.code))
+    error.push("message", text(p.message))
+    let o = std.json.object()
+    o.push("jsonrpc", text("2.0"))
+    o.push("id", id)
+    o.push("error", error.finish())
+    std.bytes.of_str(o.finish().encode())
+}
+
+/// Call it only while holding the `waiting` lock, which keeps lines whole.
+priv fn write_line(line: Vec<u8>) needs { std.sys.Stdio, std.os.Libc } {
+    let out = line.clone()
+    for i in 0..out.len() {
+        if out[i] == LF || out[i] == CR { out[i] = SPACE }
+    }
+    out.push(LF)
+    match try std.sys.Stdio.write_out_no_sigpipe(out) {
+        .Ok(_) => {}
+        // The reader may sit in a blocked read, so only an exit ends the bridge now.
+        .Err(e) => std.os.exit(if e.kind is .BrokenPipe { 0 } else { 1 }),
+    }
+}

@@ -1,0 +1,122 @@
+namespace gatewayd
+
+priv const USE: str = """
+use: gatewayd serve [--launchd]
+     gatewayd stdio
+     gatewayd dashboard [--print]
+     gatewayd cache clear (--all | --url URL | --domain DOMAIN | --query QUERY | --provider PROVIDER)
+"""
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.awslc.Sys, tls.awslc.Live } { provide { std.sys.Signals.Live, http.DnsLookup } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "serve" { return provide { std.os.Libc } { serve() } }
+        if args.len() == 2 && args[0] == "serve" && args[1] == "--launchd" {
+            let code = provide { std.os.Libc } { serve() }
+            // launchd starts a job again after any other code, and neither bad settings nor a second daemon gets better by that.
+            return if code == 2 || code == 3 { 0 } else { code }
+        }
+        if args.len() == 1 && args[0] == "stdio" {
+            let setup = load_setup() catch { e => return failed(2, e.message) }
+            return provide { std.os.Libc, http.Client.Reactor(BRIDGE_CLIENT) } { run_stdio(setup.settings.port, setup.settings.token_path()) }
+        }
+        if args.len() > 0 && args[0] == "dashboard" && (args.len() == 1 || (args.len() == 2 && args[1] == "--print")) {
+            let setup = load_setup() catch { e => return failed(2, e.message) }
+            return provide { http.Client.Reactor(LOOPBACK) } { dashboard_command(setup.settings, args.len() == 2) }
+        }
+        if args.len() > 2 && args[0] == "cache" && args[1] == "clear" {
+            if clear_body(args[2..]) is .Some(body) {
+                let setup = load_setup() catch { e => return failed(2, e.message) }
+                return provide { http.Client.Reactor(LOOPBACK) } { clear_cache_command(setup.settings, body) }
+            }
+        }
+        failed(2, USE)
+    } }
+}
+
+/// For our own daemon and for test mode. Real provider calls use the default, which refuses both.
+priv const LOOPBACK: http.ClientReactorConfig = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+
+priv fn start(s: Settings) -> (std.os.Fd, std.Redacted<str>) needs { std.sys.Fs, std.sys.Random } fails { StartError } {
+    prepare_dirs(s)?
+    let lock = take_lock(s)?
+    match try load_token(s) {
+        .Ok(token) => (move lock, token),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail e
+        }
+    }
+}
+
+priv fn serve() -> u8
+    needs { http.HostLookup, tls.Tls, std.os.Libc, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let setup = load_setup() catch { e => return failed(2, e.message) }
+    // The lock comes first: a second daemon must not touch the database.
+    let (lock, token) = start(setup.settings) catch { e => return failed(e.code, e.message) }
+    defer std.sys.Fs.close_quiet(move lock)
+    let own = safety.Redactor.new([std.Redacted.new(token.expose().to_owned())])
+    let dir = setup.settings.data_dir.clone()
+    let client = if setup.test_mode { LOOPBACK } else { http.ClientReactorConfig.default() }
+    provide { StderrLog(setup.redactor, own) } { provide { http.Client.Reactor(client) } {
+        if setup.test_mode { std.Log.warn("test_mode", []) }
+        for w in setup.warnings { std.Log.warn("config_warning", [.Str("message", w)]) }
+        with_store(setup, token) catch {
+            core.StoreError.Failed { message } => failed(1, "the database cannot be opened: $dir/gateway.sqlite ($message)"),
+            e => failed(1, "the database cannot be opened: $dir/gateway.sqlite ($e)"),
+        }
+    } }
+}
+
+priv fn with_store(setup: Setup, token: view std.Redacted<str>) -> u8
+    needs { http.Client, std.Log, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { core.StoreError }
+{
+    let path = store.prepare_dir(setup.store.dir)?
+    let opened: Result<Result<u8, core.StoreError>, sql.Error> = try {
+        provide { sql.sqlite.Open(path, .{}) } { try with_owner(setup, token) }
+    }
+    match move opened {
+        .Ok(code) => code?,
+        .Err(e) => fail core.StoreError.Failed { message: "$e" },
+    }
+}
+
+/// The owner ends last, so every other task can still settle its row.
+priv fn with_owner(setup: Setup, token: view std.Redacted<str>) -> u8
+    needs { sql.Db, sql.sqlite.Sqlite, http.Client, std.Log, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { core.StoreError }
+{
+    store.prepare_db()?
+    let requests = store.store_queue()
+    defer store.store_release(move requests)
+    let code: u8 = 1
+    scope {
+        let owner = fork { store.store_owner(requests, setup.store) }
+        provide { core.Store.Queue(requests) } { code = with_router(setup, token) }
+        store.store_stop(requests)
+        owner.join_ok()
+    }
+    code
+}
+
+priv fn with_router(setup: Setup, token: view std.Redacted<str>) -> u8
+    needs { core.Store, http.Client, std.Log, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let state = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let searches = std.sync.SingleFlight.new<str, core.Answer<Vec<core.SearchHit>>, core.GatewayError>()
+    defer std.sync.SingleFlight.release(move searches)
+    let fetches = std.sync.SingleFlight.new<str, core.Answer<core.FetchedPage>, core.GatewayError>()
+    defer std.sync.SingleFlight.release(move fetches)
+    let job_cfg = jobs.Config {}
+    provide { core.UrlGuard.Live, core.Providers.Live(setup.providers) } {
+        let settings = setup.settings.clone()
+        settings.off.append_move(wrong_units(settings))
+        let router_cfg = router.Config { off: settings.off.clone(), ..setup.router.clone() }
+        provide { core.Router.Live(router_cfg, state, searches, fetches) } { provide { core.Router.Counted(setup.router.cache_enabled) } { provide { core.Jobs.Live(job_cfg) } {
+            run_daemon(settings, token, job_cfg, setup.usage_path, setup.redactor.clone(), state)
+        } } }
+    }
+}

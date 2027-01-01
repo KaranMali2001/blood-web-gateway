@@ -1,0 +1,328 @@
+namespace gatewayd
+
+priv fn bad(field: str, message: str) -> ToolFailure {
+    ToolFailure { code: "invalid_input", field: .Some(field.clone()), message: message.clone() }
+}
+
+/// Checks the arguments against the tool's own schema, so the schema is the only list of limits.
+/// Reports the first problem: shape, unknown fields, missing fields, types, then ranges.
+pub fn check_args(schema: str, raw: str) -> std.json.Value fails { ToolFailure } {
+    let wrong = ToolFailure { code: "invalid_input", message: "the arguments must be a JSON object" }
+    let args = std.json.Value.parse(raw) catch { _ => fail wrong }
+    let .Object { keys, .. } = args else { fail wrong }
+    let rules = std.json.Value.parse(schema) catch { _ => fail ToolFailure.internal("a tool schema is not JSON") }
+    let known = member(rules, "properties")
+    for key in keys.view_of() {
+        if known.get_first_view(key) is .None {
+            fail bad(key, "unknown field $key")
+        }
+    }
+    if rules.get_view("required") is .Some(.List { items }) {
+        for item in items.view_of() {
+            let name = item.as_str() ?? ""
+            if args.get_first_view(name) is .None {
+                fail bad(name, "$name is required")
+            }
+        }
+    }
+    let .Object { keys: names, values: kinds } = known else { return args }
+    for i in 0..names.len() {
+        if args.get_first_view(names[i]) is .Some(value) { check_type(names[i], kinds[i], value)? }
+    }
+    for i in 0..names.len() {
+        if args.get_first_view(names[i]) is .Some(value) { check_range(names[i], kinds[i], value)? }
+    }
+    args
+}
+
+priv fn word(rule: std.json.Value, key: str) -> str {
+    member(rule, key).as_str() ?? ""
+}
+
+priv fn number(rule: std.json.Value, key: str) -> Option<i64> {
+    member(rule, key).as_i64()
+}
+
+/// JSON writes the same whole number as `5` or `5.0`.
+priv fn whole(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    let .Some(f) = v.as_f64() else { return .None }
+    if f.floor() == f { .Some(f.to_i64()) } else { .None }
+}
+
+priv fn check_type(name: str, rule: std.json.Value, v: std.json.Value) fails { ToolFailure } {
+    let (ok, want): (bool, str) = match word(rule, "type") {
+        "string" => (v.is_str(), "a string"),
+        "integer" => (whole(v) is .Some(_), "an integer"),
+        "number" => (v.is_number(), "a number"),
+        "boolean" => (v.is_bool(), "true or false"),
+        _ => (is_text_list(v), "a list of strings"),
+    }
+    if !ok {
+        fail bad(name, "$name must be $want")
+    }
+}
+
+priv fn is_text_list(v: std.json.Value) -> bool {
+    let .List { items } = v else { return false }
+    for item in items.view_of() {
+        if !item.is_str() { return false }
+    }
+    true
+}
+
+priv fn check_range(name: str, rule: std.json.Value, v: std.json.Value) fails { ToolFailure } {
+    match v {
+        .Str { value } => check_text(name, name, rule, value)?,
+        .Number { .. } => check_number(name, rule, v)?,
+        .List { items } => check_list(name, rule, items.view_of())?,
+        _ => {},
+    }
+}
+
+priv fn check_number(name: str, rule: std.json.Value, v: std.json.Value) fails { ToolFailure } {
+    let n = v.as_f64() ?? std.f64.INFINITY
+    let low = number(rule, "minimum") ?? 0
+    if number(rule, "maximum") is .Some(high) {
+        if n < low.to_f64() || n > high.to_f64() {
+            fail bad(name, "$name must be $low to $high")
+        }
+    } else if n < low.to_f64() {
+        fail bad(name, "$name must be $low or more")
+    }
+}
+
+priv fn check_list(name: str, rule: std.json.Value, items: [std.json.Value]) fails { ToolFailure } {
+    let most = number(rule, "maxItems") ?? std.i64.MAX
+    if items.len().to_i64() > most {
+        fail bad(name, "$name must have at most $most entries")
+    }
+    let each = member(rule, "items")
+    let seen: Vec<str> = []
+    for item in items {
+        let text = item.as_str() ?? ""
+        check_text(name, "each entry of $name", each, text)?
+        if rule.get_view("uniqueItems") is .Some(_) && seen.contains(text) {
+            fail bad(name, "$name must not repeat an entry")
+        }
+        seen.push(move text)
+    }
+}
+
+priv fn check_text(name: str, label: str, rule: std.json.Value, text: str) fails { ToolFailure } {
+    if rule.get_view("enum") is .Some(.List { items }) {
+        let allowed: Vec<str> = []
+        for item in items.view_of() {
+            allowed.push(item.as_str() ?? "")
+        }
+        if !allowed.contains(text) {
+            fail bad(name, "$name must be one of: ${std.text.join(allowed, ", ")}")
+        }
+    }
+    if number(rule, "maxLength") is .Some(most) {
+        let least = number(rule, "minLength") ?? 0
+        let n = char_count(text).to_i64()
+        if n < least || n > most {
+            fail bad(name, "$label must be $least to $most characters")
+        }
+    }
+    match word(rule, "pattern") {
+        "" => {},
+        "^[A-Za-z]{2}$" => if !is_two_letters(text) { fail bad(name, "$name must be a two-letter code") },
+        _ => if days_of(text) is .None { fail bad(name, "$name must look like 7d or 30d") },
+    }
+}
+
+priv fn is_two_letters(text: str) -> bool {
+    text.len() == 2 && std.text.is_ascii_alpha(text.byte(0)) && std.text.is_ascii_alpha(text.byte(1))
+}
+
+/// `30d` is 30. One to four digits, and the first is not 0.
+priv fn days_of(text: str) -> Option<u32> {
+    if text.len() < 2 || text.len() > 5 || !text.ends_with("d") || text.byte(0) == '0' { return .None }
+    let days: u32 = 0
+    for i in 0..text.len() - 1 {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+        days = days * 10 + (text.byte(i) - '0').to_u32()
+    }
+    .Some(days)
+}
+
+priv fn text_of(args: std.json.Value, name: str) -> Option<str> {
+    member(args, name).as_str()
+}
+
+priv fn flag_of(args: std.json.Value, name: str) -> bool {
+    member(args, name).as_bool() ?? false
+}
+
+priv fn whole_of(args: std.json.Value, name: str) -> Option<u64> {
+    whole(member(args, name)).map { move n => n.to_u64() }
+}
+
+priv fn texts_of(args: std.json.Value, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if member(args, name) is .List { items } {
+        for item in items.view_of() {
+            out.push(item.as_str() ?? "")
+        }
+    }
+    out
+}
+
+priv fn domains_of(args: std.json.Value, name: str) -> Vec<str> fails { ToolFailure } {
+    let domains = texts_of(args, name)
+    for d in domains {
+        let plain = !d.is_empty()
+        for i in 0..d.len() {
+            let c = d.byte(i)
+            if c <= ' ' || c == '/' || c == ':' || c == '*' || c == '?' || c == '#' || c == '@' { plain = false }
+        }
+        if !plain {
+            fail bad(name, "$name must hold plain domains such as example.com")
+        }
+    }
+    domains
+}
+
+priv fn max_age_s(args: std.json.Value) -> Option<u64> {
+    whole_of(args, "max_age_minutes").map { move n => n * 60 }
+}
+
+/// Rounded down. The small addition undoes binary rounding: 0.0019 * 1,000,000 is 1899.9999999999998.
+priv fn max_cost(args: std.json.Value) -> Option<u64> {
+    member(args, "max_cost_usd").as_f64().map { move usd => (usd * 1_000_000.0 + 0.000_001).to_u64() }
+}
+
+pub fn choice_of(args: std.json.Value) -> core.Choice fails { ToolFailure } {
+    let provider = core.ProviderId.parse(text_of(args, "provider") ?? "auto")
+    let mode: core.Mode = match text_of(args, "mode") ?? "" {
+        "" => if provider is .Some(_) { .Prefer } else { .Auto },
+        sent => {
+            if provider is .None {
+                fail bad("mode", "mode needs a provider")
+            }
+            if sent == "only" { .Only } else { .Prefer }
+        }
+    }
+    let policy: core.FallbackPolicy = match text_of(args, "fallback_policy") ?? "" {
+        "none" => .None,
+        "on_error" => .OnError,
+        "on_low_quality" => .OnLowQuality,
+        "always_compare" => .AlwaysCompare,
+        _ => if mode == .Only { .None } else { .OnError },
+    }
+    let fallback: Vec<core.ProviderId> = []
+    for name in texts_of(args, "fallback_providers") {
+        if core.ProviderId.parse(name) is .Some(p) { fallback.push(p) }
+    }
+    core.Choice { mode, provider, policy, fallback: move fallback, max_cost_micro_usd: max_cost(args) }
+}
+
+pub fn search_request(args: std.json.Value) -> core.SearchRequest fails { ToolFailure } {
+    core.SearchRequest {
+        query: text_of(args, "query") ?? "",
+        num_results: (whole_of(args, "num_results") ?? 10).to_u32(),
+        freshness_days: days_of(text_of(args, "freshness") ?? ""),
+        country: text_of(args, "country"),
+        language: text_of(args, "language"),
+        include_domains: domains_of(args, "include_domains")?,
+        exclude_domains: domains_of(args, "exclude_domains")?,
+        max_age_s: max_age_s(args),
+        force_refresh: flag_of(args, "force_refresh"),
+    }
+}
+
+priv fn checked_url(args: std.json.Value) -> str needs { core.UrlGuard } fails { ToolFailure } {
+    let url = text_of(args, "url") ?? ""
+    if core.UrlGuard.input(url, flag_of(args, "allow_sensitive_url")) is .Some(problem) {
+        fail bad("url", problem)
+    }
+    url
+}
+
+pub fn fetch_request(args: std.json.Value) -> core.FetchRequest needs { core.UrlGuard } fails { ToolFailure } {
+    let force_refresh = flag_of(args, "force_refresh")
+    if force_refresh && page_range(args).offset > 0 {
+        fail bad("force_refresh", "force_refresh works only with offset 0")
+    }
+    core.FetchRequest {
+        url: checked_url(args)?,
+        format: if text_of(args, "format") == .Some("text") { .Text } else { .Markdown },
+        browser: text_of(args, "render") == .Some("browser"),
+        max_age_s: max_age_s(args),
+        force_refresh,
+    }
+}
+
+@derive(std.Copy)
+pub struct PageRange {
+    pub offset: u64,
+    pub max_chars: u64,
+}
+
+pub fn page_range(args: std.json.Value) -> PageRange {
+    PageRange { offset: whole_of(args, "offset") ?? 0, max_chars: whole_of(args, "max_chars") ?? 20_000 }
+}
+
+pub fn research_request(args: std.json.Value) -> core.ResearchRequest {
+    let (searches, pages): (u32, u32) = match text_of(args, "depth") ?? "standard" {
+        "quick" => (1, 3),
+        "deep" => (5, 10),
+        _ => (3, 5),
+    }
+    let queries = texts_of(args, "queries")
+    if !queries.is_empty() {
+        searches = queries.len().to_u32()
+    }
+    core.ResearchRequest {
+        question: text_of(args, "question") ?? "",
+        queries: move queries,
+        max_searches: whole_of(args, "max_searches").map({ move n => n.to_u32() }) ?? searches,
+        max_pages: whole_of(args, "max_pages").map({ move n => n.to_u32() }) ?? pages,
+        choice: core.Choice { max_cost_micro_usd: max_cost(args) },
+    }
+}
+
+pub fn crawl_request(args: std.json.Value) -> core.CrawlRequest needs { core.UrlGuard } fails { ToolFailure } {
+    let map_only = text_of(args, "action") == .Some("map")
+    let max_pages = whole_of(args, "max_pages")
+    if !map_only && max_pages is .None {
+        fail bad("max_pages", "max_pages is required for a crawl")
+    }
+    core.CrawlRequest {
+        url: checked_url(args)?,
+        max_pages: (max_pages ?? 100).to_u32(),
+        max_depth: (whole_of(args, "max_depth") ?? 2).to_u32(),
+        map_only,
+    }
+}
+
+/// The body of `POST /admin/cache/clear`: exactly one filter.
+pub fn cache_filter(raw: str) -> core.CacheFilter fails { ToolFailure } {
+    let wrong = ToolFailure { code: "invalid_input", message: "send exactly one of: all, url, domain, query, provider" }
+    let body = std.json.Value.parse(raw) catch { _ => fail wrong }
+    let .Object { keys, values } = body else { fail wrong }
+    if keys.len() != 1 { fail wrong }
+    if keys[0] == "all" && values[0].as_bool() == .Some(true) { return .All }
+    let text = (values[0].as_str() ?? "").trim()
+    if text.is_empty() { fail wrong }
+    match keys[0] {
+        "url" => .Url { url: core.clean_url(text) },
+        "domain" => .Domain { domain: std.text.ascii_lower_str(text) },
+        "query" => .Query { query: router.clean_query(text) },
+        "provider" => match core.ProviderId.parse(text) {
+            .Some(provider) => .Provider { provider },
+            .None => fail bad("provider", "provider must be one of: ${provider_names()}"),
+        },
+        _ => fail wrong,
+    }
+}
+
+priv fn provider_names() -> str {
+    let names: Vec<str> = []
+    for p in core.ProviderId.all() {
+        names.push(p.name())
+    }
+    std.text.join(names, ", ")
+}

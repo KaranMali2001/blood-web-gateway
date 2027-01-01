@@ -1,0 +1,31 @@
+namespace gatewayd
+
+/// One JSON object per line. The message is the event name. `keys` and `token` hide secrets that reached a text.
+pub layer StderrLog(keys: safety.Redactor, token: safety.Redactor): std.Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled(level: std.log.Level, _target: str) -> bool { level.severity() >= std.log.Level.Info.severity() }
+    fn emit(level: std.log.Level, _target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("time", std.time.format_rfc3339(std.sys.Clock.wall()))
+        w.field_str("level", level.as_str())
+        w.field_str("event", msg)
+        for f in fields {
+            match f {
+                .Str(k, v) => {
+                    let safe = token.text(keys.text(v.to_owned()))
+                    w.field_str(k, safe)
+                }
+                .Int(k, v) => w.field_i64(k, v),
+                .Uint(k, v) => w.field_u64(k, v),
+                .Float(k, v) => w.field_f64(k, v),
+                .Bool(k, v) => w.field_bool(k, v),
+            }
+        }
+        w.end_object()
+        std.sys.Stdio.eprintln(w.finish())
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}

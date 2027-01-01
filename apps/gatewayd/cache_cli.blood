@@ -1,0 +1,47 @@
+namespace gatewayd
+
+priv const NOT_RUNNING: str = "gatewayd is not running. Start it, then try again."
+
+/// The JSON body for the daemon, or `.None` for wrong use.
+priv fn clear_body(args: [str]) -> Option<str> {
+    let o = std.json.object()
+    if args.len() == 1 && args[0] == "--all" {
+        o.push("all", flag(true))
+    } else if args.len() == 2 {
+        let key = match args[0] {
+            "--url" => "url",
+            "--domain" => "domain",
+            "--query" => "query",
+            "--provider" => "provider",
+            _ => return .None,
+        }
+        o.push(key, text(args[1]))
+    } else {
+        return .None
+    }
+    let body = o.finish().encode()
+    if (try cache_filter(body)) is .Ok(_) { .Some(body) } else { .None }
+}
+
+/// Returns the exit code.
+pub fn clear_cache_command(s: Settings, body: str) -> u8 needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let found = read_token(s.token_path()) catch { e => return failed(1, e.message) }
+    let .Some(token) = found else { return failed(4, NOT_RUNNING) }
+    let limit = http.ClientTimeout { connect_ms: 10_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+    let url = "http://127.0.0.1:${s.port}/admin/cache/clear"
+    let req = http.ClientRequest.post(url).with_bearer(token.expose()) catch { e => return failed(1, "the token file cannot be used: $e") }
+    match try http.Client.execute(req.with_json_body(body).with_timeout(limit)) {
+        .Err(.Request { kind: .Connect { .. }, .. }) => failed(4, NOT_RUNNING),
+        .Err(_) => failed(1, "gatewayd did not answer"),
+        .Ok(reply) => {
+            let value = std.json.Value.parse(std.text.from_utf8_slice(reply.body) ?? "") ?? std.json.Value.Null
+            match member(value, "cleared").as_u64() {
+                .Some(n) => {
+                    let written: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str("Cleared $n saved results.\n"))
+                    if written is .Some(_) { 0 } else { 1 }
+                }
+                .None => failed(1, if reply.status == 401 { "gatewayd refused the token" } else { "gatewayd could not clear the cache" }),
+            }
+        }
+    }
+}

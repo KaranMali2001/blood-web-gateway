@@ -1,0 +1,608 @@
+namespace gatewayd
+
+priv fn hash_source(text: str) -> str {
+    "'sha256-${std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(text)), .Standard)}'"
+}
+
+/// The page, and the policy that lets only its own script and style run.
+priv fn dashboard_page() -> (str, str) {
+    (
+        "$PAGE_HEAD<style>$PAGE_STYLE</style></head>$PAGE_BODY<script>$PAGE_SCRIPT</script></body></html>\n",
+        "default-src 'none'; connect-src 'self'; script-src ${hash_source(PAGE_SCRIPT)}; style-src ${hash_source(PAGE_STYLE)}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    )
+}
+
+priv const PAGE_HEAD: str = r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>Gateway usage</title>"#
+
+priv const PAGE_STYLE: str = r#"
+:root {
+  --bg: #f5f6f5; --panel: #ffffff; --ink: #1b211e; --soft: #58625d; --line: #d9dedb; --track: #e5e9e7;
+  --accent: #1f6f5c; --good: #1b6b45; --warn: #8a5200; --bad: #ab2f24;
+  --exa: #2c5fa8; --octen: #c0661a; --tavily: #23806a; --brave: #b5382c; --you: #7a51a8;
+  --jina: #8a6d0f; --serpapi: #35879e; --brightdata: #a8487c; --firecrawl: #6a7340;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #141816; --panel: #1c211e; --ink: #e5eae7; --soft: #a0aba5; --line: #323a36; --track: #2d3431;
+    --accent: #6cc4ac; --good: #74c99a; --warn: #e3ad5b; --bad: #f08d80;
+    --exa: #7aa7e6; --octen: #e9a061; --tavily: #63c2a8; --brave: #ee8376; --you: #b995e0;
+    --jina: #d3b650; --serpapi: #78c4da; --brightdata: #e28fbb; --firecrawl: #aeb878;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 -apple-system, system-ui, sans-serif; }
+[hidden] { display: none !important; }
+.heard { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+header, main, footer { max-width: 1120px; margin: 0 auto; padding: 0 20px; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 20px; padding-top: 18px; padding-bottom: 14px; }
+h1 { font-size: 18px; font-weight: 650; margin: 0; }
+h2 { font-size: 14px; font-weight: 650; margin: 0; }
+#live { color: var(--soft); font-variant-numeric: tabular-nums; }
+#live::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--soft); margin-right: 7px; }
+#live.on::before { background: var(--good); }
+#live.off::before { background: none; border: 2px solid var(--bad); }
+.periods { margin-left: auto; display: flex; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
+.periods button { font: inherit; color: var(--soft); background: none; border: 0; border-radius: 6px; padding: 6px 13px; cursor: pointer; }
+.periods button[aria-pressed="true"] { color: var(--ink); font-weight: 600; background: var(--track); }
+.periods button:hover { color: var(--ink); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#notice { border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 6px; background: var(--panel); padding: 12px 16px; margin: 0 0 16px; }
+#notice code { font: 13px ui-monospace, Menlo, monospace; }
+.choose { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 10px; }
+.total { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 4px 40px; padding: 0 16px 14px; }
+.total b { display: block; font-size: 44px; line-height: 1.1; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.total .second b { font-size: 28px; }
+.stack { padding: 0 16px; }
+.stack svg { display: block; width: 100%; height: 36px; }
+.stack rect { fill: var(--c); }
+.stack .cap { opacity: .25; }
+.split { display: flex; flex-wrap: wrap; gap: 2px 24px; padding: 8px 16px 14px; }
+.cards { display: grid; grid-template-columns: repeat(3, 1fr); list-style: none; margin: 0; padding: 0; }
+.cards li { position: relative; display: flex; gap: 14px; align-items: flex-start; padding: 14px 16px; border-top: 1px solid var(--line); min-width: 0; }
+.cards li > div { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.cards strong { display: block; }
+.cards strong::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 6px; }
+.ring { width: 64px; height: 64px; flex: none; }
+.ring circle { fill: none; stroke: var(--c); stroke-width: 7; }
+.ring .track { opacity: .22; }
+.ring text { fill: var(--ink); font-size: 14px; font-weight: 650; text-anchor: middle; }
+.ring.high { --c: var(--warn); } .ring.full { --c: var(--bad); } .ring.off { --c: var(--soft); }
+.numbers { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 0 0 16px; }
+.numbers > div { padding: 12px 16px; border-left: 1px solid var(--line); min-width: 0; }
+.numbers > div:first-child { border-left: 0; }
+.numbers dt { color: var(--soft); }
+.numbers dd { margin: 0; }
+.numbers .big { font-size: 24px; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; }
+.soft, .numbers .small { color: var(--soft); font-size: 13px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 0 0 16px; }
+.top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; padding: 12px 16px 8px; }
+.box { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th { white-space: nowrap; text-align: left; font-weight: 500; color: var(--soft); font-size: 13px; }
+th, td { padding: 7px 16px; border-top: 1px solid var(--line); vertical-align: top; }
+td { font-variant-numeric: tabular-nums; }
+.n { text-align: right; white-space: nowrap; }
+.w { white-space: nowrap; }
+.why { min-width: 190px; max-width: 420px; overflow-wrap: anywhere; }
+.name { font-weight: 600; white-space: nowrap; }
+.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+.limit { min-width: 210px; }
+.limit + .limit { margin-top: 8px; }
+.bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin: 5px 0 4px; }
+.bar svg { display: block; width: 100%; height: 6px; }
+.bar rect { fill: var(--accent); }
+.bar.high rect { fill: var(--warn); } .bar.full rect { fill: var(--bad); } .bar.off rect { fill: var(--soft); }
+.note { padding: 8px 16px 12px; margin: 0; border-top: 1px solid var(--line); }
+.empty { padding: 10px 16px 16px; margin: 0; color: var(--soft); border-top: 1px solid var(--line); }
+.chart { padding: 4px 16px 0; overflow-x: auto; }
+.chart svg { display: block; width: 100%; min-width: 520px; height: auto; }
+.chart text { fill: var(--soft); font-size: 11px; }
+.chart .grid { stroke: var(--line); }
+.exa { --c: var(--exa); } .octen { --c: var(--octen); } .tavily { --c: var(--tavily); } .brave { --c: var(--brave); } .you { --c: var(--you); }
+.jina { --c: var(--jina); } .serpapi { --c: var(--serpapi); } .brightdata { --c: var(--brightdata); } .firecrawl { --c: var(--firecrawl); }
+.chart rect { fill: var(--c); stroke: var(--panel); stroke-width: 1; }
+.calls { display: block; width: 100%; min-width: 130px; height: 12px; margin: 4px 0; overflow: visible; }
+.calls rect { fill: var(--c); }
+.calls .failed { fill: var(--panel); stroke: var(--bad); stroke-width: 1.5; }
+.key { display: flex; flex-wrap: wrap; gap: 4px 16px; list-style: none; padding: 8px 16px 12px; margin: 0; font-size: 13px; }
+.key li::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 6px; }
+summary { padding: 8px 16px; color: var(--soft); cursor: pointer; border-top: 1px solid var(--line); font-size: 13px; }
+section > details:only-child > summary { border-top: 0; }
+footer { color: var(--soft); font-size: 13px; padding-bottom: 32px; }
+footer p { margin: 0 0 6px; max-width: 80ch; }
+@media (max-width: 960px) { .cards { grid-template-columns: 1fr 1fr; } }
+@media (max-width: 700px) {
+  .cards { grid-template-columns: 1fr; } .total b { font-size: 36px; }
+  header, main, footer { padding-left: 12px; padding-right: 12px; }
+  .periods { margin-left: 0; width: 100%; } .periods button { flex: 1; }
+  .numbers { grid-template-columns: 1fr 1fr; }
+  .numbers > div:nth-child(odd) { border-left: 0; }
+  .numbers > div:nth-child(n+3) { border-top: 1px solid var(--line); }
+  .box { position: relative; }
+  .box table, .box tbody, .box tr { display: block; }
+  .box thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .box tbody tr { border-top: 1px solid var(--line); padding: 8px 0; }
+  .box td { display: grid; grid-template-columns: 112px minmax(0, 1fr); column-gap: 12px; min-width: 0; max-width: none; padding: 2px 16px; border: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+  .box td::before { content: attr(data-label); content: attr(data-label) / ""; grid-row: 1 / span 9; color: var(--soft); font-size: 13px; font-weight: 400; }
+  .box td > * { grid-column: 2; min-width: 0; }
+  .box td:last-child:empty { display: none; }
+}
+"#
+
+priv const PAGE_BODY: str = r#"<body>
+<header><h1>Gateway usage</h1><span id="live">Connecting</span></header>
+<main><p id="notice" role="status" hidden></p>
+<div id="all" hidden>
+<section aria-labelledby="h-total"><div class="top"><h2 id="h-total">Free quota left, all providers</h2></div>
+<div class="total"><div><b id="left"></b><span class="soft" id="left-of"></span></div><div class="second"><b id="searches"></b><span class="soft">searches left, if all of it goes to searches</span></div></div>
+<div class="stack"><svg id="stack" role="img"></svg></div>
+<div class="split soft"><span id="renewing"></span><span id="once"></span></div></section>
+<section aria-labelledby="h-cards"><div class="top"><h2 id="h-cards">By provider</h2></div><ul class="cards" id="cards"></ul></section>
+<div class="choose"><h2>Calls and cost</h2><div class="periods" role="group" aria-label="Period"><button type="button" data-p="today">Today</button><button type="button" data-p="7d">7 days</button><button type="button" data-p="30d">30 days</button></div></div>
+<dl class="numbers">
+<div><dt>Estimated cost</dt><dd class="big" id="cost"></dd><dd class="small" id="cost-more"></dd></div>
+<div><dt>Calls</dt><dd class="big" id="calls"></dd><dd class="small" id="calls-more"></dd></div>
+<div><dt>Cache hits</dt><dd class="big" id="hits"></dd><dd class="small" id="hits-more"></dd></div>
+<div><dt>Running jobs</dt><dd class="big" id="running"></dd><dd class="small" id="running-more"></dd></div></dl>
+<section aria-labelledby="h-days"><div class="top"><h2 id="h-days">Cost per day</h2><span class="soft" id="days-sum"></span></div>
+<div id="days-full"><div class="chart" id="chart" tabindex="0" role="region" aria-label="Cost per day chart"></div><ul class="key" id="key"></ul>
+<details><summary>Show the days as a table</summary><div class="box" tabindex="0" role="region" aria-label="Cost per day table"><table><thead><tr><th scope="col">Day</th><th scope="col" class="n">Cost</th><th scope="col">By provider</th></tr></thead><tbody id="days"></tbody></table></div></details></div>
+<p class="empty" id="days-empty" hidden>No calls in the last 30 days.</p></section>
+<section aria-labelledby="h-use"><div class="top"><h2 id="h-use">Usage by provider</h2><span class="soft" id="use-period"></span></div>
+<div class="box" tabindex="0" role="region" aria-label="Usage table" id="use-box"><table><thead><tr><th scope="col">Provider</th><th scope="col">Calls, failed part outlined</th><th scope="col" class="n">Calls</th><th scope="col" class="n">Failed</th><th scope="col" class="n">Estimated cost</th><th scope="col" class="n">Imported</th></tr></thead><tbody id="usage"></tbody></table></div><p class="empty" id="use-empty" hidden></p></section>
+<section aria-labelledby="h-calls"><div class="top"><h2 id="h-calls">Recent calls</h2><span class="soft">The last 50</span></div>
+<div class="box" tabindex="0" role="region" aria-label="Recent calls table" id="calls-box"><table><thead><tr><th scope="col">Time</th><th scope="col">Provider</th><th scope="col">Operation</th><th scope="col">Result</th><th scope="col" class="n">Took</th><th scope="col" class="n">Cost</th><th scope="col">Part of a job</th><th scope="col">Why not the first choice</th></tr></thead><tbody id="recent"></tbody></table></div><p class="empty" id="calls-empty" hidden>No calls yet.</p></section>
+<section aria-labelledby="h-jobs"><div class="top"><h2 id="h-jobs">Jobs</h2><span class="soft">The last 20</span></div>
+<div class="box" tabindex="0" role="region" aria-label="Jobs table" id="jobs-box"><table><thead><tr><th scope="col">Started</th><th scope="col">Kind</th><th scope="col">Status</th><th scope="col">Last update</th><th scope="col" class="n">Cost</th><th scope="col">Error</th></tr></thead><tbody id="jobs"></tbody></table></div><p class="empty" id="jobs-empty" hidden>No jobs yet.</p></section>
+<section aria-label="Limits and operations"><details><summary>Show limits and operations as a table</summary>
+<div class="box" tabindex="0" role="region" aria-label="Providers table"><table><thead><tr><th scope="col">Provider</th><th scope="col">Operations</th><th scope="col">Credit used</th><th scope="col">Renews or ends</th><th scope="col">Provider's own count</th></tr></thead><tbody id="providers"></tbody></table></div><p class="note soft">Credit counts since the last renewal, whatever period is chosen. Our limit can be lower than the provider's own, so the two counts can differ.</p></details></section>
+</div></main>
+<footer id="foot" hidden><p id="health"></p><p id="cache"></p>
+<p>Costs are estimates at the prices in the gateway's settings, not charges. "about" means that the provider did not report what a call used. Imported is spending from before the gateway: it counts toward the credit, but not as calls or cost here. Searches left is an estimate for plain searches with 10 results.</p><p id="zone"></p></footer>"#
+
+priv const PAGE_SCRIPT: str = r#"
+'use strict';
+(function () {
+  var STORE = 'gateway-dashboard-key';
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  var NAMES = { exa: 'Exa', octen: 'Octen', tavily: 'Tavily', brave: 'Brave', you: 'You.com', jina: 'Jina', serpapi: 'SerpApi', brightdata: 'Bright Data', firecrawl: 'Firecrawl' };
+  var PERIODS = { today: 'today', '7d': 'in the last 7 days', '30d': 'in the last 30 days' };
+  var period = 'today', key = null, timer = 0, busy = false, again = false, lastCpu = null, cpuText = '', chartSeen = '', chartPlaced = false, stackSeen = '';
+
+  function $(id) { return document.getElementById(id); }
+  function put(node, text) { text = String(text); if (node.textContent !== text) node.textContent = text; }
+  function cls(node, name) { if (node.className !== name) node.className = name; }
+  function attr(node, name, value) { value = String(value); if (node.getAttribute(name) !== value) node.setAttribute(name, value); }
+  function show(node, on) { if (node.hidden === on) node.hidden = !on; }
+  function two(n) { return n < 10 ? '0' + n : '' + n; }
+  function day(ms) { var d = new Date(ms); return d.getDate() + ' ' + MONTHS[d.getMonth()] + ' ' + d.getFullYear(); }
+  function clock(ms) { var d = new Date(ms); return two(d.getHours()) + ':' + two(d.getMinutes()) + ':' + two(d.getSeconds()); }
+  function when(ms) { return day(ms) + ', ' + clock(ms); }
+  function soon(ms) { return day(ms) === day(Date.now()) ? clock(ms) : when(ms); }
+  function num(n) { return n.toLocaleString('en-US'); }
+  function plural(n, one, many) { return num(n) + ' ' + (n === 1 ? one : many); }
+  function money(n) {
+    if (n === 0) return '$0';
+    if (n < 0.0001) return 'under $0.0001';
+    if (n < 1) return '$' + n.toFixed(4).replace(/0{1,2}$/, '');
+    return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function dollars(n) {
+    return n > 0 && n < 0.01 ? 'under $0.01' : '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function percent(share) { return (share <= 0 ? 0 : share >= 1 ? 100 : Math.min(Math.max(Math.round(share * 100), 1), 99)) + '%'; }
+  function cost(c) { return (c.exact || c.cost_usd === 0 ? '' : 'about ') + money(c.cost_usd); }
+  function words(kind) { return kind.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase(); }
+  function whyNot(text) {
+    return text.split('; ').map(function (part) {
+      var m = /^([a-z]+): (.+)$/.exec(part);
+      return m && NAMES[m[1]] ? NAMES[m[1]] + ': ' + m[2] : part;
+    }).join('; ');
+  }
+  function size(n) {
+    var units = ['bytes', 'KB', 'MB', 'GB'], i = 0;
+    while (n >= 1024 && i < 3) { n /= 1024; i++; }
+    return (i === 0 || n >= 100 ? Math.round(n) : n.toFixed(1)) + ' ' + units[i];
+  }
+  function long(ms) {
+    var m = Math.floor(ms / 60000), h = Math.floor(m / 60), d = Math.floor(h / 24);
+    if (d) return d + ' d ' + (h % 24) + ' h';
+    if (h) return h + ' h ' + (m % 60) + ' min';
+    return m ? m + ' min' : Math.floor(ms / 1000) + ' s';
+  }
+  function amount(n, unit) {
+    if (unit === 'micro_usd') return '$' + (n / 1e6).toFixed(2);
+    return num(n) + ' ' + unit + (n === 1 ? '' : 's');
+  }
+
+  // Keeps the row of each key, so that a selection and the scroll position survive an update.
+  function rows(body, list, keyOf, columns, fill) {
+    var old = body.keyed || {}, next = {}, seen = {}, heads = body.parentNode.querySelectorAll('th');
+    list.forEach(function (item, i) {
+      var k = keyOf(item);
+      seen[k] = (seen[k] || 0) + 1;
+      k += '|' + seen[k];
+      var row = old[k];
+      if (!row) {
+        row = document.createElement('tr');
+        row.setAttribute('role', 'row');
+        columns.forEach(function (c, n) {
+          var td = document.createElement('td');
+          if (c) td.className = c;
+          td.setAttribute('role', 'cell');
+          td.setAttribute('data-label', heads[n].textContent);
+          row.appendChild(td);
+        });
+      }
+      next[k] = row;
+      fill(row.children, item);
+      if (body.children[i] !== row) body.insertBefore(row, body.children[i] || null);
+    });
+    while (body.children.length > list.length) body.removeChild(body.lastChild);
+    body.keyed = next;
+  }
+  function lines(cell, count, make) {
+    while (cell.children.length > count) cell.removeChild(cell.lastChild);
+    while (cell.children.length < count) cell.appendChild(make());
+    return cell.children;
+  }
+  function div() { return document.createElement('div'); }
+
+  function limitBox() {
+    var box = div(), bar = div(), pic = svg('svg', {});
+    box.className = 'limit';
+    pic.appendChild(svg('rect', { width: '0%', height: '100%' }));
+    bar.appendChild(pic);
+    bar.setAttribute('aria-hidden', 'true');
+    box.appendChild(div()); box.appendChild(bar); box.appendChild(div());
+    box.lastChild.className = 'soft';
+    return box;
+  }
+
+  function operations(p) {
+    var found = { on: [], off: {}, resting: {} };
+    p.operations.forEach(function (o) {
+      if (o.on) { found.on.push(o.operation); return; }
+      var why = o.reason + (o.off_until ? ', until ' + soon(Date.parse(o.off_until)) : '');
+      (found.off[why] = found.off[why] || []).push(o.operation);
+      if (o.off_until) found.resting[why] = true;
+    });
+    return found;
+  }
+  function renewal(r, now) {
+    if (r.renews_ms) return 'Renews ' + day(r.renews_ms);
+    return r.expires_ms ? (r.expires_ms <= now ? 'Ended ' : 'Ends ') + day(r.expires_ms) : 'Given once, no end date';
+  }
+  // The cards and the limits table both take the state of a limit from here.
+  function limitState(d, provider, q) {
+    if (d.totals.not_counted.some(function (p) { return p.provider === provider; })) return { look: 'off', note: '', text: 'Not counted' };
+    var ended = d.renewals.find(function (r) { return q && r.provider === provider && r.unit === q.unit && r.expires_ms && r.expires_ms <= d.now_ms; });
+    if (ended) return { look: 'full', note: 'Ended', text: renewal(ended, d.now_ms) };
+    var guess = q && q.estimated ? ', partly estimated' : '';
+    if (!q || q.available === 0) return { look: 'full', note: 'Used up', text: 'Used up' + guess };
+    var left = amount(q.available, q.unit) + ' left';
+    if (q.available <= q.cap / 10) return { look: 'high', note: 'Nearly used up', text: left + ', nearly used up' + guess };
+    return { look: '', note: '', text: left + guess };
+  }
+
+  function total(t) {
+    put($('left'), dollars(t.left_usd));
+    put($('left-of'), t.providers.length ? 'left of ' + dollars(t.cap_usd) + ', ' + percent(t.cap_usd ? t.left_usd / t.cap_usd : 0) : 'No provider can be used now');
+    put($('searches'), 'about ' + num(t.searches_left > 1000 ? Math.round(t.searches_left / 100) * 100 : t.searches_left));
+    put($('renewing'), dollars(t.renewing_usd) + ' of it renews every month');
+    put($('once'), dollars(t.once_usd) + ' was given once');
+
+    var seen = JSON.stringify(t.providers);
+    if (seen === stackSeen) return;
+    stackSeen = seen;
+    var x = 0, said = [];
+    $('stack').replaceChildren.apply($('stack'), t.providers.filter(function (p) { return p.cap_usd > 0; }).map(function (p) {
+      var share = p.cap_usd / t.cap_usd * 100, wide = Math.max(share - 0.3, 0.2), text = NAMES[p.provider] + ': ' + dollars(p.left_usd) + ' of ' + dollars(p.cap_usd) + ' left';
+      var part = svg('g', { 'class': p.provider });
+      part.append(svg('title', {}, text), svg('rect', { 'class': 'cap', x: x + '%', width: wide + '%', height: 36 }),
+        svg('rect', { x: x + '%', width: wide * p.left_usd / p.cap_usd + '%', height: 36 }));
+      x += share;
+      said.push(text);
+      return part;
+    }));
+    attr($('stack'), 'aria-label', 'Free quota by provider. ' + said.join('. '));
+  }
+
+  var AROUND = 2 * Math.PI * 27;
+  function card(provider) {
+    var li = document.createElement('li'), ring = svg('svg', { viewBox: '0 0 64 64', 'aria-hidden': 'true' }), words = div();
+    li.className = provider;
+    ring.append(svg('circle', { 'class': 'track', cx: 32, cy: 32, r: 27 }), svg('circle', { cx: 32, cy: 32, r: 27, transform: 'rotate(-90 32 32)' }), svg('text', { x: 32, y: 37 }));
+    words.append(document.createElement('strong'), div(), div(), div());
+    words.children[0].textContent = NAMES[provider];
+    words.children[2].className = 'soft';
+    li.append(ring, words);
+    return li;
+  }
+  function cards(d) {
+    var left = {}, unused = {};
+    d.totals.providers.forEach(function (p) { left[p.provider] = p; });
+    d.totals.not_counted.forEach(function (p) { unused[p.provider] = p.reason; });
+    d.providers.forEach(function (p, i) {
+      var li = $('cards').children[i] || $('cards').appendChild(card(p.provider));
+      var ring = li.children[0], line = li.children[1].children, own = left[p.provider], why = unused[p.provider];
+      var ends = d.renewals.filter(function (r) { return r.provider === p.provider; });
+      var states = (p.quota.length ? p.quota : [null]).map(function (q) { return limitState(d, p.provider, q); });
+      var state = ['off', 'full', 'high', ''].map(function (look) { return states.find(function (s) { return s.look === look; }); }).find(Boolean);
+      var share = state.look === 'off' || state.look === 'full' ? 0 : Math.min.apply(null, p.quota.map(function (q) { return q.available / q.cap; }));
+      var notes = state.note ? [state.note] : [];
+      if (share > 0) {
+        var ops = operations(p);
+        Object.keys(ops.off).forEach(function (reason) { notes.push((ops.resting[reason] ? 'Resting: ' : 'Off: ') + ops.off[reason].join(', ') + ' (' + reason + ')'); });
+      }
+      attr(ring, 'class', 'ring ' + state.look);
+      attr(ring.children[1], 'stroke-dasharray', (AROUND * share).toFixed(2) + ' ' + AROUND.toFixed(2));
+      put(ring.children[2], own ? percent(share) : 'Off');
+      put(line[1], !own ? 'Off' : own.searches_left === null ? 'No searches' : plural(own.searches_left, 'search left', 'searches left'));
+      cls(line[1], own ? '' : 'heard');
+      put(line[2], own ? dollars(own.left_usd) + (own.cap_usd ? ' of ' + dollars(own.cap_usd) : '') + ' left. ' + ends.map(function (r) { return renewal(r, d.now_ms); }).join(', ') : 'Not counted: ' + why);
+      put(line[3], notes.join('. '));
+      cls(line[3], state.look === 'full' ? 'bad' : 'warn');
+      show(line[3], notes.length > 0);
+    });
+  }
+
+  function callBar(cell, u, most) {
+    var pic = cell.firstChild;
+    if (!pic) {
+      pic = cell.appendChild(svg('svg', { 'class': 'calls ' + u.provider, 'aria-hidden': 'true' }));
+      pic.append(svg('rect', { height: 12 }), svg('rect', { 'class': 'failed', y: 1, height: 10 }));
+    }
+    var good = most ? (u.calls - u.failed) / most * 100 : 0;
+    attr(pic.children[0], 'width', good + '%');
+    attr(pic.children[1], 'x', good + '%');
+    attr(pic.children[1], 'width', (most ? u.failed / most * 100 : 0) + '%');
+  }
+
+  function providers(d) {
+    rows($('providers'), d.providers, function (p) { return p.provider; }, ['name', 'why', '', 'w', 'w'], function (td, p) {
+      put(td[0], NAMES[p.provider]);
+      var ops = operations(p), on = ops.on, off = ops.off;
+      var text = on.length ? [['good', 'On: ' + on.join(', ')]] : [];
+      Object.keys(off).forEach(function (why) { text.push(['bad', 'Off: ' + off[why].join(', ') + ' (' + why + ')']); });
+      var parts = lines(td[1], text.length, div);
+      text.forEach(function (t, i) { cls(parts[i], t[0]); put(parts[i], t[1]); });
+
+      var boxes = lines(td[2], Math.max(p.quota.length, 1), limitBox);
+      if (!p.quota.length) { put(boxes[0].children[0], 'No limit set'); show(boxes[0].children[1], false); put(boxes[0].children[2], limitState(d, p.provider, null).text); }
+      p.quota.forEach(function (q, i) {
+        var box = boxes[i].children, state = limitState(d, p.provider, q), share = q.cap ? Math.min(q.used / q.cap, 1) : 1;
+        put(box[0], amount(q.used, q.unit) + ' of ' + amount(q.cap, q.unit));
+        show(box[1], true);
+        cls(box[1], 'bar ' + state.look);
+        var wide = (share * 100).toFixed(1) + '%';
+        var fill = box[1].firstChild.firstChild;
+        if (fill.getAttribute('width') !== wide) fill.setAttribute('width', wide);
+        put(box[2], state.text);
+      });
+
+      var ends = d.renewals.filter(function (r) { return r.provider === p.provider; });
+      var end = lines(td[3], ends.length, div);
+      ends.forEach(function (r, i) {
+        put(end[i], renewal(r, d.now_ms));
+      });
+      var said = p.quota.filter(function (q) { return q.official_remaining !== null; });
+      var own = lines(td[4], Math.max(said.length, 1), div);
+      cls(own[0], said.length ? '' : 'soft');
+      if (!said.length) put(own[0], 'None');
+      said.forEach(function (q, i) { put(own[i], amount(q.official_remaining, q.unit) + ' left, read ' + soon(Date.parse(q.official_read_at))); });
+    });
+  }
+
+  function svg(name, attrs, text) {
+    var n = document.createElementNS('http://www.w3.org/2000/svg', name);
+    Object.keys(attrs).forEach(function (a) { n.setAttribute(a, attrs[a]); });
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  function days(d, starts) {
+    var seen = JSON.stringify([d.usage.days, starts[29]]);
+    if (seen === chartSeen) return;
+    chartSeen = seen;
+    var order = Object.keys(NAMES), by = {}, used = {}, all = 0, top = 0;
+    d.usage.days.forEach(function (c) { (by[c.start_ms] = by[c.start_ms] || {})[c.provider] = c; used[c.provider] = true; });
+    var list = starts.map(function (at) {
+      var parts = order.filter(function (p) { return by[at] && by[at][p]; }).map(function (p) { return by[at][p]; });
+      var sum = parts.reduce(function (a, c) { return a + c.cost_usd; }, 0);
+      all += sum; top = Math.max(top, sum);
+      return { at: at, parts: parts, cost_usd: sum, exact: parts.every(function (c) { return c.exact; }) };
+    });
+    show($('days-full'), top > 0); show($('days-empty'), top === 0);
+    put($('days-sum'), top > 0 ? money(all) + ' in 30 days' : 'The last 30 days');
+    if (top === 0) return;
+
+    var W = 900, H = 190, L = 58, B = 22, T = 10, high = H - B - T, step = (W - L) / 30;
+    var best = list.reduce(function (a, c) { return c.cost_usd > a.cost_usd ? c : a; });
+    var pic = svg('svg', { viewBox: '0 0 ' + W + ' ' + H, role: 'img', 'aria-label': 'Cost per day for 30 days. ' + money(all) + ' in all. The highest day was ' + day(best.at) + ' with ' + money(best.cost_usd) + '. The table below has every day.' });
+    [0, 0.5, 1].forEach(function (f) {
+      var y = T + high * (1 - f);
+      pic.appendChild(svg('line', { 'class': 'grid', x1: L, x2: W, y1: y, y2: y }));
+      pic.appendChild(svg('text', { x: L - 8, y: y + 4, 'text-anchor': 'end' }, money(top * f)));
+    });
+    list.forEach(function (c, i) {
+      var y = T + high, x = L + i * step + 3;
+      c.parts.forEach(function (part) {
+        var h = part.cost_usd / top * high;
+        if (h <= 0) return;
+        y -= h;
+        var bar = svg('rect', { 'class': part.provider, x: x, y: y, width: step - 6, height: h });
+        bar.appendChild(svg('title', {}, day(c.at) + ', ' + NAMES[part.provider] + ': ' + cost(part)));
+        pic.appendChild(bar);
+      });
+      if (i % 7 === 1) pic.appendChild(svg('text', { x: x + step / 2 - 3, y: H - 6, 'text-anchor': 'middle' }, new Date(c.at).getDate() + ' ' + MONTHS[new Date(c.at).getMonth()]));
+    });
+    $('chart').replaceChildren(pic);
+    $('key').replaceChildren.apply($('key'), order.filter(function (p) { return used[p]; }).map(function (p) {
+      var li = document.createElement('li'); li.className = p; li.textContent = NAMES[p]; return li;
+    }));
+    rows($('days'), list.slice().reverse(), function (c) { return c.at; }, ['w', 'n', 'why'], function (td, c) {
+      put(td[0], day(c.at)); put(td[1], cost(c));
+      put(td[2], c.parts.map(function (p) { return NAMES[p.provider] + ' ' + money(p.cost_usd); }).join(', ') || 'No calls');
+    });
+  }
+
+  function draw(d, starts) {
+    var t = { calls: 0, failed: 0, cost_usd: 0, imported: 0, exact: true };
+    d.usage.providers.forEach(function (u) { t.calls += u.calls; t.failed += u.failed; t.cost_usd += u.cost_usd; t.imported += u.imported_usd; t.exact = t.exact && u.exact; });
+    put($('cost'), cost(t));
+    put($('cost-more'), t.imported ? 'plus ' + money(t.imported) + ' imported' : PERIODS[period]);
+    put($('calls'), num(t.calls));
+    put($('calls-more'), t.failed ? num(t.failed) + ' failed' : t.calls ? 'none failed' : PERIODS[period]);
+    var looked = d.cache.hits + d.cache.misses;
+    put($('hits'), looked ? Math.round(d.cache.hits / looked * 100) + '%' : 'None yet');
+    put($('hits-more'), looked ? num(d.cache.hits) + ' of ' + plural(looked, 'lookup', 'lookups') : 'no lookups ' + PERIODS[period]);
+    put($('running'), num(d.jobs.running));
+    put($('running-more'), d.jobs.queued ? num(d.jobs.queued) + ' waiting' : 'none waiting');
+    total(d.totals);
+    cards(d);
+    providers(d);
+
+    var order = Object.keys(NAMES);
+    var use = d.usage.providers.slice().sort(function (a, b) { return order.indexOf(a.provider) - order.indexOf(b.provider); });
+    put($('use-period'), period === 'today' ? 'Today' : period === '7d' ? 'The last 7 days' : 'The last 30 days');
+    show($('use-box'), use.length > 0); show($('use-empty'), use.length === 0);
+    put($('use-empty'), period === 'today' ? 'No calls yet today.' : 'No calls ' + PERIODS[period] + '.');
+    var most = Math.max.apply(null, use.map(function (u) { return u.calls; }));
+    rows($('usage'), use, function (u) { return u.provider; }, ['name', '', 'n', 'n', 'n', 'n'], function (td, u) {
+      put(td[0], NAMES[u.provider]); callBar(td[1], u, most); put(td[2], num(u.calls)); put(td[3], num(u.failed));
+      cls(td[3], u.failed ? 'n bad' : 'n');
+      put(td[4], cost(u)); put(td[5], u.imported_usd ? money(u.imported_usd) : 'None');
+    });
+    days(d, starts);
+
+    show($('calls-box'), d.recent.length > 0); show($('calls-empty'), d.recent.length === 0);
+    rows($('recent'), d.recent, function (c) { return c.at_ms + c.provider + c.operation; }, ['w', 'name', '', 'w', 'n', 'n', '', 'why'], function (td, c) {
+      put(td[0], when(c.at_ms)); put(td[1], NAMES[c.provider]); put(td[2], c.operation);
+      put(td[3], c.result === 'ok' || c.result === 'running' ? c.result : 'failed: ' + words(c.result));
+      cls(td[3], 'w ' + (c.result === 'ok' ? 'good' : c.result === 'running' ? 'warn' : 'bad'));
+      put(td[4], c.result === 'running' ? 'running' : c.ms === null ? 'Unknown' : c.ms < 1000 ? c.ms + ' ms' : (c.ms / 1000).toFixed(1) + ' s');
+      put(td[5], cost(c)); put(td[6], c.in_job ? 'Yes' : 'No'); put(td[7], whyNot(c.fallback_reason || ''));
+    });
+    show($('jobs-box'), d.jobs.list.length > 0); show($('jobs-empty'), d.jobs.list.length === 0);
+    rows($('jobs'), d.jobs.list, function (j) { return j.created_ms + j.kind; }, ['w', '', 'w', 'w', 'n', 'why'], function (td, j) {
+      put(td[0], when(j.created_ms)); put(td[1], j.kind); put(td[2], j.status);
+      cls(td[2], 'w ' + (j.status === 'completed' ? 'good' : j.status === 'failed' ? 'bad' : j.status === 'cancelled' ? '' : 'warn'));
+      put(td[3], when(j.updated_ms)); put(td[4], cost(j)); put(td[5], j.error || '');
+    });
+
+    var h = d.health;
+    if (h.cpu_seconds === null) cpuText = '';
+    else {
+      if (lastCpu && lastCpu.started === h.started_ms && d.now_ms > lastCpu.at) {
+        cpuText = ', CPU: ' + Math.max((h.cpu_seconds - lastCpu.cpu) / (d.now_ms - lastCpu.at) * 1e5, 0).toFixed(1) + '%';
+      } else if (!lastCpu || lastCpu.started !== h.started_ms) cpuText = ', CPU: measuring';
+      lastCpu = { at: d.now_ms, cpu: h.cpu_seconds, started: h.started_ms };
+    }
+    put($('health'), 'Gateway ' + h.version + ', running since ' + when(h.started_ms) + ' (' + long(h.uptime_ms) + ')' + cpuText + (h.memory_bytes === null ? '' : ', memory ' + size(h.memory_bytes)));
+    var c = d.cache;
+    put($('cache'), 'Cache: ' + plural(c.entries, 'saved result', 'saved results') + ', ' + size(c.bytes) + (c.max_bytes === null ? '' : ' of ' + size(c.max_bytes)) + '. ' +
+      (c.counted_since_ms === null ? 'No lookup has been counted yet.' : 'Hits are counted since ' + day(c.counted_since_ms) + '.') +
+      c.lookups.map(function (l) { return ' ' + (l.operation === 'search' ? 'Searches' : 'Pages') + ': ' + num(l.hits) + ' of ' + num(l.hits + l.misses) + ' from the cache.'; }).join(''));
+    put($('zone'), 'Times are in the time zone of this Mac (' + Intl.DateTimeFormat().resolvedOptions().timeZone + ').');
+    show($('all'), true); show($('foot'), true);
+    var chart = $('chart');
+    if (!chartPlaced && chart.scrollWidth > chart.clientWidth) { chart.scrollLeft = chart.scrollWidth; chartPlaced = true; }
+  }
+
+  function live(state, text) { cls($('live'), state); put($('live'), text); }
+  function notice(text, command, rest) {
+    var n = $('notice'), whole = text + (command || '') + (rest || '');
+    if (n.textContent !== whole) {
+      n.replaceChildren(text);
+      if (command) { var c = document.createElement('code'); c.textContent = command; n.append(c, rest); }
+    }
+    show(n, whole !== '');
+  }
+  function signedOut() {
+    if (localStorage.getItem(STORE) === key) localStorage.removeItem(STORE);
+    key = null; chartPlaced = false;
+    live('off', 'Signed out');
+    show($('all'), false); show($('foot'), false);
+    notice('Run ', 'gatewayd dashboard', ' in a terminal to open this page.');
+  }
+
+  // Midnights and not one UTC offset, because the offset can change within 30 days.
+  function midnights() {
+    var now = new Date(), out = [];
+    for (var i = 29; i >= 0; i--) out.push(new Date(now.getFullYear(), now.getMonth(), now.getDate() - i).getTime());
+    return out;
+  }
+  function ask(path, options) {
+    var stop = new AbortController(), late = setTimeout(function () { stop.abort(); }, 15000);
+    options.signal = stop.signal; options.cache = 'no-store'; options.credentials = 'omit';
+    return fetch(path, options).then(function (r) {
+      return r.ok ? r.json().then(function (body) { return { status: r.status, body: body }; }) : { status: r.status };
+    }).finally(function () { clearTimeout(late); });
+  }
+
+  function refresh() {
+    clearTimeout(timer);
+    if (busy) { again = true; return; }
+    if (!key || document.hidden) return;
+    busy = true; again = false;
+    var starts = midnights(), asked = period, used = key, wait = 2000;
+    ask('/dashboard/data?period=' + asked + '&days=' + starts.join(','), { headers: { Authorization: 'Bearer ' + used } }).then(function (r) {
+      if (r.status === 401) {
+        if (key !== used) { again = true; return; }
+        var newer = localStorage.getItem(STORE);
+        if (newer && newer !== key) { key = newer; again = true; return; }
+        signedOut();
+        return;
+      }
+      if (!r.body) throw new Error('HTTP ' + r.status);
+      if (asked !== period) return;
+      draw(r.body, starts);
+      notice('');
+      live('on', 'Live, updated ' + clock(r.body.now_ms));
+    }).catch(function (e) {
+      wait = 5000;
+      live('off', 'Not updating');
+      notice(e instanceof TypeError ? 'The gateway is not running. This page keeps trying.' : 'The gateway gave no usable answer. This page keeps trying.');
+    }).finally(function () {
+      busy = false;
+      if (again) refresh(); else if (key) timer = setTimeout(refresh, wait);
+    });
+  }
+
+  function pick(next) {
+    period = next;
+    document.querySelectorAll('.periods button').forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.p === next)); });
+    refresh();
+  }
+  document.querySelector('.periods').addEventListener('click', function (e) { if (e.target.dataset.p) pick(e.target.dataset.p); });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) { clearTimeout(timer); if (key) live('', 'Paused'); } else refresh();
+  });
+  addEventListener('storage', function (e) { if (e.key === STORE && e.newValue) { key = e.newValue; refresh(); } });
+  addEventListener('hashchange', signIn);
+
+  function signIn() {
+    var found = /^.code=([0-9a-f]+)$/.exec(location.hash);
+    if (location.hash) history.replaceState(null, '', location.pathname);
+    key = localStorage.getItem(STORE);
+    if (!found) { if (key) refresh(); else signedOut(); return; }
+    ask('/dashboard/session', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: found[1] }) }).then(function (r) {
+      if (r.body) { key = r.body.key; localStorage.setItem(STORE, key); }
+      if (key) refresh(); else signedOut();
+    }).catch(function () {
+      if (key) { refresh(); return; }
+      live('off', 'Not updating');
+      notice('The gateway is not running. Start it, then run ', 'gatewayd dashboard', ' again.');
+    });
+  }
+  // A narrow window shows table rows as blocks, and then a browser no longer treats them as a table by itself.
+  [['table', 'table'], ['thead, tbody', 'rowgroup'], ['tr', 'row'], ['th', 'columnheader']].forEach(function (pair) {
+    document.querySelectorAll(pair[0]).forEach(function (n) { n.setAttribute('role', pair[1]); });
+  });
+  pick('today');
+  signIn();
+})();
+"#

@@ -1,0 +1,119 @@
+namespace gatewayd
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub schema: str,
+    pub read_only: bool,
+}
+
+priv const WEB_SEARCH_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["query"],"properties":{
+"query":{"type":"string","minLength":1,"maxLength":1000},
+"provider":{"type":"string","enum":["auto","exa","octen","tavily","brave","you","jina","serpapi","brightdata","firecrawl"],"description":"Leave out unless you want a certain provider."},
+"mode":{"type":"string","enum":["prefer","only"],"description":"Needs provider. prefer: try it first. only: that provider or an error."},
+"fallback_policy":{"type":"string","enum":["none","on_error","on_low_quality","always_compare"],"description":"Default on_error. always_compare asks two providers and costs more."},
+"fallback_providers":{"type":"array","maxItems":8,"uniqueItems":true,"items":{"type":"string","enum":["exa","octen","tavily","brave","you","jina","serpapi","brightdata","firecrawl"]}},
+"num_results":{"type":"integer","minimum":1,"maximum":20,"default":10},
+"freshness":{"type":"string","pattern":"^[1-9][0-9]{0,3}d$","description":"Only results from the last N days, such as 30d."},
+"country":{"type":"string","pattern":"^[A-Za-z]{2}$","description":"Two-letter code. A hint."},
+"language":{"type":"string","pattern":"^[A-Za-z]{2}$","description":"Two-letter code. A hint."},
+"include_domains":{"type":"array","maxItems":20,"items":{"type":"string"}},
+"exclude_domains":{"type":"array","maxItems":20,"items":{"type":"string"}},
+"max_age_minutes":{"type":"integer","minimum":0,"maximum":10080,"description":"Accept a saved result only if it is this fresh."},
+"force_refresh":{"type":"boolean","default":false},
+"max_cost_usd":{"type":"number","minimum":0,"maximum":10}}}"#
+
+priv const WEB_FETCH_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["url"],"properties":{
+"url":{"type":"string","minLength":1,"maxLength":2048},
+"provider":{"type":"string","enum":["auto","exa","octen","tavily","you","jina","brightdata","firecrawl"]},
+"mode":{"type":"string","enum":["prefer","only"]},
+"fallback_policy":{"type":"string","enum":["none","on_error","on_low_quality"]},
+"format":{"type":"string","enum":["markdown","text"],"default":"markdown"},
+"render":{"type":"string","enum":["auto","browser"],"default":"auto","description":"browser: for pages that need JavaScript."},
+"offset":{"type":"integer","minimum":0,"default":0},
+"max_chars":{"type":"integer","minimum":1000,"maximum":100000,"default":20000},
+"max_age_minutes":{"type":"integer","minimum":0,"maximum":10080},
+"force_refresh":{"type":"boolean","default":false},
+"allow_sensitive_url":{"type":"boolean","default":false,"description":"Send a link that carries a token or signature to the provider."},
+"max_cost_usd":{"type":"number","minimum":0,"maximum":10}}}"#
+
+priv const WEB_RESEARCH_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["question"],"properties":{
+"question":{"type":"string","minLength":1,"maxLength":2000},
+"queries":{"type":"array","maxItems":5,"items":{"type":"string","minLength":1,"maxLength":1000},"description":"Search queries you wrote. Better than letting the gateway make them."},
+"depth":{"type":"string","enum":["quick","standard","deep"],"default":"standard"},
+"max_searches":{"type":"integer","minimum":1,"maximum":5},
+"max_pages":{"type":"integer","minimum":1,"maximum":10},
+"max_cost_usd":{"type":"number","minimum":0,"maximum":10},
+"idempotency_key":{"type":"string","minLength":1,"maxLength":200}}}"#
+
+priv const WEB_CRAWL_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["url","action"],"properties":{
+"url":{"type":"string","minLength":1,"maxLength":2048},
+"action":{"type":"string","enum":["map","crawl"]},
+"max_pages":{"type":"integer","minimum":1,"maximum":100,"description":"Required for crawl. Default 100 for map."},
+"max_depth":{"type":"integer","minimum":0,"maximum":5,"default":2},
+"max_cost_usd":{"type":"number","minimum":0,"maximum":10},
+"allow_sensitive_url":{"type":"boolean","default":false},
+"idempotency_key":{"type":"string","minLength":1,"maxLength":200}}}"#
+
+priv const WEB_JOB_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["job_id","action"],"properties":{
+"job_id":{"type":"string","minLength":1,"maxLength":100},
+"action":{"type":"string","enum":["status","result","cancel"]},
+"page":{"type":"integer","minimum":1,"description":"For a crawl result: read the text of this page."},
+"offset":{"type":"integer","minimum":0,"default":0},
+"max_chars":{"type":"integer","minimum":1000,"maximum":100000,"default":20000}}}"#
+
+priv const GATEWAY_STATUS_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"properties":{"refresh":{"type":"boolean","default":false}}}"#
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "web_search",
+            description: "Search the web. Returns ranked results with title, URL and a short excerpt. Only query is needed: the gateway picks a provider and moves to the next one if it fails.",
+            schema: WEB_SEARCH_SCHEMA,
+            read_only: true,
+        },
+        ToolSpec {
+            name: "web_fetch",
+            description: "Read one web page as clean text. Long pages come in parts: call again with offset set to next_offset.",
+            schema: WEB_FETCH_SCHEMA,
+            read_only: true,
+        },
+        ToolSpec {
+            name: "web_research",
+            description: "Search several ways, read the best pages and return quotes with their sources. It does not write an answer: you do, from the quotes. Takes up to 40 seconds, then returns a job_id for web_job.",
+            schema: WEB_RESEARCH_SCHEMA,
+            read_only: false,
+        },
+        ToolSpec {
+            name: "web_crawl",
+            description: "List the URLs of a site (action map) or read several of its pages (action crawl). Stays on the same site. Returns a job_id when it takes longer than 40 seconds.",
+            schema: WEB_CRAWL_SCHEMA,
+            read_only: false,
+        },
+        ToolSpec {
+            name: "web_job",
+            description: "Check, read or cancel a background job from web_research or web_crawl.",
+            schema: WEB_JOB_SCHEMA,
+            read_only: false,
+        },
+        ToolSpec {
+            name: "gateway_status",
+            description: "Show which providers work, what is used and what is left. refresh reads the providers' own numbers first.",
+            schema: GATEWAY_STATUS_SCHEMA,
+            read_only: true,
+        },
+    ]
+}
+
+pub fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for s in tool_specs() {
+        let hints = mcp.Tool.Annotations {
+            read_only_hint: .Some(s.read_only),
+            destructive_hint: if s.read_only { .None } else { .Some(false) },
+            open_world_hint: .Some(true),
+        }
+        tools.push(mcp.Tool.new(s.name.clone(), s.description.clone(), mcp.Schema.parse(s.schema)?).with_annotations(hints))
+    }
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}

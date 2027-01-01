@@ -1,0 +1,32 @@
+namespace gatewayd
+
+/// Returns the exit code.
+pub fn dashboard_command(s: Settings, print_only: bool) -> u8 needs { http.Client, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let found = read_token(s.token_path()) catch { e => return failed(1, e.message) }
+    let .Some(token) = found else { return failed(4, NOT_RUNNING) }
+    let address = "http://127.0.0.1:${s.port}"
+    let limit = http.ClientTimeout { connect_ms: 10_000, headers_ms: 10_000, total_ms: 10_000, idle_ms: 10_000 }
+    let req = http.ClientRequest.post("$address/admin/dashboard/open").with_bearer(token.expose()) catch { e => return failed(1, "the token file cannot be used: $e") }
+    let reply = match try http.Client.execute(req.with_json_body("{}").with_timeout(limit)) {
+        .Err(.Request { kind: .Connect { .. }, .. }) => return failed(4, NOT_RUNNING),
+        .Err(_) => return failed(1, "gatewayd did not answer"),
+        .Ok(reply) => reply,
+    }
+    let value = std.json.Value.parse(std.text.from_utf8_slice(reply.body) ?? "") ?? std.json.Value.Null
+    let .Some(code) = member(value, "code").as_str() else {
+        return failed(1, if reply.status == 401 { "gatewayd refused the token" } else { "the running gatewayd has no dashboard. Update it, then try again." })
+    }
+    let link = "$address/dashboard#code=$code"
+    if print_only {
+        let written: Option<()> = try std.sys.Stdio.write_out(std.bytes.of_str("$link\n"))
+        return if written is .Some(_) { 0 } else { 1 }
+    }
+    let open = std.sys.command("/usr/bin/open")
+    open.args = [link]
+    let opened: Option<std.sys.Output> = try std.sys.Process.run(open)
+    let worked = match opened {
+        .Some(out) => out.status is .Code { code: 0 },
+        .None => false,
+    }
+    if worked { 0 } else { failed(1, "the browser did not open. Run: gatewayd dashboard --print") }
+}

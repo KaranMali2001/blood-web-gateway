@@ -1,0 +1,190 @@
+namespace gatewayd
+
+priv const ALL_OPERATIONS: [core.Operation; 4] = [.Search, .Fetch, .Map, .Crawl]
+priv const PRIVATE_BITS: u16 = 0o077
+
+/// One plain sentence for stderr, and the exit code of `gatewayd serve`.
+@derive(std.Eq, std.Show)
+pub struct StartError {
+    pub code: u8,
+    pub message: str,
+}
+
+pub fn prepare_dirs(s: Settings) needs { std.sys.Fs } fails { StartError } {
+    for path in [s.config_dir.clone(), s.data_dir.clone()] {
+        private_dir(path)?
+    }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { StartError } {
+    let cannot = StartError { code: 2, message: "cannot create the folder $path" }
+    let st = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.kind != .NotFound { fail cannot }
+            let parent = std.path.parent(path) catch { _ => fail cannot }
+            std.sys.Fs.make_dir_all(parent) catch { _ => fail cannot }
+            std.sys.Fs.create_dir_mode(path, 0o700) catch { _ => fail cannot }
+            return
+        }
+    }
+    if st.kind != .Dir {
+        fail StartError { code: 2, message: "$path must be a real folder, not a link or a file. Replace it, then run: chmod 700 $path" }
+    }
+    if st.mode & PRIVATE_BITS != 0 {
+        fail StartError { code: 2, message: "other users can open $path. Run: chmod 700 $path" }
+    }
+}
+
+/// The system frees the lock when the process ends, so the file stays and is never deleted.
+pub fn take_lock(s: Settings) -> std.os.Fd needs { std.sys.Fs } fails { StartError } {
+    let path = "${s.data_dir}/gateway.lock"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch {
+        _ => fail StartError { code: 1, message: "cannot open $path" }
+    }
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind == .WouldBlock { fail StartError { code: 3, message: "gatewayd is already running" } }
+            fail StartError { code: 1, message: "cannot lock $path" }
+        }
+    }
+}
+
+/// Call this only while holding the lock: it replaces a half-written `token.new`.
+pub fn load_token(s: Settings) -> std.Redacted<str> needs { std.sys.Fs, std.sys.Random } fails { StartError } {
+    let path = s.token_path()
+    if read_token(path)? is .Some(token) {
+        return token
+    }
+    let cannot = StartError { code: 1, message: "cannot write $path" }
+    let bytes = std.sys.Random.bytes(32) catch { _ => fail StartError { code: 1, message: "the system gave no random bytes" } }
+    let token = std.enc.hex_str(bytes)
+    write_token("$path.new", token) catch { _ => fail cannot }
+    std.sys.Fs.rename("$path.new", path) catch { _ => fail cannot }
+    std.Redacted.new(move token)
+}
+
+priv fn write_token(path: str, token: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove(path)?
+    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$token\n"))?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+/// `.None` when there is no token file yet.
+pub fn read_token(path: str) -> Option<std.Redacted<str>> needs { std.sys.Fs } fails { StartError } {
+    let raw = match try safety.read_private_file(path, 200) {
+        .Ok(raw) => raw,
+        .Err(.Missing { .. }) => return .None,
+        .Err(e) => fail StartError { code: 2, message: e.text() },
+    }
+    let token = raw.trim()
+    if token.len() != 64 || !std.enc.is_lower_hex(token) {
+        fail StartError { code: 2, message: "$path must hold 64 hex characters. Delete it to get a new token; a new file needs chmod 600 $path" }
+    }
+    .Some(std.Redacted.new(move token))
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Off until `check_quotas` has read the provider's own count.
+priv fn unread_state() -> core.ProviderState {
+    core.ProviderState { off_until_ms: std.i64.MAX, reason: .Some(.QuotaExhausted) }
+}
+
+priv fn set_all(p: core.ProviderId, state: core.ProviderState) needs { core.Store } fails { core.StoreError } {
+    for op in ALL_OPERATIONS {
+        core.Store.set_provider_state(p, op, state)?
+    }
+}
+
+pub fn prepare_store(s: Settings) needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    core.Store.set_limits(s.limits)?
+    core.Store.repair_on_start(wall_ms())?
+    for p in core.ProviderId.all() {
+        for op in ALL_OPERATIONS {
+            let state = core.Store.provider_state(p, op)?
+            if state.reason == .Some(.AuthInvalid) || state.reason == .Some(.QuotaExhausted) {
+                core.Store.set_provider_state(p, op, core.ProviderState {})?
+            }
+        }
+    }
+    for p in s.must_read_quota {
+        set_all(p, unread_state())?
+    }
+}
+
+/// Providers with a limit in a unit that none of their calls use. The ledger would refuse every call.
+pub fn wrong_units(s: Settings) -> Vec<(core.ProviderId, str)> needs { core.Providers } {
+    let url = "https://example.com/"
+    let crawl = core.CrawlRequest { url: url.clone(), max_pages: 1 }
+    let out: Vec<(core.ProviderId, str)> = []
+    for p in core.ProviderId.all() {
+        if s.off_reason(p).is_some() { continue }
+        let used = core.Providers.estimate_search(p, core.SearchRequest { query: "a" })
+        used.append_move(core.Providers.estimate_fetch(p, core.FetchRequest { url: url.clone() }))
+        used.append_move(core.Providers.estimate_crawl(p, .Map, crawl))
+        used.append_move(core.Providers.estimate_crawl(p, .Crawl, crawl))
+        for l in s.limits {
+            if l.provider == p && !used.any({ u => u.unit == l.unit }) {
+                out.push((p, "bad setting: providers.${p.name()}.limits: ${p.name()} calls are not counted in the unit ${setting_name(l.unit)}"))
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn setting_name(unit: core.Unit) -> str {
+    match unit {
+        .MicroUsd => "usd",
+        .Credit => "credit",
+        .Request => "request",
+        .Token => "token",
+    }
+}
+
+pub fn check_quotas(s: Settings) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
+    for p in core.ProviderId.all() {
+        if s.off_reason(p) is .None {
+            check_quota(s, p)
+        }
+    }
+}
+
+priv fn check_quota(s: Settings, p: core.ProviderId) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
+    let must_read = s.must_read_quota.contains(p)
+    // Taken before the call: a search that settles while the reply is on its way may be missing from the provider's count.
+    let asked_at = wall_ms()
+    match try core.Providers.official_quota(p) {
+        .Ok(quota) => {
+            let saved: Option<()> = try {
+                core.Store.record_official(p, quota, asked_at)?
+                if must_read { turn_on(p)? }
+            }
+            log_quota(p, if saved is .Some(_) { "" } else { "StoreError" })
+        }
+        .Err(e) => {
+            if e.kind == .Unsupported { return }
+            let saved: Option<()> = try { if must_read { set_all(p, unread_state())? } }
+            log_quota(p, if saved is .Some(_) { kind_name(e.kind) } else { "StoreError" })
+        }
+    }
+}
+
+priv fn turn_on(p: core.ProviderId) needs { core.Store } fails { core.StoreError } {
+    for op in ALL_OPERATIONS {
+        if core.Store.provider_state(p, op)? == unread_state() {
+            core.Store.set_provider_state(p, op, core.ProviderState {})?
+        }
+    }
+}
+
+priv fn log_quota(p: core.ProviderId, problem: str) needs { std.Log } {
+    std.Log.info("quota_check", [.Str("provider", p.name()), .Bool("ok", problem.is_empty()), .Str("error", problem)])
+}

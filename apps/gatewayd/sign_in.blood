@@ -1,0 +1,62 @@
+namespace gatewayd
+
+priv const CODE_MS: i64 = 60_000
+priv const SESSION_MS: i64 = 30 * 86_400_000
+priv const MAX_TICKETS: u64 = 16
+
+priv struct Ticket {
+    secret: std.Redacted<str>,
+    until_ms: i64,
+}
+
+/// One-time codes and read-only session keys for the dashboard. They end with the daemon.
+pub struct SignIn {
+    priv codes: Vec<Ticket> = [],
+    priv sessions: Vec<Ticket> = [],
+}
+
+priv fn add_ticket(mut list: Vec<Ticket>, secret: str, until_ms: i64) {
+    if list.len() >= MAX_TICKETS { let _ = try list.remove(0) }
+    list.push(Ticket { secret: std.Redacted.new(secret.clone()), until_ms })
+}
+
+priv fn find_ticket(list: Vec<Ticket>, secret: str, now_ms: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..list.len() {
+        if list[i].secret.eq_str(secret) && now_ms < list[i].until_ms { found = .Some(i) }
+    }
+    found
+}
+
+priv fn SignIn.use_code(mut s: SignIn, code: str, session: str, now_ms: i64) -> bool {
+    let .Some(i) = find_ticket(s.codes, code, now_ms) else { return false }
+    let _ = try s.codes.remove(i)
+    add_ticket(mut s.sessions, session, now_ms + SESSION_MS)
+    true
+}
+
+priv fn new_secret() -> str needs { std.sys.Random } fails { ToolFailure } {
+    std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail ToolFailure.internal("no random bytes") })
+}
+
+priv fn open_dashboard(desk: std.sync.Shared<std.sync.Mutex<SignIn>>) -> http.Response needs { std.sys.Random, std.sys.Clock, std.Log } {
+    let code = new_secret() catch { f => return dashboard_failed(f) }
+    let until = wall_ms() + CODE_MS
+    std.sync.Shared.with_mutex(desk) { mut s => add_ticket(mut s.codes, code, until) }
+    json_reply(200, "{\"code\":\"$code\"}")
+}
+
+priv fn start_session(req: http.Request, desk: std.sync.Shared<std.sync.Mutex<SignIn>>) -> http.Response needs { std.sys.Random, std.sys.Clock, std.Log } {
+    let key = new_secret() catch { f => return dashboard_failed(f) }
+    let body = std.json.Value.parse(std.text.from_utf8_slice(req.body_bytes()) ?? "") ?? std.json.Value.Null
+    let code = member(body, "code").as_str() ?? ""
+    let now = wall_ms()
+    let known = std.sync.Shared.with_mutex(desk) { mut s => s.use_code(code, key, now) }
+    if known { json_reply(200, "{\"key\":\"$key\"}") } else { http.Response.status(401) }
+}
+
+priv fn has_session(req: http.Request, desk: std.sync.Shared<std.sync.Mutex<SignIn>>) -> bool needs { std.sys.Clock } {
+    let .Some(key) = req.bearer() else { return false }
+    let now = wall_ms()
+    std.sync.Shared.with_mutex(desk) { mut s => find_ticket(s.sessions, key, now).is_some() }
+}

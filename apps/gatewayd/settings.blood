@@ -1,0 +1,126 @@
+namespace gatewayd
+
+pub const VERSION: str = "0.1.0"
+priv const FOLDER: str = "blood-web-gateway"
+priv const TEST_HOST: str = "http://127.0.0.1:"
+
+/// The store serves at most 64 callers: these workers, the spare threads, the job loops and the quota loop.
+priv const MAX_WORKERS: u64 = 64 - SPARE_THREADS - LOOPS
+
+pub struct Settings {
+    pub port: u16 = 43127,
+    pub workers: u64 = 16,
+    pub config_dir: str,
+    pub data_dir: str,
+    pub limits: Vec<core.Limit> = [],
+    pub off: Vec<(core.ProviderId, str)> = [],
+    pub must_read_quota: Vec<core.ProviderId> = [.BrightData],
+}
+
+@derive(std.Eq, std.Show)
+pub struct SettingsError { pub message: str }
+
+/// What `gatewayd` reads once, at its start. Never derive Show: `providers` holds keys.
+pub struct Setup {
+    pub settings: Settings,
+    pub router: router.Config,
+    pub providers: std.Map<core.ProviderId, core.ProviderConfig>,
+    pub store: store.StoreOptions,
+    pub redactor: safety.Redactor,
+    pub usage_path: str,
+    pub test_mode: bool = false,
+    pub warnings: Vec<str> = [],
+}
+
+pub fn load_setup() -> Setup needs { std.sys.Env, std.sys.Fs } fails { SettingsError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config_dir = folder("GATEWAY_CONFIG_DIR", home, ".config")?
+    let data_dir = folder("GATEWAY_DATA_DIR", home, ".local/share")?
+    let port = env_port()?
+    let test_url = test_base_url()?
+    let safety.Loaded { settings: found, redactor } = safety.load(config_dir) catch { e =>
+        fail SettingsError { message: if e is .Missing { .. } { "${e.text()}: copy config/gateway.example.toml there" } else { e.text() } }
+    }
+    if found.workers.to_u64() > MAX_WORKERS {
+        fail SettingsError { message: "$config_dir/gateway.toml: daemon.workers must be at most $MAX_WORKERS" }
+    }
+
+    let limits: Vec<core.Limit> = []
+    let prices: Vec<router.Price> = []
+    let off: Vec<(core.ProviderId, str)> = []
+    let providers: std.Map<core.ProviderId, core.ProviderConfig> = std.Map.new()
+    for p in found.providers {
+        for l in p.limits {
+            limits.push(l)
+            prices.push(router.Price { provider: l.provider, unit: l.unit, nano_usd_per_unit: l.nano_usd_per_unit })
+        }
+        if p.off_reason is .Some(why) {
+            off.push((p.provider, why.clone()))
+        } else if p.config is .Some(c) {
+            let base_url: Option<str> = if test_url is .Some(url) { .Some("$url/${p.provider.name()}") } else { .None }
+            providers.insert(p.provider, core.ProviderConfig { base_url, ..c.clone() })
+        }
+    }
+    let warnings = found.warnings.clone()
+    if found.allow_paid {
+        warnings.push("allow_paid is ignored, caps stay on")
+    }
+    let usage = std.sys.Env.var("GATEWAY_USAGE_FILE") ?? ""
+    Setup {
+        router: router.Config {
+            search: found.search.clone(), fetch: found.fetch.clone(), fetch_browser: found.fetch_browser.clone(), crawl: found.crawl.clone(),
+            off: off.clone(), limits: limits.clone(), prices,
+            max_attempts: found.max_attempts, attempt_timeout_ms: found.attempt_timeout_ms, call_timeout_ms: found.call_timeout_ms,
+            cache_enabled: found.cache_enabled, time_sensitive_ttl_ms: found.time_sensitive_ttl_ms,
+            search_ttl_ms: found.search_ttl_ms, page_ttl_ms: found.page_ttl_ms,
+        },
+        store: store.StoreOptions { dir: data_dir.clone(), max_cache_bytes: found.cache_max_bytes },
+        usage_path: if usage.is_empty() { "$config_dir/usage.jsonl" } else { usage },
+        settings: Settings { port: port ?? found.port, workers: found.workers.to_u64(), config_dir, data_dir, limits, off },
+        providers, redactor, test_mode: test_url is .Some(_), warnings,
+    }
+}
+
+priv fn env_port() -> Option<u16> needs { std.sys.Env } fails { SettingsError } {
+    let .Some(text) = std.sys.Env.var("GATEWAY_PORT") else { return .None }
+    let port = std.num.parse_u64(text) ?? std.u64.MAX
+    if port > 65_535 {
+        fail SettingsError { message: "GATEWAY_PORT must be 0 to 65535" }
+    }
+    .Some(port.to_u16())
+}
+
+/// Sends every provider call to a fake server. Only with both folders set, so it never meets real keys or the real database.
+priv fn test_base_url() -> Option<str> needs { std.sys.Env } fails { SettingsError } {
+    let .Some(url) = std.sys.Env.var("GATEWAY_TEST_BASE_URL") else { return .None }
+    let port = if url.starts_with(TEST_HOST) { std.num.parse_u16(url[TEST_HOST.len()..url.len()]) ?? 0 } else { 0 }
+    if port == 0 {
+        fail SettingsError { message: "GATEWAY_TEST_BASE_URL must be http://127.0.0.1:PORT" }
+    }
+    for name in ["GATEWAY_CONFIG_DIR", "GATEWAY_DATA_DIR"] {
+        if (std.sys.Env.var(name) ?? "").is_empty() {
+            fail SettingsError { message: "GATEWAY_TEST_BASE_URL works only when $name is set too" }
+        }
+    }
+    .Some("$TEST_HOST$port")
+}
+
+priv fn folder(name: str, home: str, parent: str) -> str needs { std.sys.Env } fails { SettingsError } {
+    let set = std.sys.Env.var(name) ?? ""
+    let path = if !set.is_empty() { move set } else if home.is_empty() { "" } else { "$home/$parent/$FOLDER" }
+    if !path.starts_with("/") {
+        fail SettingsError { message: "$name must be a full path" }
+    }
+    path
+}
+
+pub fn Settings.token_path(s: Settings) -> str { "${s.config_dir}/token" }
+
+pub fn Settings.off_reason(s: Settings, p: core.ProviderId) -> Option<str> {
+    for (id, why) in s.off {
+        if id == p {
+            return .Some(why.clone())
+        }
+    }
+    .None
+}

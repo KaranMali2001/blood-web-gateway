@@ -1,0 +1,104 @@
+namespace gatewayd
+
+priv const MCP_ROUTE: u32 = 1
+priv const CLEAR_ROUTE: u32 = 2
+priv const OPEN_ROUTE: u32 = 3
+priv const SESSION_ROUTE: u32 = 4
+priv const DATA_ROUTE: u32 = 5
+priv const PAGE_ROUTE: u32 = 6
+
+priv struct McpState { server: mcp.http.Server }
+
+priv fn is_dashboard(route: u32) -> bool { route >= OPEN_ROUTE && route <= PAGE_ROUTE }
+
+/// Only this address may ask, so a web page cannot reach the dashboard through a name of its own.
+priv fn is_own_page(req: http.Request, port: u16) -> bool {
+    let host = req.header("Host") ?? ""
+    if host != "127.0.0.1:$port" && host != "localhost:$port" { return false }
+    match req.header("Origin") {
+        .Some(origin) => origin == "http://$host",
+        .None => true,
+    }
+}
+
+priv layer Gate(token: view std.Redacted<str>, port: u16, desk: std.sync.Shared<std.sync.Mutex<SignIn>>, page: str, policy: str): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Post, "/mcp", MCP_ROUTE, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/admin/cache/clear", CLEAR_ROUTE, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/admin/dashboard/open", OPEN_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
+        b.add_with_plan(http.Method.Post, "/dashboard/session", SESSION_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
+        b.add_with_plan(http.Method.Get, "/dashboard/data", DATA_ROUTE, http.BodyPlan.Worker { max_bytes: .Some(1_024) })?
+        b.add(http.Method.Get, "/dashboard", PAGE_ROUTE)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if is_dashboard(meta.route_id) && !is_own_page(req, port) { return .Reply(http.Response.empty(403)) }
+        let allowed = match meta.route_id {
+            PAGE_ROUTE | SESSION_ROUTE => true,
+            DATA_ROUTE => has_session(req, desk),
+            _ => if req.bearer() is .Some(got) { token.eq_str(got) } else { false },
+        }
+        if !allowed {
+            return .Reply(http.Response.status(401).with_header("WWW-Authenticate", "Bearer"))
+        }
+        if (meta.route_id == CLEAR_ROUTE || meta.route_id == OPEN_ROUTE) && req.header("Origin") is .Some(_) {
+            return .Reply(http.Response.empty(403))
+        }
+        .Proceed
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == PAGE_ROUTE {
+            return .Reply(http.Response.text(200, page.clone()).with_content_type("text/html; charset=utf-8").with_header("Content-Security-Policy", policy))
+        }
+        .Reply(http.Response.status(meta.match_status))
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if !is_dashboard(meta.route_id) { return }
+        for (name, value) in [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer")] {
+            let _ = try head.headers.set(name, value)
+        }
+    }
+}
+
+priv layer Tools(state: std.sync.Shared<std.sync.Mutex<McpState>>, ctx: std.sync.Shared<ToolContext>, desk: std.sync.Shared<std.sync.Mutex<SignIn>>): http.WorkerHandler
+    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, std.Log, std.os.Libc, std.sys.Clock, std.sys.Random }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match meta.route_id {
+            CLEAR_ROUTE => return .Reply(clear_cache(req)),
+            OPEN_ROUTE => return .Reply(open_dashboard(desk)),
+            SESSION_ROUTE => return .Reply(start_session(req, desk)),
+            DATA_ROUTE => return .Reply(std.sync.Shared.with(ctx) { c => dashboard_data(req, c) }),
+            _ => {},
+        }
+        let got: Option<mcp.http.Outcome> = std.sync.Shared.with_mutex(state) { mut st => try st.server.handle_http(req) }
+        let .Some(outcome) = move got else { return .Reply(http.Response.status(500)) }
+        let mcp.http.Outcome { response, event, stream_id, .. } = move outcome
+        if event is .Some(.CallTool { call }) && stream_id is .Some(sid) {
+            let result = std.sync.Shared.with(ctx) { c => run_tool(call, c) }
+            std.sync.Shared.with_mutex(state) { mut st =>
+                let _ = st.server.reply_tool(sid, move result)
+            }
+        }
+        std.sync.Shared.with_mutex(state) { mut st => .Reply(st.server.finish_http_response(move response)) }
+    }
+}
+
+priv fn clear_cache(req: http.Request) -> http.Response needs { core.Store, std.Log } {
+    let answer: Result<u64, ToolFailure> = try {
+        let filter = cache_filter(std.text.from_utf8_slice(req.body_bytes()) ?? "")?
+        core.Store.cache_clear(filter) catch { e => fail ToolFailure.from_store(e) }
+    }
+    match answer {
+        .Ok(n) => json_reply(200, "{\"cleared\":$n}"),
+        .Err(f) => {
+            if !f.detail.is_empty() {
+                std.Log.error("internal_error", [.Str("tool", "cache_clear"), .Str("message", f.detail)])
+            }
+            json_reply(if f.code == "internal" { 500 } else { 400 }, f.to_json())
+        }
+    }
+}
+
+priv fn json_reply(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
