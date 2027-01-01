@@ -1,0 +1,5 @@
+# GitHub doesn't recognise Blood yet, so it would label this repository as Python.
+# Can go once https://github.com/github-linguist/linguist/pull/8427 is live.
+*.py linguist-detectable=false
+*.sh linguist-detectable=false
+scripts/b linguist-detectable=false
