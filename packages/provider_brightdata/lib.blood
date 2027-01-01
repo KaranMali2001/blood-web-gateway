@@ -1,0 +1,140 @@
+namespace provider_brightdata
+
+priv const PATIENT_MS: u64 = 45_000
+priv const RETRY_MS: u64 = 15_000
+
+@derive(std.Json)
+priv struct Row { title: Option<str>, link: Option<str>, description: Option<str> }
+@derive(std.Json)
+priv struct Found { general: Option<std.json.Value>, organic: Option<Vec<Row>> }
+@derive(std.Json, Copy)
+priv struct FreeTier { is_enabled: bool, included_credits: i64, used_credits: i64, left_credits: i64 }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: 10, max_parallel: 4, per_minute: .Some(1_000),
+        },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Request, amount: 1, exact: false }]
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
+    if cfg.zone.is_empty() { fail provider_kit.unsupported("search without a serp_zone") }
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let not_applied: Vec<str> = []
+    let query: str = "q="
+    std.url.encode_form(mut query, provider_kit.google_query(req.query, include, exclude))
+    query.push("&brd_json=1")
+    if req.country is .Some(c) {
+        match provider_kit.country_code(c) {
+            .Some(code) => query.push("&gl=$code"),
+            .None => not_applied.push("country"),
+        }
+    }
+    if req.language is .Some(l) {
+        match provider_kit.language_code(l) {
+            .Some(code) => query.push("&hl=$code"),
+            .None => not_applied.push("language"),
+        }
+    }
+    let recent = provider_kit.google_recent(req.freshness_days ?? 0)
+    if recent.tbs is .Some(tbs) {
+        query.push("&tbs=")
+        std.url.encode_form(mut query, tbs)
+    }
+    if !recent.exact { not_applied.push("freshness_days") }
+
+    let ask = std.json.object()
+    ask.push("zone", provider_kit.json_value(cfg.zone))
+    ask.push("url", provider_kit.json_value("https://www.google.com/search?$query"))
+    ask.push("format", provider_kit.json_value("raw"))
+    if req.patient {
+        let headers = std.json.object()
+        headers.push("x-unblock-resolve-links", provider_kit.json_value("5"))
+        ask.push("headers", headers.finish())
+    }
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        url: if req.patient { "https://api.brightdata.com/request" } else { "https://ub.api.brightdata.com/request" },
+        body_json: .Some(ask.finish().encode()),
+        timeout_ms: if req.patient { PATIENT_MS } else { req.timeout_ms },
+    }, provider_kit.no_special_errors)?
+    if wrapped_error(res, cfg.key.expose()) is .Some(e) { fail e.clone() }
+
+    let found = provider_kit.decode<Found>(res)?
+    if found.general is .None && found.organic is .None {
+        fail provider_kit.bad_reply(res.status, "reply has no general and no organic part")
+    }
+    let links: Vec<provider_kit.Link> = []
+    for r in found.organic.clone() ?? [] {
+        let link = r.link.clone() ?? ""
+        links.push(provider_kit.Link {
+            url: if is_goto(link) { .None } else { .Some(link) }, title: r.title.clone(), text: r.description.clone(),
+        })
+    }
+    let (hits, dropped) = provider_kit.web_hits(links, .BrightData)
+    let kept = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: false, exclude: false })
+    core.Reply {
+        value: provider_kit.top_hits(kept.hits.clone(), req.num_results),
+        post_filtered: kept.post_filtered.clone(),
+        not_applied: move not_applied,
+        dropped: dropped.saturating_add(kept.dropped),
+        maybe_provider_cached: true,
+    }
+}
+
+priv fn is_goto(link: str) -> bool {
+    let parsed = try std.url.parse(link)
+    let .Ok(u) = move parsed else { return false }
+    provider_kit.domain(link) == "google.com" && u.path.starts_with("/goto")
+}
+
+/// Bright Data answers 200 and puts the real result in headers. None of these errors are billed.
+priv fn wrapped_error(res: http.ClientResponse, key: str) -> Option<core.ProviderError> {
+    let status = std.num.parse_u16(res.headers.get("x-brd-status-code") ?? "") ?? 200
+    let code = res.headers.get("x-brd-error-code") ?? res.headers.get("x-brd-err-code") ?? ""
+    let failed = status < 200 || status > 299
+    if !failed && code.is_empty() {
+        return .None
+    }
+    // These refuse one query for 15 s; other queries can go on at full rate.
+    let query_banned = code == "failed_query_rejected" || code == "repeat_query_rejected"
+    let kind: core.ErrorKind = if query_banned { .Refused } else if !failed { .ServerError } else if status == 407 { .Refused } else { provider_kit.default_kind(status) }
+    let text = res.headers.get("x-brd-error") ?? res.headers.get("x-brd-err-msg") ?? ""
+    let wait: Option<u64> = if query_banned { .Some(RETRY_MS) } else { .None }
+    if kind is .RateLimited {
+        wait = try std.num.parse_u64(res.headers.get("x-brd-rate-limit-period-ms") ?? "")
+    }
+    .Some(core.ProviderError {
+        kind,
+        http_status: .Some(if failed { status } else { res.status }),
+        retry_after_ms: wait,
+        message: provider_kit.clip(provider_kit.redact("$code $text", key), 300),
+    })
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    []
+}
+
+pub fn fetch(_cfg: core.ProviderConfig, _req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    fail provider_kit.unsupported("fetch")
+}
+
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url: "https://api.brightdata.com/trials/free_tier", timeout_ms: 15_000,
+    }, provider_kit.no_special_errors)?
+    let tier = provider_kit.decode<FreeTier>(res)?
+    core.OfficialQuota {
+        unit: .Request,
+        remaining: if tier.is_enabled { std.num.max(tier.left_credits, 0).to_u64() } else { 0 },
+        used: .Some(std.num.max(tier.used_credits, 0).to_u64()),
+    }
+}

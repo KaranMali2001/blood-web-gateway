@@ -1,0 +1,32 @@
+{
+ "general": {
+  "search_engine": "google",
+  "query": "bread",
+  "language": "en"
+ },
+ "organic": [
+  {
+   "link": "https://www.example.com/",
+   "title": "Bread House",
+   "description": "Menu",
+   "rank": 1
+  },
+  {
+   "link": "https://www.google.com/goto?url=CAES",
+   "title": "Bakery Ten",
+   "description": "Order bread...",
+   "display_link": "https://www.bakery-ten.example",
+   "rank": 2
+  },
+  {
+   "link": "/goto?url=CAES",
+   "title": "Relative",
+   "rank": 3
+  },
+  {
+   "link": "https://en.example.org/wiki/Bread",
+   "title": "Bread",
+   "rank": 4
+  }
+ ]
+}

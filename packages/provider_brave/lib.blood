@@ -1,0 +1,137 @@
+namespace provider_brave
+
+const COUNTRIES: str = "AR AU AT BE BR CA CL DK FI FR DE GR HK IN ID IT JP KR MY MX NL NZ NO CN PL PT PH RU SA ZA ES SE CH TW TR GB US ALL"
+const LANGUAGES: str = "ar eu bn bg ca zh-hans zh-hant hr cs da nl en en-gb et fi fr gl de el gu he hi hu is it ja jp kn ko lv lt ms ml mr nb pl pt-br pt-pt pa ro ru sr sk sl es sv ta te th tr uk vi"
+const MAX_RESULTS: u32 = 20
+const MAX_OPERATOR_DOMAINS: u64 = 5
+const MAX_QUERY_CHARS: u64 = 600
+const MAX_QUERY_WORDS: u64 = 75
+
+@derive(std.Json)
+priv struct Found { web: Option<Web> }
+@derive(std.Json)
+priv struct Web { results: Vec<Item> }
+@derive(std.Json)
+priv struct Item { title: Option<str>, url: Option<str>, description: Option<str>, page_age: Option<str> }
+
+@derive(std.Json)
+priv struct Failure { error: FailureInfo }
+@derive(std.Json)
+priv struct FailureInfo { code: str }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(3_000),
+        },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Request, amount: 1, exact: false }]
+}
+
+priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    if status < 400 { return .None }
+    let .Ok(failure) = try std.json.decode<Failure>(body) else { return .None }
+    match failure.error.code {
+        "OPTION_NOT_IN_PLAN" | "RESOURCE_NOT_ALLOWED" => .Some(.Refused),
+        "SUBSCRIPTION_TOKEN_INVALID" if status == 422 => .Some(.AuthInvalid),
+        "SUBSCRIPTION_NOT_FOUND" if status == 404 => .Some(.AuthInvalid),
+        "QUOTA_LIMITED" if status == 429 => .Some(.QuotaExhausted),
+        _ => .None,
+    }
+}
+
+/// Brave may ignore these operators, so they only raise the share of matching hits.
+priv fn with_operators(query: str, include: Vec<str>, exclude: Vec<str>) -> str {
+    let q = query.clone()
+    if !include.is_empty() && include.len() <= MAX_OPERATOR_DOMAINS {
+        let sites: Vec<str> = []
+        for d in include { sites.push("site:$d") }
+        q.push(" ${std.text.join(sites, " OR ")}")
+    }
+    if exclude.len() <= MAX_OPERATOR_DOMAINS {
+        for d in exclude { q.push(" NOT site:$d") }
+    }
+    if fits(q) { q } else { query.clone() }
+}
+
+priv fn fits(q: str) -> bool {
+    let chars: u64 = 0
+    let words: u64 = 0
+    let in_word = false
+    for c in q.chars() {
+        chars += 1
+        let blank = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+        if !blank && !in_word { words += 1 }
+        in_word = !blank
+    }
+    chars <= MAX_QUERY_CHARS && words <= MAX_QUERY_WORDS
+}
+
+priv fn with_param(url: str, name: str, value: str) -> str {
+    let out: str = ""
+    std.url.push_with_query(mut out, url, name, value)
+    out
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let wanted = std.num.max(req.num_results, 1)
+    let filtering = !include.is_empty() || !exclude.is_empty()
+    let count = if filtering { MAX_RESULTS } else { std.num.min(wanted, MAX_RESULTS) }
+    let not_applied: Vec<str> = []
+
+    let url = with_param("https://api.search.brave.com/res/v1/web/search", "q", with_operators(req.query, include, exclude))
+    url = with_param(url, "count", "$count")
+    if req.country is .Some(c) {
+        let code = std.text.ascii_upper_str(provider_kit.country_code(c) ?? "")
+        if COUNTRIES.split(" ").contains(code) { url = with_param(url, "country", code) } else { not_applied.push("country") }
+    }
+    if req.language is .Some(l) {
+        let code = provider_kit.language_code(l) ?? ""
+        if LANGUAGES.split(" ").contains(code) { url = with_param(url, "search_lang", code) } else { not_applied.push("language") }
+    }
+    if req.freshness_days is .Some(d) {
+        let start = provider_kit.date_days_ago(std.num.max(d, 1))
+        url = with_param(url, "freshness", "${start}to${provider_kit.date_days_ago(0)}")
+    }
+    url = with_param(url, "text_decorations", "false")
+    url = with_param(url, "result_filter", "web")
+
+    let want_fresh = req.force_refresh || req.max_age_s.is_some()
+    let headers: Vec<(str, str)> = [("Accept", "application/json")]
+    if want_fresh { headers.push(("Cache-Control", "no-cache")) }
+
+    let sent = try provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url, auth: .Header { name: "X-Subscription-Token" }, headers, timeout_ms: req.timeout_ms,
+    }, special)
+    let res = match move sent {
+        .Ok(r) => r,
+        .Err(e) => {
+            let failed = e.clone()
+            if failed.kind == .RateLimited && failed.retry_after_ms.is_none() { failed.retry_after_ms = .Some(1_000) }
+            fail failed
+        }
+    }
+    let found = provider_kit.decode<Found>(res)?
+
+    let links: Vec<provider_kit.Link> = []
+    if found.web is .Some(web) {
+        for item in web.results {
+            links.push(provider_kit.Link {
+                url: item.url.clone(), title: item.title.clone(), text: item.description.clone(), published_at: item.page_age.clone(),
+            })
+        }
+    }
+    let (hits, dropped) = provider_kit.web_hits(links, .Brave)
+    let guarded = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: false, exclude: false })
+    core.Reply {
+        value: provider_kit.top_hits(guarded.hits.clone(), wanted), post_filtered: guarded.post_filtered.clone(), not_applied,
+        dropped: dropped + guarded.dropped, maybe_provider_cached: want_fresh,
+    }
+}

@@ -1,0 +1,135 @@
+namespace registry
+
+/// The only place that names every provider. A new provider adds one arm per operation here.
+pub layer core.Providers.Live(configs: std.Map<core.ProviderId, core.ProviderConfig>): core.Providers needs { http.Client, std.sys.Clock } {
+    fn capabilities(p: core.ProviderId) -> core.Capabilities {
+        match p {
+            .Exa => provider_exa.capabilities(),
+            .Octen => provider_octen.capabilities(),
+            .Tavily => provider_tavily.capabilities(),
+            .Brave => provider_brave.capabilities(),
+            .You => provider_you.capabilities(),
+            .Jina => provider_jina.capabilities(),
+            .SerpApi => provider_serpapi.capabilities(),
+            .BrightData => provider_brightdata.capabilities(),
+            .Firecrawl => provider_firecrawl.capabilities(),
+        }
+    }
+    fn estimate_search(p: core.ProviderId, req: core.SearchRequest) -> Vec<core.Usage> {
+        match p {
+            .Exa => provider_exa.estimate_search(req),
+            .Octen => provider_octen.estimate_search(req),
+            .Tavily => provider_tavily.estimate_search(req),
+            .Brave => provider_brave.estimate_search(req),
+            .You => provider_you.estimate_search(req),
+            .Jina => provider_jina.estimate_search(req),
+            .SerpApi => provider_serpapi.estimate_search(req),
+            .BrightData => provider_brightdata.estimate_search(req),
+            .Firecrawl => provider_firecrawl.estimate_search(req),
+        }
+    }
+    fn estimate_fetch(p: core.ProviderId, req: core.FetchRequest) -> Vec<core.Usage> {
+        match p {
+            .Exa => provider_exa.estimate_fetch(req),
+            .Octen => provider_octen.estimate_fetch(req),
+            .Tavily => provider_tavily.estimate_fetch(req),
+            .You => provider_you.estimate_fetch(req),
+            .Jina => provider_jina.estimate_fetch(req),
+            .Firecrawl => provider_firecrawl.estimate_fetch(req),
+            .BrightData => provider_brightdata.estimate_fetch(req),
+            _ => [],
+        }
+    }
+    fn estimate_crawl(p: core.ProviderId, op: core.Operation, req: core.CrawlRequest) -> Vec<core.Usage> {
+        match p {
+            .Tavily => provider_tavily.estimate_crawl(op, req),
+            .Firecrawl => provider_firecrawl.estimate_crawl(op, req),
+            _ => [],
+        }
+    }
+    fn search(p: core.ProviderId, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        let cfg = config_of(configs, p)?
+        match p {
+            .Exa => provider_exa.search(cfg, req)?,
+            .Octen => provider_octen.search(cfg, req)?,
+            .Tavily => provider_tavily.search(cfg, req)?,
+            .Brave => provider_brave.search(cfg, req)?,
+            .You => provider_you.search(cfg, req)?,
+            .Jina => provider_jina.search(cfg, req)?,
+            .SerpApi => provider_serpapi.search(cfg, req)?,
+            .BrightData => provider_brightdata.search(cfg, req)?,
+            .Firecrawl => provider_firecrawl.search(cfg, req)?,
+        }
+    }
+    fn fetch(p: core.ProviderId, req: core.FetchRequest) -> core.Reply<core.FetchedPage> fails { core.ProviderError } {
+        let cfg = config_of(configs, p)?
+        match p {
+            .Exa => provider_exa.fetch(cfg, req)?,
+            .Octen => provider_octen.fetch(cfg, req)?,
+            .Tavily => provider_tavily.fetch(cfg, req)?,
+            .You => provider_you.fetch(cfg, req)?,
+            .Jina => provider_jina.fetch(cfg, req)?,
+            .Firecrawl => provider_firecrawl.fetch(cfg, req)?,
+            .BrightData => provider_brightdata.fetch(cfg, req)?,
+            _ => fail provider_kit.unsupported("fetch"),
+        }
+    }
+    fn map(p: core.ProviderId, req: core.CrawlRequest) -> core.Reply<Vec<str>> fails { core.ProviderError } {
+        let cfg = config_of(configs, p)?
+        match p {
+            .Tavily => provider_tavily.map(cfg, req)?,
+            .Firecrawl => provider_firecrawl.map(cfg, req)?,
+            _ => fail provider_kit.unsupported("map"),
+        }
+    }
+    fn start_crawl(p: core.ProviderId, req: core.CrawlRequest) -> core.Reply<core.CrawlHandle> fails { core.ProviderError } {
+        let cfg = config_of(configs, p)?
+        match p {
+            .Firecrawl => provider_firecrawl.start_crawl(cfg, req)?,
+            _ => fail provider_kit.unsupported("start_crawl"),
+        }
+    }
+    fn poll_crawl(handle: core.CrawlHandle, cursor: Option<str>) -> core.Reply<core.CrawlBatch> fails { core.ProviderError } {
+        let cfg = config_of(configs, handle.provider)?
+        match handle.provider {
+            .Firecrawl => provider_firecrawl.poll_crawl(cfg, handle.provider_job_id, cursor)?,
+            _ => fail provider_kit.unsupported("poll_crawl"),
+        }
+    }
+    fn cancel_crawl(handle: core.CrawlHandle) fails { core.ProviderError } {
+        let cfg = config_of(configs, handle.provider)?
+        match handle.provider {
+            .Firecrawl => provider_firecrawl.cancel_crawl(cfg, handle.provider_job_id)?,
+            _ => fail provider_kit.unsupported("cancel_crawl"),
+        }
+    }
+    fn crawl_once(p: core.ProviderId, req: core.CrawlRequest) -> core.Reply<core.CrawlBatch> fails { core.ProviderError } {
+        let cfg = config_of(configs, p)?
+        match p {
+            .Tavily => provider_tavily.crawl_once(cfg, req)?,
+            _ => fail provider_kit.unsupported("crawl_once"),
+        }
+    }
+    fn official_quota(p: core.ProviderId) -> core.OfficialQuota fails { core.ProviderError } {
+        let cfg = config_of(configs, p)?
+        match p {
+            .Tavily => provider_tavily.official_quota(cfg)?,
+            .You => provider_you.official_quota(cfg)?,
+            .Jina => provider_jina.official_quota(cfg)?,
+            .SerpApi => provider_serpapi.official_quota(cfg)?,
+            .BrightData => provider_brightdata.official_quota(cfg)?,
+            .Firecrawl => provider_firecrawl.official_quota(cfg)?,
+            _ => fail provider_kit.unsupported("official_quota"),
+        }
+    }
+}
+
+priv fn config_of(
+    configs: std.Map<core.ProviderId, core.ProviderConfig>,
+    p: core.ProviderId,
+) -> view core.ProviderConfig from { configs } fails { core.ProviderError } {
+    let .Some(c) = configs.get_view(p) else {
+        fail core.ProviderError { kind: .AuthInvalid, message: "no key for ${p.name()}" }
+    }
+    c
+}

@@ -1,0 +1,52 @@
+namespace provider_kit
+
+/// The lowercase two-letter part before the first `-`, or `.None`.
+pub fn base_language(text: str) -> Option<str> {
+    let end = text.find("-") ?? text.len()
+    let base = text[0..end].clone()
+    country_code(base)
+}
+
+/// Rounds down, so under one hour means live. `.None` when the caller set no age.
+pub fn max_age_hours(max_age_s: Option<u64>, force_refresh: bool) -> Option<u64> {
+    if force_refresh {
+        return .Some(0)
+    }
+    max_age_s.map { move s => std.num.min(s / 3_600, 720) }
+}
+
+/// Seconds the provider may take: 2 less than our own wait, so it answers before we give up.
+pub fn page_timeout_s(timeout_ms: u64) -> u64 {
+    std.num.clamp((timeout_ms / 1_000).saturating_sub(2), 1, 60)
+}
+
+/// Providers also send `""` for a missing value.
+pub fn non_empty(text: Option<str>) -> Option<str> {
+    let .Some(t) = text else { return .None }
+    if t.trim().is_empty() { .None } else { .Some(t.clone()) }
+}
+
+/// Which non-empty lists the provider was given.
+@derive(Copy)
+pub struct SentDomains { pub include: bool, pub exclude: bool }
+
+pub struct Guarded {
+    pub hits: Vec<core.SearchHit>,
+    pub post_filtered: Vec<str>,
+    pub dropped: u32,
+}
+
+/// Checks the hits against both lists from `clean_domains`, and names each list that was not sent
+/// or that removed a hit.
+pub fn guard_domains(move hits: Vec<core.SearchHit>, include: Vec<str>, exclude: Vec<str>, sent: SentDomains) -> Guarded {
+    let none: Vec<str> = []
+    let all = hits.len()
+    let wanted = filter_domains(move hits, include, none)
+    let after_include = wanted.len()
+    let kept = filter_domains(move wanted, none, exclude)
+    let post_filtered: Vec<str> = []
+    if !include.is_empty() && (!sent.include || after_include < all) { post_filtered.push("include_domains") }
+    if !exclude.is_empty() && (!sent.exclude || kept.len() < after_include) { post_filtered.push("exclude_domains") }
+    let dropped = (all - kept.len()).to_u32()
+    Guarded { hits: move kept, post_filtered: move post_filtered, dropped }
+}

@@ -1,0 +1,97 @@
+namespace provider_kit
+
+/// Host names as hit addresses have them, without `www.` and outer dots, each once. An entry may be a full URL.
+pub fn clean_domains(entries: Vec<str>) -> Vec<str> fails { core.ProviderError } {
+    let out: Vec<str> = []
+    for e in entries {
+        let is_url = e.contains("://")
+        let entry = e.clone()
+        while entry.starts_with(".") {
+            entry = entry[1..entry.len()].clone()
+        }
+        let name = std.text.trim_matches(domain(if is_url { entry } else { "https://$entry" }), ".")
+        if name.is_empty() || name.contains("*") || (!is_url && (e.contains(" ") || e.contains("/"))) {
+            fail core.ProviderError { kind: .BadRequest, message: "a domain filter is not a domain name" }
+        }
+        if !out.contains(name) {
+            out.push(name)
+        }
+    }
+    out
+}
+
+/// Two ASCII letters, lowercased. `.None` for anything else: add `country` to `not_applied`.
+pub fn country_code(text: str) -> Option<str> {
+    let b: [u8] = text
+    if b.len == 2 && std.text.is_ascii_alpha(b[0]) && std.text.is_ascii_alpha(b[1]) {
+        .Some(std.text.ascii_lower_str(text))
+    } else {
+        .None
+    }
+}
+
+/// A code such as `en` or `pt-BR`, lowercased. `.None` for anything else: add `language` to `not_applied`.
+pub fn language_code(text: str) -> Option<str> {
+    let b: [u8] = text
+    if b.len < 2 || b.len > 7 {
+        return .None
+    }
+    for c in b {
+        if !std.text.is_ascii_alnum(c) && c != 45 {
+            return .None
+        }
+    }
+    .Some(std.text.ascii_lower_str(text))
+}
+
+pub fn rfc3339_ms(text: str) -> Option<i64> {
+    match try std.time.parse_rfc3339(text) {
+        .Ok(t) => .Some(t.ns / 1_000_000),
+        .Err(_) => .None,
+    }
+}
+
+pub struct Link {
+    pub url: Option<str>,
+    pub title: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub published_at: Option<str> = .None,
+}
+
+/// Ranked hits, and how many links were dropped for not being http or https.
+pub fn web_hits(links: Vec<Link>, provider: core.ProviderId) -> (Vec<core.SearchHit>, u32) {
+    let hits: Vec<core.SearchHit> = []
+    let dropped: u32 = 0
+    let rank: u32 = 0
+    for l in links {
+        let url = l.url.clone() ?? ""
+        if !url.starts_with("https://") && !url.starts_with("http://") {
+            dropped = dropped.saturating_add(1)
+            continue
+        }
+        rank = rank.saturating_add(1)
+        hits.push(core.SearchHit {
+            title: non_empty(l.title) ?? url.clone(),
+            url: url.clone(),
+            snippet: snippet(l.text.clone() ?? ""),
+            published_at: l.published_at.clone(),
+            rank,
+            provider,
+        })
+    }
+    (hits, dropped)
+}
+
+/// The first `n` hits (at least 1), ranked again from 1.
+pub fn top_hits(move hits: Vec<core.SearchHit>, n: u32) -> Vec<core.SearchHit> {
+    hits.truncate(std.num.max(n, 1).to_u64())
+    let out: Vec<core.SearchHit> = []
+    let rank: u32 = 0
+    for h in hits {
+        rank = rank.saturating_add(1)
+        let kept = h.clone()
+        kept.rank = rank
+        out.push(kept)
+    }
+    out
+}

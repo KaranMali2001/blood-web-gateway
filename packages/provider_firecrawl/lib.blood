@@ -1,0 +1,199 @@
+namespace provider_firecrawl
+
+priv const PAGE_TTL_MS: u64 = 21_600_000
+priv const MAX_AGE_MS: u64 = 604_800_000
+priv const FETCH_PDF_PAGES: u64 = 10
+
+@derive(std.Json)
+priv struct Row { url: Option<str>, title: Option<str>, description: Option<str> }
+@derive(std.Json)
+priv struct Web { web: Option<Vec<Row>> }
+@derive(std.Json)
+priv struct Found { success: bool, data: Option<Web>, id: Option<str>, creditsUsed: Option<f64> }
+@derive(std.Json)
+priv struct Scraped { success: bool, data: Option<Page>, error: Option<str>, code: Option<str> }
+@derive(std.Json)
+priv struct Credits { remainingCredits: f64, billingPeriodEnd: Option<str> }
+@derive(std.Json)
+priv struct CreditReply { success: bool, data: Option<Credits> }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true,
+            max_results: 100, max_parallel: 2, per_minute: .Some(10),
+        },
+        fetch: core.OpCaps { supported: true, browser: true, max_results: 10, max_parallel: 2, per_minute: .Some(10) },
+        map: core.OpCaps { supported: true, max_results: 100, max_parallel: 2, per_minute: .Some(10) },
+        crawl: core.OpCaps { supported: true, max_results: 100, max_parallel: 2, per_minute: .Some(2), resumable: true },
+    }
+}
+
+/// 413 and these codes are the page's fault, so Firecrawl itself is healthy.
+fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    let page_codes = ["SCRAPE_SSL_ERROR", "SCRAPE_SITE_ERROR", "SCRAPE_DNS_RESOLUTION_ERROR", "SCRAPE_UNSUPPORTED_FILE_ERROR", "SCRAPE_PDF_ANTIBOT_ERROR"]
+    if status == 413 || (status == 500 && (page_codes.any { c => body.contains("\"$c\"") })) { .Some(.BadRequest) } else { .None }
+}
+
+fn bad_request(message: str) -> core.ProviderError {
+    core.ProviderError { kind: .BadRequest, message: message.clone() }
+}
+
+fn credits(amount: Option<f64>) -> Vec<core.Usage> {
+    let .Some(n) = amount else { return [] }
+    if !(n >= 0.0 && n < 1_000_000_000.0) {
+        return []
+    }
+    let whole = n.to_u64()
+    [core.Usage { unit: .Credit, amount: if n > whole.to_f64() { whole + 1 } else { whole }, exact: true }]
+}
+
+/// Firecrawl sends these to paid data providers, at up to 40 credits a page.
+fn refuse_social(url: str) fails { core.ProviderError } {
+    for d in ["linkedin.com", "instagram.com", "tiktok.com", "x.com", "twitter.com"] {
+        if provider_kit.in_domain(url, d) { fail provider_kit.unsupported("fetch of social sites") }
+    }
+}
+
+fn pdf_parsers(max_pages: u64) -> std.json.Value {
+    let pdf = std.json.object()
+    pdf.push("type", provider_kit.json_value("pdf"))
+    pdf.push("maxPages", provider_kit.json_value(max_pages))
+    let list: Vec<std.json.Value> = [pdf.finish()]
+    provider_kit.json_value(list)
+}
+
+fn markdown_only() -> std.json.Value {
+    let formats: Vec<str> = ["markdown"]
+    provider_kit.json_value(formats)
+}
+
+/// The most this search can cost: 2 credits for every 10 results.
+pub fn estimate_search(req: core.SearchRequest) -> Vec<core.Usage> {
+    let limit = std.num.clamp(req.num_results, 1, 100).to_u64()
+    [core.Usage { unit: .Credit, amount: (limit + 9) / 10 * 2, exact: false }]
+}
+
+priv fn us_date(days_ago: u32) -> str needs { std.sys.Clock } {
+    let d = provider_kit.date_days_ago(days_ago)
+    "${d[5..7]}/${d[8..10]}/${d[0..4]}"
+}
+
+priv fn recent(days: u32) -> str needs { std.sys.Clock } {
+    let google = provider_kit.google_recent(days)
+    if google.exact && google.tbs is .Some(tbs) {
+        return tbs.clone()
+    }
+    "cdr:1,cd_min:${us_date(days)},cd_max:${us_date(0)}"
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    if std.text.char_count(req.query) > 500 { fail bad_request("the query is longer than 500 characters") }
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    if (include.any { d => exclude.contains(d) }) { fail bad_request("a domain is both included and excluded") }
+    let limit = std.num.clamp(req.num_results, 1, 100)
+    let sources: Vec<str> = ["web"]
+    let not_applied: Vec<str> = []
+    if req.language is .Some(_) { not_applied.push("language") }
+
+    let ask = std.json.object()
+    ask.push("query", provider_kit.json_value(req.query))
+    ask.push("limit", provider_kit.json_value(limit))
+    ask.push("sources", provider_kit.json_value(sources))
+    if !include.is_empty() { ask.push("includeDomains", provider_kit.json_value(include)) }
+    if !exclude.is_empty() { ask.push("excludeDomains", provider_kit.json_value(exclude)) }
+    let days = req.freshness_days ?? 0
+    if days > 0 { ask.push("tbs", provider_kit.json_value(recent(days))) }
+    if req.country is .Some(c) {
+        match provider_kit.country_code(c) {
+            .Some(code) => ask.push("country", provider_kit.json_value(std.text.ascii_upper_str(code))),
+            .None => not_applied.push("country"),
+        }
+    }
+    ask.push("timeout", provider_kit.json_value(req.timeout_ms))
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        url: "https://api.firecrawl.dev/v2/search", body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    }, special)?
+    let found = provider_kit.decode<Found>(res)?
+    let .Some(data) = found.data.clone() else { fail provider_kit.bad_reply(res.status, "reply has no data") }
+    if !found.success { fail provider_kit.bad_reply(res.status, "reply says it failed") }
+    let links: Vec<provider_kit.Link> = []
+    for r in data.web.clone() ?? [] {
+        links.push(provider_kit.Link { url: r.url.clone(), title: r.title.clone(), text: r.description.clone() })
+    }
+    let (hits, dropped) = provider_kit.web_hits(links, .Firecrawl)
+    let guarded = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: true, exclude: true })
+    core.Reply {
+        value: provider_kit.top_hits(guarded.hits.clone(), limit),
+        usage: credits(found.creditsUsed),
+        request_id: found.id.clone(),
+        post_filtered: guarded.post_filtered.clone(),
+        not_applied: move not_applied,
+        dropped: dropped.saturating_add(guarded.dropped),
+        maybe_provider_cached: true,
+    }
+}
+
+/// 1 credit for the page, and 1 for each PDF page.
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Credit, amount: 1 + FETCH_PDF_PAGES, exact: false }]
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    refuse_social(req.url)?
+    let max_age = if req.force_refresh { 0 } else if req.max_age_s is .Some(s) { std.num.min(s.saturating_mul(1_000), MAX_AGE_MS) } else { PAGE_TTL_MS }
+    let timeout_ms = std.num.clamp(req.timeout_ms, 1_000, 300_000)
+    let ask = std.json.object()
+    ask.push("url", provider_kit.json_value(req.url))
+    ask.push("formats", markdown_only())
+    ask.push("onlyMainContent", provider_kit.json_value(true))
+    ask.push("maxAge", provider_kit.json_value(max_age))
+    ask.push("timeout", provider_kit.json_value(timeout_ms))
+    ask.push("parsers", pdf_parsers(FETCH_PDF_PAGES))
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        url: "https://api.firecrawl.dev/v2/scrape", body_json: .Some(ask.finish().encode()), timeout_ms,
+    }, special)?
+    let scraped = provider_kit.decode<Scraped>(res)?
+    if !scraped.success {
+        let reason = "${scraped.code.clone() ?? ""} ${scraped.error.clone() ?? ""}"
+        fail core.ProviderError {
+            kind: .BadRequest,
+            http_status: .Some(res.status),
+            message: provider_kit.clip(provider_kit.redact(reason, cfg.key.expose()), 300),
+        }
+    }
+    let .Some(page) = scraped.data.clone() else { fail provider_kit.bad_reply(res.status, "reply has no data") }
+    let target = page.status()
+    if target >= 400 {
+        let refused = target is 401 | 403 | 429
+        fail core.ProviderError {
+            kind: if refused { .Refused } else { .BadRequest },
+            http_status: .Some(target),
+            message: "the page answered HTTP $target",
+            may_have_billed: !refused,
+        }
+    }
+    let .Some(value) = page.to_page(.Some(req.url.clone())) else { fail provider_kit.bad_reply(res.status, "reply has no page text") }
+    let not_applied: Vec<str> = []
+    if req.format is .Text { not_applied.push("format") }
+    core.Reply {
+        value: move value,
+        usage: credits(page.metadata.map { move m => m.creditsUsed } ?? .None),
+        not_applied: move not_applied,
+        maybe_provider_cached: max_age > 0,
+    }
+}
+
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url: "https://api.firecrawl.dev/v2/team/credit-usage", timeout_ms: 15_000,
+    }, special)?
+    let reply = provider_kit.decode<CreditReply>(res)?
+    let .Some(data) = reply.data.clone() else { fail provider_kit.bad_reply(res.status, "reply has no data") }
+    if !reply.success { fail provider_kit.bad_reply(res.status, "reply says it failed") }
+    let left = data.remainingCredits
+    let resets_at_ms: Option<i64> = .None
+    if data.billingPeriodEnd is .Some(t) { resets_at_ms = provider_kit.rfc3339_ms(t) }
+    core.OfficialQuota { unit: .Credit, remaining: if left > 0.0 { std.num.min(left, 1_000_000_000_000.0).to_u64() } else { 0 }, resets_at_ms }
+}

@@ -1,0 +1,9 @@
+{
+ "success": true,
+ "data": {
+  "remainingCredits": 1500,
+  "planCredits": 1000,
+  "billingPeriodStart": null,
+  "billingPeriodEnd": "2027-02-10T00:00:00Z"
+ }
+}

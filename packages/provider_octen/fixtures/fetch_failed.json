@@ -1,0 +1,24 @@
+{
+ "code": 0,
+ "msg": "success",
+ "request_id": "r4",
+ "data": {
+  "results": [
+   {
+    "url": "https://x.test/missing",
+    "status": "failed",
+    "error_message": "Target returned HTTP 404"
+   }
+  ]
+ },
+ "meta": {
+  "usage": {
+   "total_urls": 1,
+   "successful_urls": 0,
+   "successful_by_mode": {
+    "standard_urls": 0,
+    "advanced_urls": 0
+   }
+  }
+ }
+}

@@ -1,0 +1,206 @@
+namespace provider_jina
+
+const LANGUAGES: str = "ar bg bn ca cs da de el en es es-419 et eu fi fr gu iw hi hr hu id is it ja kn ko lt lv ml mr ms nl no pl pt pt-br pt-pt ro ru sk sl sr sv sw ta te th tr uk ur vi zh-cn zh-tw"
+const MAX_RESULTS: u32 = 20
+const MAX_SITES: u64 = 5
+const TOKENS_PER_TEN_RESULTS: u64 = 10_000
+const FETCH_TOKEN_BUDGET: u64 = 100_000
+const TARGET_ERROR: str = "Target URL returned error "
+const BALANCE_MARK: str = "[Balance left]"
+
+@derive(std.Json, Copy)
+priv struct Tokens { tokens: Option<u64> }
+@derive(std.Json, Copy)
+priv struct Meta { usage: Option<Tokens> }
+
+@derive(std.Json)
+priv struct Found { data: Vec<Item>, meta: Option<Meta> }
+@derive(std.Json)
+priv struct Item { title: Option<str>, url: Option<str>, description: Option<str>, date: Option<str> }
+
+@derive(std.Json)
+priv struct Read { data: Page, meta: Option<Meta> }
+@derive(std.Json)
+priv struct Page {
+    title: Option<str>,
+    url: Option<str>,
+    @std.Json(rename: "finalUrl") final_url: Option<str>,
+    content: Option<str>,
+    text: Option<str>,
+    @std.Json(rename: "publishedTime") published_time: Option<str>,
+    warning: Option<str>,
+    @std.Json(rename: "httpStatus") http_status: Option<i64>,
+    usage: Option<Tokens>,
+}
+
+@derive(std.Json, Copy)
+priv struct Failure { status: i64 }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, country: true, language: true,
+            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(100),
+        },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(500) },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(req: core.SearchRequest) -> Vec<core.Usage> {
+    let amount = if req.num_results <= 10 { TOKENS_PER_TEN_RESULTS } else { 2 * TOKENS_PER_TEN_RESULTS }
+    [core.Usage { unit: .Token, amount, exact: false }]
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Token, amount: FETCH_TOKEN_BUDGET, exact: false }]
+}
+
+priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    match status {
+        402 => {
+            let .Ok(failure) = try std.json.decode<Failure>(body) else { return .None }
+            if failure.status == 40_202 { .Some(.Refused) } else { .None }
+        }
+        409 | 413 | 451 => .Some(.Refused),
+        _ => .None,
+    }
+}
+
+priv fn tokens_of(usage: Option<Tokens>) -> Option<u64> {
+    if usage is .Some(u) { u.tokens } else { .None }
+}
+
+priv fn billed(meta: Option<Meta>, fallback: Option<Tokens>) -> Vec<core.Usage> {
+    let reported: Option<u64> = if meta is .Some(m) { tokens_of(m.usage) } else { .None }
+    if reported is .None { reported = tokens_of(fallback) }
+    if reported is .Some(amount) { [core.Usage { unit: .Token, amount, exact: true }] } else { [] }
+}
+
+priv fn no_results(e: core.ProviderError) -> bool {
+    e.http_status == .Some(422) && (e.message.contains("No search results available") || e.message.contains("No content available"))
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let wanted = std.num.max(req.num_results, 1)
+    let not_applied: Vec<str> = []
+
+    let ask = std.json.object()
+    ask.push("q", provider_kit.json_value(req.query))
+    ask.push("num", provider_kit.json_value(std.num.min(wanted, MAX_RESULTS)))
+    if req.country is .Some(c) {
+        if provider_kit.country_code(c) is .Some(code) { ask.push("gl", provider_kit.json_value(code)) } else { not_applied.push("country") }
+    }
+    if req.language is .Some(l) {
+        let code = provider_kit.language_code(l) ?? ""
+        if LANGUAGES.split(" ").contains(code) { ask.push("hl", provider_kit.json_value(code)) } else { not_applied.push("language") }
+    }
+    if req.freshness_days.is_some() { not_applied.push("freshness_days") }
+    if !include.is_empty() && include.len() <= MAX_SITES { ask.push("site", provider_kit.json_value(include)) }
+
+    let headers: Vec<(str, str)> = [("Accept", "application/json"), ("X-Respond-With", "no-content")]
+    if req.force_refresh || req.max_age_s.is_some() { headers.push(("X-No-Cache", "true")) }
+
+    let unsent = provider_kit.SentDomains { include: false, exclude: false }
+    let sent = try provider_kit.send(cfg, provider_kit.Call {
+        url: "https://s.jina.ai/", headers, body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    }, special)
+    let res = match move sent {
+        .Ok(r) => r,
+        .Err(e) => {
+            if !no_results(e) { fail e.clone() }
+            let empty = provider_kit.guard_domains([], include, exclude, unsent)
+            return core.Reply {
+                value: [], usage: [core.Usage { unit: .Token, amount: 0, exact: true }],
+                post_filtered: empty.post_filtered.clone(), not_applied,
+            }
+        }
+    }
+    let found = provider_kit.decode<Found>(res)?
+
+    let links: Vec<provider_kit.Link> = []
+    for item in found.data {
+        links.push(provider_kit.Link {
+            url: item.url.clone(), title: item.title.clone(), text: item.description.clone(), published_at: item.date.clone(),
+        })
+    }
+    let (hits, dropped) = provider_kit.web_hits(links, .Jina)
+    let guarded = provider_kit.guard_domains(move hits, include, exclude, unsent)
+    core.Reply {
+        value: provider_kit.top_hits(guarded.hits.clone(), wanted), usage: billed(found.meta, .None),
+        post_filtered: guarded.post_filtered.clone(), not_applied, dropped: dropped + guarded.dropped,
+    }
+}
+
+/// Jina answers HTTP 200 when the target page failed, and says so only here.
+priv fn target_error(page: Page) -> Option<i64> {
+    if page.http_status is .Some(code) && code >= 400 { return .Some(code) }
+    for line in (page.warning.clone() ?? "").lines() {
+        if line.starts_with(TARGET_ERROR) {
+            let end = std.text.skip_bytes(line, TARGET_ERROR.len()) { b => b >= '0' && b <= '9' }
+            let code = std.num.parse_i64(line[TARGET_ERROR.len()..end]) ?? 0
+            if code >= 400 { return .Some(code) }
+        }
+    }
+    .None
+}
+
+priv fn refused(status: u16, message: str) -> core.ProviderError {
+    core.ProviderError { kind: .Refused, http_status: .Some(status), message: message.clone(), may_have_billed: true }
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    let skip_cache = req.force_refresh || req.max_age_s == .Some(0)
+
+    let headers: Vec<(str, str)> = [
+        ("Accept", "application/json"), ("X-Token-Budget", "$FETCH_TOKEN_BUDGET"), ("X-Retain-Images", "none"),
+    ]
+    if req.format == .Text { headers.push(("X-Respond-With", "text")) }
+    if skip_cache {
+        headers.push(("X-No-Cache", "true"))
+    } else if req.max_age_s is .Some(age) {
+        headers.push(("X-Cache-Tolerance", "$age"))
+    }
+
+    let ask = std.json.object()
+    ask.push("url", provider_kit.json_value(req.url))
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        url: "https://r.jina.ai/", headers, body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    }, special)?
+    let got = provider_kit.decode<Read>(res)?
+    let page = got.data.clone()
+    if target_error(page) is .Some(code) { fail refused(res.status, "jina: target returned $code") }
+
+    let plain: Option<str> = if req.format == .Text { provider_kit.non_empty(page.text) } else { .None }
+    let found = if plain.is_some() { plain } else { provider_kit.non_empty(page.content) }
+    let .Some(text) = found else { fail refused(res.status, "jina: no content") }
+    let landed = provider_kit.non_empty(page.final_url) ?? provider_kit.non_empty(page.url) ?? req.url.clone()
+    core.Reply {
+        value: core.FetchedPage {
+            title: provider_kit.non_empty(page.title),
+            text,
+            url: req.url.clone(),
+            final_url: if landed == req.url { .None } else { .Some(landed) },
+            published_at: page.published_time.clone(),
+        },
+        usage: billed(got.meta, page.usage),
+        maybe_provider_cached: !skip_cache,
+    }
+}
+
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url: "https://r.jina.ai/", headers: [("Accept", "text/plain")], timeout_ms: 10_000,
+    }, special)?
+    let body = std.text.from_utf8_slice(res.bytes()) ?? ""
+    for line in body.lines() {
+        let .Ok(at) = try line.find(BALANCE_MARK) else { continue }
+        let left: Option<i64> = try std.num.parse_i64(line[at + BALANCE_MARK.len()..line.len()].trim())
+        let .Some(tokens) = left else { break }
+        return core.OfficialQuota { unit: .Token, remaining: std.num.max(tokens, 0).to_u64() }
+    }
+    fail provider_kit.bad_reply(res.status, "jina: no balance in the reply")
+}

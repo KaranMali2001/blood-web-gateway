@@ -1,0 +1,29 @@
+{
+ "resolvedSearchType": "",
+ "results": [
+  {
+   "title": "Widgets and tasks — Sample 3.15.3 documentation",
+   "url": "https://docs.example.com/3/library/widget-task.html",
+   "publishedDate": "2026-11-20T00:00:00.000Z",
+   "highlights": [
+    "- The `widgets.WidgetGroup` class is the newer way to start several `make_widget()` calls. With it, the example above becomes:\n\n```\nasync def main():\n    async with widgets.WidgetGroup() as group:\n        first = group.make_widget(\n            paint_after(1, 'red'))\n\n        second = group.make_widg"
+   ]
+  },
+  {
+   "title": "lib/widgets/groups.py",
+   "url": "https://code.example.org/sample/widgets/blob/main/lib/widgets/groups.py",
+   "author": "sample",
+   "highlights": [
+    "\"\"\"A made-up context manager that looks after\n\n...\n\nasync with widgets.WidgetGroup() as group:\n\n...\n\nsecond = group.make_widget(other_widget(...))\n        print(\"Both widgets are painted now.\")\n\n    The group waits for every widget before the block ends. It also closes the paint shop.\"\"\""
+   ]
+  }
+ ],
+ "searchTime": 210,
+ "costDollars": {
+  "total": 0.007,
+  "search": {
+   "neural": 0.007
+  }
+ },
+ "requestId": "r1"
+}

@@ -1,0 +1,137 @@
+namespace provider_firecrawl
+
+priv const CRAWL_URL: str = "https://api.firecrawl.dev/v2/crawl"
+priv const CRAWL_PDF_PAGES: u64 = 1
+/// One page of crawl results can be up to 10 MB.
+priv const POLL_MAX_BYTES: u64 = 16_777_216
+
+@derive(std.Json)
+priv struct MapLink { url: Option<str> }
+@derive(std.Json)
+priv struct Mapped { success: bool, links: Vec<MapLink> }
+@derive(std.Json)
+priv struct Started { success: bool, id: str }
+@derive(std.Json)
+priv struct Progress {
+    success: Option<bool>,
+    status: str,
+    completed: Option<u64>,
+    creditsUsed: Option<f64>,
+    next: Option<str>,
+    data: Option<Vec<Page>>,
+}
+
+priv fn crawl_limit(req: core.CrawlRequest) -> u32 {
+    std.num.clamp(req.max_pages, 1, 100)
+}
+
+/// A map is 1 credit. A crawled page is 1 credit, plus 1 when it is a PDF.
+pub fn estimate_crawl(op: core.Operation, req: core.CrawlRequest) -> Vec<core.Usage> {
+    match op {
+        .Map => [core.Usage { unit: .Credit, amount: 1, exact: false }],
+        .Crawl => [core.Usage { unit: .Credit, amount: 2 * crawl_limit(req).to_u64(), exact: false }],
+        _ => [],
+    }
+}
+
+pub fn map(cfg: core.ProviderConfig, req: core.CrawlRequest) -> core.Reply<Vec<str>> needs { http.Client } fails { core.ProviderError } {
+    refuse_social(req.url)?
+    let ask = std.json.object()
+    ask.push("url", provider_kit.json_value(req.url))
+    ask.push("limit", provider_kit.json_value(std.num.clamp(req.max_pages, 1, 100_000)))
+    ask.push("includeSubdomains", provider_kit.json_value(false))
+    ask.push("timeout", provider_kit.json_value(req.timeout_ms))
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        url: "https://api.firecrawl.dev/v2/map", body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    }, special)?
+    let mapped = provider_kit.decode<Mapped>(res)?
+    if !mapped.success { fail provider_kit.bad_reply(res.status, "reply says it failed") }
+    let site = provider_kit.domain(req.url)
+    let urls: Vec<str> = []
+    let dropped: u32 = 0
+    for l in mapped.links {
+        let url = l.url.clone() ?? ""
+        if !url.is_empty() && provider_kit.domain(url) == site { urls.push(url) } else { dropped = dropped.saturating_add(1) }
+    }
+    core.Reply { value: move urls, dropped }
+}
+
+pub fn start_crawl(cfg: core.ProviderConfig, req: core.CrawlRequest) -> core.Reply<core.CrawlHandle> needs { http.Client } fails { core.ProviderError } {
+    refuse_social(req.url)?
+    let scrape = std.json.object()
+    scrape.push("formats", markdown_only())
+    scrape.push("onlyMainContent", provider_kit.json_value(true))
+    scrape.push("maxAge", provider_kit.json_value(PAGE_TTL_MS))
+    scrape.push("parsers", pdf_parsers(CRAWL_PDF_PAGES))
+    let ask = std.json.object()
+    ask.push("url", provider_kit.json_value(req.url))
+    ask.push("limit", provider_kit.json_value(crawl_limit(req)))
+    ask.push("maxDiscoveryDepth", provider_kit.json_value(req.max_depth))
+    ask.push("crawlEntireDomain", provider_kit.json_value(false))
+    ask.push("allowExternalLinks", provider_kit.json_value(false))
+    ask.push("allowSubdomains", provider_kit.json_value(false))
+    ask.push("scrapeOptions", scrape.finish())
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        url: CRAWL_URL, body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    }, special)?
+    let started = provider_kit.decode<Started>(res)?
+    if !started.success || started.id.is_empty() { fail provider_kit.bad_reply(res.status, "reply has no crawl id") }
+    core.Reply { value: core.CrawlHandle { provider: .Firecrawl, provider_job_id: started.id.clone() } }
+}
+
+priv fn job_url(job_id: str) -> str fails { core.ProviderError } {
+    let b: [u8] = job_id
+    let valid = b.len > 0
+    for c in b {
+        if !std.text.is_ascii_alnum(c) && c != 45 { valid = false }
+    }
+    if !valid { fail bad_request("the crawl id is not valid") }
+    "$CRAWL_URL/$job_id"
+}
+
+/// The key is sent to the cursor, so it must point at this crawl on Firecrawl's own host.
+priv fn is_cursor(url: str, job: str) -> bool {
+    url == job || url.starts_with("$job?")
+}
+
+pub fn poll_crawl(cfg: core.ProviderConfig, job_id: str, cursor: Option<str>) -> core.Reply<core.CrawlBatch> needs { http.Client } fails { core.ProviderError } {
+    let job = job_url(job_id)?
+    let url = cursor.clone() ?? job.clone()
+    if !is_cursor(url, job) { fail bad_request("the cursor is not for this crawl") }
+    let res = provider_kit.send(cfg, provider_kit.Call { method: .Get, url, timeout_ms: 15_000, max_bytes: POLL_MAX_BYTES }, special)?
+    let p = provider_kit.decode<Progress>(res)?
+    let known = ["scraping", "completed", "failed", "cancelled"]
+    if p.success is .Some(false) || !(known.any { s => s == p.status }) {
+        fail provider_kit.bad_reply(res.status, "reply has no known crawl status")
+    }
+    if p.next is .Some(n) && !is_cursor(n, job) { fail provider_kit.bad_reply(res.status, "the next page is not for this crawl") }
+    if p.status == "failed" && (p.completed ?? 0) == 0 {
+        fail core.ProviderError { kind: .ServerError, http_status: .Some(res.status), message: "the crawl failed", may_have_billed: true }
+    }
+    let terminal = p.status != "scraping"
+    let data = p.data.clone() ?? []
+    let done = terminal && (p.next is .None || data.is_empty())
+    let pages: Vec<core.FetchedPage> = []
+    let dropped: u32 = 0
+    for d in data {
+        let page: Option<core.FetchedPage> = if d.status() >= 400 { .None } else { d.to_page(.None) }
+        match page {
+            .Some(good) => pages.push(good),
+            .None => { dropped = dropped.saturating_add(1) }
+        }
+    }
+    let next: Option<str> = if done { .None } else if p.next is .None { cursor.clone() } else { p.next.clone() }
+    core.Reply {
+        value: core.CrawlBatch { pages, done, cursor: next },
+        usage: if done { credits(p.creditsUsed) } else { [] },
+        dropped,
+    }
+}
+
+pub fn cancel_crawl(cfg: core.ProviderConfig, job_id: str) -> () needs { http.Client } fails { core.ProviderError } {
+    let sent = try provider_kit.send(cfg, provider_kit.Call { method: .Delete, url: job_url(job_id)?, timeout_ms: 15_000 }, special)
+    match sent {
+        .Ok(_) => {}
+        .Err(e) => if !(e.http_status is .Some(404 | 409)) { fail e.clone() },
+    }
+}

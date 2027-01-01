@@ -1,0 +1,29 @@
+{
+ "code": 0,
+ "msg": "success",
+ "request_id": "r4",
+ "data": {
+  "results": [
+   {
+    "url": "https://x.test/a",
+    "status": "success",
+    "resolved_mode": "standard",
+    "title": null,
+    "full_content": "# A",
+    "highlights": null,
+    "time_published": null,
+    "time_last_crawled": "2026-06-10T08:00:00Z"
+   }
+  ]
+ },
+ "meta": {
+  "usage": {
+   "total_urls": 1,
+   "successful_urls": 1,
+   "successful_by_mode": {
+    "standard_urls": 1,
+    "advanced_urls": 0
+   }
+  }
+ }
+}

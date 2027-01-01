@@ -1,0 +1,135 @@
+namespace provider_kit
+
+pub const MAX_RESPONSE_BYTES: u64 = 8_388_608
+
+pub enum Auth {
+    Bearer,
+    Header { name: str },
+    /// The key goes in the URL, so URLs of this call are never shown in errors.
+    Query { name: str },
+}
+
+pub struct Call {
+    pub method: http.Method = .Post,
+    /// `https://host/path`, with any query except the key.
+    pub url: str,
+    pub auth: Auth = .Bearer,
+    pub headers: Vec<(str, str)> = [],
+    pub body_json: Option<str> = .None,
+    pub timeout_ms: u64,
+    /// A larger reply fails as `BadReply`. Raise it only for an endpoint with documented bigger replies.
+    pub max_bytes: u64 = MAX_RESPONSE_BYTES,
+}
+
+/// Maps one provider's own error reply to a kind. `.None` means: use the default for the status.
+/// It also sees 2xx replies, because some providers report errors with HTTP 200.
+pub fn no_special_errors(_status: u16, _body: str) -> Option<core.ErrorKind> {
+    .None
+}
+
+pub fn default_kind(status: u16) -> core.ErrorKind {
+    match status {
+        400 | 404 | 422 => .BadRequest,
+        401 => .AuthInvalid,
+        402 => .QuotaExhausted,
+        403 => .Refused,
+        408 => .Timeout,
+        429 => .RateLimited,
+        x if x >= 500 => .ServerError,
+        _ => .Other,
+    }
+}
+
+/// Sends one call and returns the reply only when it is a success. Never retries.
+pub fn send(
+    cfg: core.ProviderConfig,
+    call: Call,
+    special: fn(u16, str) -> Option<core.ErrorKind>,
+) -> http.ClientResponse needs { http.Client } fails { core.ProviderError } {
+    let key = cfg.key.expose()
+    let req = build(cfg, call)?
+    let res = try { http.Client.execute(req)? } catch { e => fail transport_error(e, key) }
+    let body = std.text.from_utf8_slice(res.bytes()) ?? ""
+    let found = special(res.status, body)
+    if found is .None && res.is_ok() {
+        return res
+    }
+    let kind = found ?? default_kind(res.status)
+    fail core.ProviderError {
+        kind,
+        http_status: .Some(res.status),
+        retry_after_ms: res.retry_after_secs().map { move s => s.saturating_mul(1_000) },
+        message: clip(redact(body, key), 300),
+        may_have_billed: kind is .ServerError | .Timeout | .Other | .BadReply,
+    }
+}
+
+pub fn decode<T: std.Json>(res: http.ClientResponse) -> T fails { core.ProviderError } {
+    try { res.json<T>()? } catch { _ => fail bad_reply(res.status, "reply does not have the expected shape") }
+}
+
+pub fn bad_reply(status: u16, message: str) -> core.ProviderError {
+    core.ProviderError { kind: .BadReply, http_status: .Some(status), message: message.clone(), may_have_billed: true }
+}
+
+pub fn unsupported(what: str) -> core.ProviderError {
+    core.ProviderError { kind: .Unsupported, message: "$what is not supported" }
+}
+
+priv fn build(cfg: core.ProviderConfig, call: Call) -> http.ClientRequest fails { core.ProviderError } {
+    let key = cfg.key.expose()
+    try {
+        let url = with_base(call.url, cfg.base_url)
+        if call.auth is .Query { name } {
+            let full: str = ""
+            std.url.push_with_query(mut full, url, name, key)
+            url = full
+        }
+        let req = http.ClientRequest.new(call.method, url)
+            .with_max_response_bytes(call.max_bytes)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: std.num.min(call.timeout_ms, 5_000),
+                headers_ms: call.timeout_ms,
+                total_ms: call.timeout_ms,
+                idle_ms: call.timeout_ms,
+            })
+        match call.auth {
+            .Bearer => { req = req.with_bearer(key)? }
+            .Header { name } => { req = req.with_header(name, key)? }
+            .Query { .. } => {}
+        }
+        for h in call.headers {
+            req = req.with_header(h.0, h.1)?
+        }
+        if call.body_json is .Some(body) {
+            req = req.with_json_body(body)
+        }
+        req
+    } catch { _ => fail core.ProviderError { kind: .BadRequest, message: "request could not be built" } }
+}
+
+priv fn with_base(url: str, base: Option<str>) -> str {
+    let .Some(b) = base else { return url.clone() }
+    let rest = url.find_from("/", 8) ?? url.len()
+    "$b${url[rest..url.len()]}"
+}
+
+priv fn transport_error(e: http.ClientError, key: str) -> core.ProviderError {
+    match e {
+        .Request { kind, .. } => {
+            let (k, billed): (core.ErrorKind, bool) = match kind {
+                .Timeout { phase } => (.Timeout, !(phase is .Connect)),
+                .Connect { .. } | .Dns { .. } | .Tls { .. } => (.ConnectFailed, false),
+                .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. } => (.BadRequest, false),
+                _ => (.Other, true),
+            }
+            core.ProviderError { kind: k, message: redact("${kind}", key), may_have_billed: billed }
+        }
+        .Response { status, kind, .. } => core.ProviderError {
+            kind: .BadReply,
+            http_status: .Some(status),
+            message: redact("${kind}", key),
+            may_have_billed: true,
+        },
+    }
+}

@@ -1,0 +1,22 @@
+{
+ "base_url": "x.test",
+ "results": [
+  {
+   "url": "https://x.test/",
+   "raw_content": "# Home",
+   "favicon": "https://x.test/f.ico"
+  },
+  {
+   "url": "https://x.test/empty",
+   "raw_content": ""
+  },
+  {
+   "url": null,
+   "raw_content": "# Lost"
+  }
+ ],
+ "usage": {
+  "credits": 1
+ },
+ "request_id": "r8"
+}

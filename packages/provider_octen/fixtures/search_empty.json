@@ -1,0 +1,18 @@
+{
+ "data": {
+  "query": "sample widgets WidgetGroup documentation",
+  "results": []
+ },
+ "meta": {
+  "usage": {
+   "num_search_queries": 1,
+   "full_content_extra_count": 0
+  },
+  "latency": 120,
+  "result_type": "standard",
+  "warning": ""
+ },
+ "code": 0,
+ "msg": "success",
+ "request_id": "r3"
+}

@@ -1,0 +1,19 @@
+{
+ "search_metadata": {
+  "status": "Success"
+ },
+ "organic_results": [
+  {
+   "position": 1,
+   "title": "No link"
+  },
+  {
+   "link": "https://a.com/x",
+   "snippet": null
+  },
+  {
+   "title": null,
+   "link": "https://b.com/y"
+  }
+ ]
+}

@@ -1,0 +1,214 @@
+namespace provider_octen
+
+priv const MAX_RESULTS: u32 = 100
+priv const MAX_QUERY_CHARS: u64 = 1_000
+priv const MAX_URL_CHARS: u64 = 2_048
+priv const MAX_DOMAINS: u64 = 1_200
+priv const MAX_DOMAIN_CHARS: u64 = 60
+
+@derive(std.Json)
+priv struct Envelope { code: Option<i64>, msg: Option<str> }
+@derive(std.Json)
+priv struct Hit { title: Option<str>, url: Option<str>, highlight: Option<str>, time_published: Option<str> }
+@derive(std.Json)
+priv struct SearchData { results: Option<Vec<Hit>> }
+@derive(std.Json, Copy)
+priv struct SearchUsage { num_search_queries: Option<u64>, full_content_extra_count: Option<u64> }
+@derive(std.Json, Copy)
+priv struct SearchMeta { usage: Option<SearchUsage> }
+@derive(std.Json)
+priv struct Found { request_id: Option<str>, data: Option<SearchData>, meta: Option<SearchMeta> }
+@derive(std.Json)
+priv struct Page { url: Option<str>, status: Option<str>, error_message: Option<str>, title: Option<str>, full_content: Option<str>, time_published: Option<str> }
+@derive(std.Json)
+priv struct ExtractData { results: Option<Vec<Page>> }
+@derive(std.Json, Copy)
+priv struct Modes { standard_urls: Option<u64>, advanced_urls: Option<u64> }
+@derive(std.Json, Copy)
+priv struct ExtractUsage { successful_by_mode: Option<Modes> }
+@derive(std.Json, Copy)
+priv struct ExtractMeta { usage: Option<ExtractUsage> }
+@derive(std.Json)
+priv struct Extracted { request_id: Option<str>, data: Option<ExtractData>, meta: Option<ExtractMeta> }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(600),
+        },
+        fetch: core.OpCaps { supported: true, freshness: true, max_results: 1, max_parallel: 4, per_minute: .Some(2_000) },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [micro_usd(1_000)]
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    if std.text.char_count(req.query) > MAX_QUERY_CHARS { fail core.ProviderError { kind: .BadRequest, message: "the query is over 1000 characters" } }
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let sent = provider_kit.SentDomains { include: list_fits(include), exclude: list_fits(exclude) }
+    let not_applied: Vec<str> = []
+
+    let ask = std.json.object()
+    ask.push("query", provider_kit.json_value(req.query))
+    ask.push("count", provider_kit.json_value(std.num.clamp(req.num_results, 1, MAX_RESULTS)))
+    if sent.include && !include.is_empty() { ask.push("include_domains", provider_kit.json_value(include)) }
+    if sent.exclude && !exclude.is_empty() { ask.push("exclude_domains", provider_kit.json_value(exclude)) }
+    if req.freshness_days is .Some(d) {
+        ask.push("time_basis", provider_kit.json_value("published"))
+        ask.push("start_time", provider_kit.json_value("${provider_kit.date_days_ago(d)}T00:00:00Z"))
+    }
+    if req.language is .Some(l) {
+        if supported_language(l) is .Some(code) {
+            let codes: Vec<str> = [code]
+            ask.push("language", provider_kit.json_value(codes))
+        } else {
+            not_applied.push("language")
+        }
+    }
+    if req.country is .Some(c) {
+        if provider_kit.country_code(c) is .Some(code) {
+            let place = std.json.object()
+            place.push("type", provider_kit.json_value("approximate"))
+            place.push("country", provider_kit.json_value(std.text.ascii_upper_str(code)))
+            ask.push("user_location", place.finish())
+        } else {
+            not_applied.push("country")
+        }
+    }
+
+    let res = provider_kit.send(cfg, call("https://api.octen.ai/search", ask.finish().encode(), req.timeout_ms), special)?
+    let found = provider_kit.decode<Found>(res)?
+    let data = found.data.clone() ?? SearchData { results: .None }
+    let .Some(results) = data.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let links: Vec<provider_kit.Link> = []
+    for r in results {
+        links.push(provider_kit.Link {
+            url: r.url.clone(), title: r.title.clone(), text: r.highlight.clone(),
+            published_at: provider_kit.non_empty(r.time_published),
+        })
+    }
+    let (hits, skipped) = provider_kit.web_hits(links, .Octen)
+    let g = provider_kit.guard_domains(move hits, include, exclude, sent)
+    core.Reply {
+        value: g.hits.clone(), usage: search_usage(found.meta), request_id: provider_kit.non_empty(found.request_id),
+        post_filtered: g.post_filtered.clone(), not_applied: move not_applied, dropped: skipped + g.dropped,
+        maybe_provider_cached: true,
+    }
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [micro_usd(1_000)]
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    if std.text.char_count(req.url) > MAX_URL_CHARS { fail core.ProviderError { kind: .BadRequest, message: "the URL is over 2048 characters" } }
+    let urls: Vec<str> = [req.url.clone()]
+    let ask = std.json.object()
+    ask.push("urls", provider_kit.json_value(urls))
+    ask.push("mode", provider_kit.json_value("standard"))
+    ask.push("format", provider_kit.json_value(if req.format is .Text { "text" } else { "markdown" }))
+    ask.push("timeout", provider_kit.json_value(provider_kit.page_timeout_s(req.timeout_ms)))
+    if req.force_refresh {
+        ask.push("max_age_seconds", provider_kit.json_value(300u64))
+    } else if req.max_age_s is .Some(s) {
+        ask.push("max_age_seconds", provider_kit.json_value(std.num.clamp(s, 300, 31_536_000)))
+    }
+
+    let res = provider_kit.send(cfg, call("https://api.octen.ai/extract", ask.finish().encode(), req.timeout_ms), special)?
+    let got = provider_kit.decode<Extracted>(res)?
+    let data = got.data.clone() ?? ExtractData { results: .None }
+    let pages = data.results.clone() ?? []
+    let .Some(page) = pages.get_cloned(0) else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    if page.status == .Some("failed") {
+        let why = page.error_message.clone() ?? "no reason given"
+        fail core.ProviderError {
+            kind: extract_kind(why),
+            http_status: .Some(200),
+            message: provider_kit.clip(provider_kit.redact("octen extract: $why", cfg.key.expose()), 300),
+        }
+    }
+    let .Some(text) = provider_kit.non_empty(page.full_content) else { fail provider_kit.bad_reply(res.status, "empty page") }
+    let final_url = provider_kit.non_empty(page.url)
+    if final_url == .Some(req.url.clone()) { final_url = .None }
+    core.Reply {
+        value: core.FetchedPage {
+            title: provider_kit.non_empty(page.title), text, url: req.url.clone(), final_url,
+            published_at: provider_kit.non_empty(page.time_published),
+        },
+        usage: extract_usage(got.meta),
+        request_id: provider_kit.non_empty(got.request_id),
+        maybe_provider_cached: true,
+    }
+}
+
+priv fn call(url: str, body: str, timeout_ms: u64) -> provider_kit.Call {
+    provider_kit.Call { url: url.clone(), body_json: .Some(body.clone()), timeout_ms }
+}
+
+priv fn list_fits(list: Vec<str>) -> bool {
+    list.len() <= MAX_DOMAINS && !(list.any { d => d.len() > MAX_DOMAIN_CHARS })
+}
+
+priv fn supported_language(text: str) -> Option<str> {
+    let .Some(code) = provider_kit.base_language(text) else { return .None }
+    match code {
+        "ar" | "de" | "en" | "es" | "fr" | "hi" | "id" | "it" | "ja" | "ko" | "nl" | "pl" | "pt" | "ru" | "th" | "tr" | "vi" | "zh" => .Some(code.clone()),
+        _ => .None,
+    }
+}
+
+priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    let reply = std.json.decode<Envelope>(body) ?? Envelope { code: .None, msg: .None }
+    let msg = reply.msg.clone() ?? ""
+    let no_money = msg.starts_with("Insufficient balance") || msg.starts_with("Payment method required") || msg.starts_with("Top-up required")
+    if status == 403 {
+        return if no_money { .Some(.QuotaExhausted) } else { .None }
+    }
+    if status < 200 || status > 299 { return .None }
+    let code = reply.code ?? 0
+    if code == 0 { return .None }
+    while code >= 1_000 { code = code / 10 }
+    .Some(match code {
+        400 => .BadRequest,
+        401 => .AuthInvalid,
+        403 => if no_money { .QuotaExhausted } else { .Refused },
+        429 => .RateLimited,
+        x if x >= 500 && x <= 599 => .ServerError,
+        _ => .Other,
+    })
+}
+
+priv fn extract_kind(why: str) -> core.ErrorKind {
+    match why {
+        w if w.starts_with("Extraction timed out") => .Timeout,
+        w if w.starts_with("Blocked by target anti-bot protection") || w.starts_with("Target rate limited") => .Refused,
+        w if w.starts_with("Target returned HTTP 401") || w.starts_with("Target returned HTTP 403") => .Refused,
+        w if w.starts_with("Target returned HTTP") || w.starts_with("Invalid URL format") || w.starts_with("Content type not supported") => .BadRequest,
+        _ => .Other,
+    }
+}
+
+priv fn micro_usd(amount: u64) -> core.Usage {
+    core.Usage { unit: .MicroUsd, amount, exact: false }
+}
+
+priv fn search_usage(meta: Option<SearchMeta>) -> Vec<core.Usage> {
+    let .Some(m) = meta else { return [] }
+    let .Some(u) = m.usage else { return [] }
+    let .Some(queries) = u.num_search_queries else { return [] }
+    [micro_usd(queries.saturating_mul(1_000).saturating_add((u.full_content_extra_count ?? 0).saturating_mul(500)))]
+}
+
+priv fn extract_usage(meta: Option<ExtractMeta>) -> Vec<core.Usage> {
+    let .Some(m) = meta else { return [] }
+    let .Some(u) = m.usage else { return [] }
+    let .Some(modes) = u.successful_by_mode else { return [] }
+    if modes.standard_urls is .None && modes.advanced_urls is .None { return [] }
+    [micro_usd((modes.standard_urls ?? 0).saturating_mul(1_000).saturating_add((modes.advanced_urls ?? 0).saturating_mul(2_500)))]
+}

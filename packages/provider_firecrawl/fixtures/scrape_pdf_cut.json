@@ -1,0 +1,15 @@
+{
+ "success": true,
+ "data": {
+  "markdown": "PDF text",
+  "metadata": {
+   "title": "Paper",
+   "sourceURL": "https://a.com/x",
+   "statusCode": 200,
+   "contentType": "application/pdf",
+   "numPages": 10,
+   "totalPages": 42,
+   "creditsUsed": 10
+  }
+ }
+}

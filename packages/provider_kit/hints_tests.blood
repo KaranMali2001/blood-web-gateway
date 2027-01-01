@@ -1,0 +1,54 @@
+namespace provider_kit
+
+test "the base language is cleaned or refused" {
+    assert base_language("PT-br") == .Some("pt")
+    for bad in ["", "i", "ind", "1n", "é", "-", "-en"] {
+        assert base_language(bad) == .None
+    }
+}
+
+test "max age rounds down to hours and is capped" {
+    assert max_age_hours(.None, false) == .None
+    assert max_age_hours(.Some(3_599), false) == .Some(0)
+    assert max_age_hours(.Some(7_300), false) == .Some(2)
+    assert max_age_hours(.Some(std.u64.MAX), false) == .Some(720)
+    assert max_age_hours(.Some(7_300), true) == .Some(0)
+}
+
+test "the page timeout stays inside 1 to 60 seconds" {
+    assert page_timeout_s(0) == 1
+    assert page_timeout_s(15_000) == 13
+    assert page_timeout_s(std.u64.MAX) == 60
+}
+
+test "blank text counts as missing" {
+    assert non_empty(.None) == .None
+    assert non_empty(.Some(" \n")) == .None
+    assert non_empty(.Some("a")) == .Some("a")
+}
+
+priv fn guard_hits() -> Vec<core.SearchHit> {
+    let out: Vec<core.SearchHit> = []
+    for url in ["https://docs.a.com/1", "https://b.com/1", "https://a.com/2"] {
+        out.push(core.SearchHit { title: "t", url: url.clone(), snippet: "", rank: 1, provider: .Exa })
+    }
+    out
+}
+
+test "the domain guard filters, counts and reports each list" {
+    let g = guard_domains(guard_hits(), ["a.com"], ["docs.a.com"], SentDomains { include: true, exclude: true })
+    assert g.hits.len() == 1 && g.hits[0].rank == 1 && g.dropped == 2
+    assert g.post_filtered == ["include_domains", "exclude_domains"]
+}
+
+test "a list that removes nothing is reported only when it was not sent" {
+    assert guard_domains(guard_hits(), [], ["z.com"], SentDomains { include: true, exclude: true }).post_filtered.is_empty()
+    assert guard_domains(guard_hits(), [], ["z.com"], SentDomains { include: false, exclude: false }).post_filtered == ["exclude_domains"]
+}
+
+test "an exclude written with outer dots or a port removes the hit" {
+    for entry in [".b.com", "b.com.", "b.com:443"] {
+        let g = guard_domains(guard_hits(), [], clean_domains([entry.clone()])?, SentDomains { include: true, exclude: true })
+        assert g.dropped == 1 && !(g.hits.any { h => h.url == "https://b.com/1" })
+    }
+}

@@ -1,0 +1,13 @@
+{
+ "success": true,
+ "data": {
+  "web": [
+   {
+    "title": "No URL"
+   },
+   {
+    "url": "https://a.com/x"
+   }
+  ]
+ }
+}

@@ -1,0 +1,32 @@
+{
+ "search_metadata": {
+  "id": "0a1b2c3d",
+  "status": "Success",
+  "json_endpoint": "https://serpapi.com/searches/x/0a1b2c3d.json"
+ },
+ "search_information": {
+  "organic_results_state": "Results for exact spelling"
+ },
+ "organic_results": [
+  {
+   "position": 1,
+   "title": "Tea - Example Encyclopedia",
+   "link": "https://en.example.net/wiki/Tea",
+   "redirect_link": "https://www.google.com/url?q=x",
+   "snippet": "Tea is a drink...",
+   "date": "5 days ago"
+  },
+  {
+   "position": 2,
+   "title": "Tea shop",
+   "link": "https://shop.example.com/tea",
+   "snippet": "Buy tea"
+  },
+  {
+   "position": 3,
+   "title": "Tea guide",
+   "link": "https://www.example.org/guide",
+   "snippet": "How to brew"
+  }
+ ]
+}

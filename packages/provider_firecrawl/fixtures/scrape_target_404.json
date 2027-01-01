@@ -1,0 +1,12 @@
+{
+ "success": true,
+ "data": {
+  "markdown": "# Not found",
+  "metadata": {
+   "title": "404",
+   "sourceURL": "https://a.com/x",
+   "statusCode": 404,
+   "creditsUsed": 1
+  }
+ }
+}

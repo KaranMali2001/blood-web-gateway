@@ -1,0 +1,24 @@
+{
+ "general": {
+  "search_engine": "google",
+  "query": "bread",
+  "language": "en"
+ },
+ "organic": [
+  {
+   "link": "https://www.example.com/",
+   "title": "Bread House",
+   "description": "See what we bake...",
+   "display_link": "https://www.example.com",
+   "rank": 1,
+   "global_rank": 1
+  },
+  {
+   "link": "https://en.example.org/wiki/Bread",
+   "title": "Bread - Example Encyclopedia",
+   "description": "Bread is a food",
+   "rank": 2,
+   "global_rank": 2
+  }
+ ]
+}

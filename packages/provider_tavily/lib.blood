@@ -1,0 +1,235 @@
+namespace provider_tavily
+
+priv const MAX_RESULTS: u32 = 20
+priv const MAX_INCLUDE: u64 = 300
+priv const MAX_EXCLUDE: u64 = 150
+priv const MAX_SITE_BYTES: u64 = 16_777_216
+
+@derive(std.Json, Copy)
+priv struct Spent { credits: Option<f64> }
+@derive(std.Json)
+priv struct Hit { title: Option<str>, url: Option<str>, content: Option<str>, published_date: Option<str> }
+@derive(std.Json)
+priv struct Found { request_id: Option<str>, results: Option<Vec<Hit>>, usage: Option<Spent> }
+@derive(std.Json)
+priv struct Page { url: Option<str>, title: Option<str>, raw_content: Option<str>, published_date: Option<str> }
+@derive(std.Json)
+priv struct Failed { error: Option<str> }
+@derive(std.Json)
+priv struct Pages { request_id: Option<str>, results: Option<Vec<Page>>, failed_results: Option<Vec<Failed>>, usage: Option<Spent> }
+@derive(std.Json)
+priv struct Mapped { request_id: Option<str>, results: Option<Vec<str>>, usage: Option<Spent> }
+@derive(std.Json, Copy)
+priv struct KeyQuota { usage: Option<u64>, limit: Option<u64> }
+@derive(std.Json, Copy)
+priv struct AccountQuota { plan_usage: Option<u64>, plan_limit: Option<u64> }
+@derive(std.Json)
+priv struct Quota { key: Option<KeyQuota>, account: Option<AccountQuota> }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(100),
+        },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(100) },
+        map: core.OpCaps { supported: true, max_results: 500, max_parallel: 2, per_minute: .Some(100) },
+        crawl: core.OpCaps { supported: true, max_results: 100, max_parallel: 2, per_minute: .Some(100) },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [credits(1, false)]
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let sent = provider_kit.SentDomains { include: include.len() <= MAX_INCLUDE, exclude: exclude.len() <= MAX_EXCLUDE }
+    let not_applied: Vec<str> = []
+
+    let ask = std.json.object()
+    ask.push("query", provider_kit.json_value(req.query))
+    ask.push("search_depth", provider_kit.json_value("basic"))
+    ask.push("max_results", provider_kit.json_value(std.num.clamp(req.num_results, 1, MAX_RESULTS)))
+    ask.push("include_usage", provider_kit.json_value(true))
+    ask.push("include_published_date", provider_kit.json_value(true))
+    if sent.include && !include.is_empty() { ask.push("include_domains", provider_kit.json_value(include)) }
+    if sent.exclude && !exclude.is_empty() { ask.push("exclude_domains", provider_kit.json_value(exclude)) }
+    if req.freshness_days is .Some(d) {
+        ask.push("start_date", provider_kit.json_value(provider_kit.date_days_ago(d)))
+        ask.push("filter_by_published_date", provider_kit.json_value(true))
+    }
+    if req.country is .Some(c) {
+        if country_name(provider_kit.country_code(c) ?? "") is .Some(name) {
+            ask.push("country", provider_kit.json_value(name))
+        } else {
+            not_applied.push("country")
+        }
+    }
+    if req.language is .Some(l) {
+        if provider_kit.base_language(l) is .Some(code) {
+            ask.push("language", provider_kit.json_value(if code == "zh" { "zh-cn" } else { code.clone() }))
+        } else {
+            not_applied.push("language")
+        }
+    }
+    let max_age = provider_kit.max_age_hours(req.max_age_s, req.force_refresh)
+    if max_age is .Some(h) { ask.push("max_age_hours", provider_kit.json_value(h)) }
+
+    let res = provider_kit.send(cfg, call("https://api.tavily.com/search", ask.finish().encode(), req.timeout_ms), special)?
+    let found = provider_kit.decode<Found>(res)?
+    let .Some(results) = found.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let links: Vec<provider_kit.Link> = []
+    for r in results {
+        links.push(provider_kit.Link {
+            url: r.url.clone(), title: r.title.clone(), text: r.content.clone(),
+            published_at: provider_kit.non_empty(r.published_date),
+        })
+    }
+    let (hits, skipped) = provider_kit.web_hits(links, .Tavily)
+    let g = provider_kit.guard_domains(move hits, include, exclude, sent)
+    core.Reply {
+        value: g.hits.clone(), usage: spent(found.usage), request_id: provider_kit.non_empty(found.request_id),
+        post_filtered: g.post_filtered.clone(), not_applied: move not_applied, dropped: skipped + g.dropped,
+        maybe_provider_cached: max_age != .Some(0),
+    }
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [credits(1, false)]
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    let urls: Vec<str> = [req.url.clone()]
+    let ask = std.json.object()
+    ask.push("urls", provider_kit.json_value(urls))
+    ask.push("extract_depth", provider_kit.json_value("basic"))
+    ask.push("format", provider_kit.json_value(if req.format is .Text { "text" } else { "markdown" }))
+    ask.push("include_usage", provider_kit.json_value(true))
+    ask.push("include_published_date", provider_kit.json_value(true))
+    ask.push("timeout", provider_kit.json_value(provider_kit.page_timeout_s(req.timeout_ms)))
+
+    let res = provider_kit.send(cfg, call("https://api.tavily.com/extract", ask.finish().encode(), req.timeout_ms), special)?
+    let got = provider_kit.decode<Pages>(res)?
+    let pages = got.results.clone() ?? []
+    let .Some(page) = pages.get_cloned(0) else {
+        let failures = got.failed_results.clone() ?? []
+        let .Some(failed) = failures.get_cloned(0) else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+        let why = failed.error.clone() ?? "no reason given"
+        fail core.ProviderError {
+            kind: .Other,
+            http_status: .Some(200),
+            message: provider_kit.clip(provider_kit.redact("tavily extract: $why", cfg.key.expose()), 300),
+        }
+    }
+    let .Some(text) = provider_kit.non_empty(page.raw_content) else { fail provider_kit.bad_reply(res.status, "empty page") }
+    let final_url = provider_kit.non_empty(page.url)
+    if final_url == .Some(req.url.clone()) { final_url = .None }
+    core.Reply {
+        value: core.FetchedPage {
+            title: provider_kit.non_empty(page.title), text, url: req.url.clone(), final_url,
+            published_at: provider_kit.non_empty(page.published_date),
+        },
+        usage: spent(got.usage),
+        request_id: provider_kit.non_empty(got.request_id),
+        maybe_provider_cached: true,
+    }
+}
+
+pub fn estimate_crawl(op: core.Operation, req: core.CrawlRequest) -> Vec<core.Usage> {
+    let pages = std.num.max(req.max_pages, 1).to_u64()
+    let map_cost = (pages + 9) / 10
+    match op {
+        .Map => [credits(map_cost, false)],
+        .Crawl => [credits(map_cost + (pages + 4) / 5, false)],
+        .Search | .Fetch => [],
+    }
+}
+
+pub fn map(cfg: core.ProviderConfig, req: core.CrawlRequest) -> core.Reply<Vec<str>> needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, site_call("https://api.tavily.com/map", req, false), special)?
+    let got = provider_kit.decode<Mapped>(res)?
+    let .Some(urls) = got.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    core.Reply { value: urls.clone(), usage: spent(got.usage), request_id: provider_kit.non_empty(got.request_id), maybe_provider_cached: true }
+}
+
+pub fn crawl_once(cfg: core.ProviderConfig, req: core.CrawlRequest) -> core.Reply<core.CrawlBatch> needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, site_call("https://api.tavily.com/crawl", req, true), special)?
+    let got = provider_kit.decode<Pages>(res)?
+    let .Some(results) = got.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let pages: Vec<core.FetchedPage> = []
+    let dropped: u32 = 0
+    for r in results {
+        let url = provider_kit.non_empty(r.url) ?? ""
+        let text = provider_kit.non_empty(r.raw_content) ?? ""
+        if url.is_empty() || text.is_empty() {
+            dropped += 1
+            continue
+        }
+        pages.push(core.FetchedPage { url, text })
+    }
+    core.Reply {
+        value: core.CrawlBatch { pages, done: true }, usage: spent(got.usage), request_id: provider_kit.non_empty(got.request_id),
+        dropped, maybe_provider_cached: true,
+    }
+}
+
+/// Plan credits only: pay-as-you-go stays off, so its credits never count as remaining.
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, provider_kit.Call { method: .Get, url: "https://api.tavily.com/usage", timeout_ms: 15_000 }, special)?
+    let got = provider_kit.decode<Quota>(res)?
+    let account = got.account.clone() ?? AccountQuota { plan_usage: .None, plan_limit: .None }
+    let .Some(limit) = account.plan_limit else { fail provider_kit.bad_reply(res.status, "reply has no plan limit") }
+    let .Some(used) = account.plan_usage else { fail provider_kit.bad_reply(res.status, "reply has no plan usage") }
+    let left = limit.saturating_sub(used)
+    if got.key is .Some(k) {
+        if k.limit is .Some(cap) { left = std.num.min(left, cap.saturating_sub(k.usage ?? 0)) }
+    }
+    core.OfficialQuota { unit: .Credit, remaining: left, used: .Some(used) }
+}
+
+priv fn call(url: str, body: str, timeout_ms: u64) -> provider_kit.Call {
+    provider_kit.Call { url: url.clone(), body_json: .Some(body.clone()), timeout_ms }
+}
+
+priv fn site_call(url: str, req: core.CrawlRequest, with_pages: bool) -> provider_kit.Call {
+    let timeout_s = std.num.clamp(req.timeout_ms / 1_000, 10, 150)
+    let ask = std.json.object()
+    ask.push("url", provider_kit.json_value(req.url))
+    ask.push("max_depth", provider_kit.json_value(std.num.clamp(req.max_depth, 1, 5)))
+    ask.push("max_breadth", provider_kit.json_value(std.num.clamp(req.max_pages, 1, 500)))
+    ask.push("limit", provider_kit.json_value(std.num.max(req.max_pages, 1)))
+    ask.push("allow_external", provider_kit.json_value(false))
+    ask.push("include_usage", provider_kit.json_value(true))
+    ask.push("timeout", provider_kit.json_value(timeout_s))
+    if with_pages {
+        ask.push("extract_depth", provider_kit.json_value("basic"))
+        ask.push("format", provider_kit.json_value("markdown"))
+    }
+    provider_kit.Call {
+        url: url.clone(), body_json: .Some(ask.finish().encode()), timeout_ms: (timeout_s + 5) * 1_000, max_bytes: MAX_SITE_BYTES,
+    }
+}
+
+priv fn special(status: u16, _body: str) -> Option<core.ErrorKind> {
+    match status {
+        432 | 433 => .Some(.QuotaExhausted),
+        434 => .Some(.Refused),
+        _ => .None,
+    }
+}
+
+priv fn credits(amount: u64, exact: bool) -> core.Usage {
+    core.Usage { unit: .Credit, amount, exact }
+}
+
+/// Tavily reports 0 until enough pages add up to one credit, so 0 means unknown, not free.
+priv fn spent(usage: Option<Spent>) -> Vec<core.Usage> {
+    let .Some(u) = usage else { return [] }
+    let n = u.credits ?? 0.0
+    if !(n > 0.0) || n > 1_000_000.0 { return [] }
+    [credits(n.ceil().to_u64(), true)]
+}

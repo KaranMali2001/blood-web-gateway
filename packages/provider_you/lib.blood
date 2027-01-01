@@ -1,0 +1,208 @@
+namespace provider_you
+
+const COUNTRIES: str = "AR AU AT BE BR CA CL DK FI FR DE HK IN ID IT JP KR MY MX NL NZ NO CN PL PT PH RU SA ZA ES SE CH TW TR GB US"
+const LANGUAGES: str = "AR EU BN BG CA ZH-HANS ZH-HANT HR CS DA NL EN EN-GB ET FI FR GL DE EL GU HE HI HU IS IT JA KN KO LV LT MS ML MR NB PL PT-BR PT-PT PA RO RU SR SK SL ES SV TA TE TH TR UK VI"
+const MAX_RESULTS: u32 = 100
+const POST_FILTER_RESULTS: u32 = 50
+const MAX_INCLUDE: u64 = 500
+const MAX_EXCLUDE: u64 = 5_000
+const SEARCH_MICRO_USD: u64 = 5_000
+const FETCH_MICRO_USD: u64 = 900
+const MAX_BALANCE_CENTS: f64 = 1_000_000_000_000.0
+
+@derive(std.Json)
+priv struct Found { results: Sections, metadata: Option<SearchMeta> }
+@derive(std.Json)
+priv struct Sections { web: Option<Vec<Item>> }
+@derive(std.Json)
+priv struct SearchMeta { search_uuid: Option<str> }
+@derive(std.Json)
+priv struct Item {
+    title: Option<str>, url: Option<str>, description: Option<str>, page_age: Option<str>,
+    snippets: Option<Vec<str>>, contents: Option<Highlights>,
+}
+@derive(std.Json)
+priv struct Highlights { highlights: Option<Vec<str>> }
+
+@derive(std.Json)
+priv struct Extracted { url: Option<str>, title: Option<str>, contents: Option<PageContents> }
+@derive(std.Json)
+priv struct PageContents { full_page: Option<FullPage> }
+@derive(std.Json)
+priv struct FullPage { markdown: Option<str> }
+
+@derive(std.Json)
+priv struct Cost { estimated_cost_usd: str }
+
+@derive(std.Json, Copy)
+priv struct Account { data: AccountData }
+@derive(std.Json, Copy)
+priv struct AccountData { attributes: AccountBalance }
+@derive(std.Json, Copy)
+priv struct AccountBalance { balance: f64 }
+
+@derive(std.Json)
+priv struct Failure { error: FailureInfo }
+@derive(std.Json)
+priv struct FailureInfo { code: str }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(600),
+        },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4 },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .MicroUsd, amount: SEARCH_MICRO_USD, exact: false }]
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .MicroUsd, amount: FETCH_MICRO_USD, exact: false }]
+}
+
+priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    match status {
+        429 if body.contains("spend_cap_exceeded") => .Some(.QuotaExhausted),
+        502 => {
+            let .Ok(failure) = try std.json.decode<Failure>(body) else { return .None }
+            match failure.error.code {
+                "site_blocked" | "site_unreachable" | "unsupported_content" => .Some(.Refused),
+                _ => .None,
+            }
+        }
+        504 => .Some(.Timeout),
+        _ => .None,
+    }
+}
+
+priv fn send(cfg: core.ProviderConfig, call: provider_kit.Call) -> http.ClientResponse needs { http.Client } fails { core.ProviderError } {
+    let sent = try provider_kit.send(cfg, call, special)
+    match move sent {
+        .Ok(r) => r,
+        .Err(e) => {
+            let failed = e.clone()
+            if failed.kind == .RateLimited && failed.retry_after_ms.is_none() { failed.retry_after_ms = .Some(1_000) }
+            if failed.kind == .Refused && failed.http_status == .Some(502) { failed.may_have_billed = true }
+            fail failed
+        }
+    }
+}
+
+/// What You.com says the call cost. Empty when it does not say.
+priv fn billed(res: http.ClientResponse) -> Vec<core.Usage> {
+    let .Some(text) = res.header("X-YDC-Usage") else { return [] }
+    let .Ok(cost) = try std.json.decode<Cost>(text) else { return [] }
+    let .Ok(usd) = try std.num.parse_f64(cost.estimated_cost_usd) else { return [] }
+    if !(usd >= 0.0 && usd <= 1_000_000.0) { return [] }
+    [core.Usage { unit: .MicroUsd, amount: provider_kit.micro_usd(usd), exact: true }]
+}
+
+priv fn joined(parts: Option<Vec<str>>) -> Option<str> {
+    provider_kit.non_empty(.Some(std.text.join(parts.clone() ?? [], " ")))
+}
+
+priv fn item_text(item: Item) -> Option<str> {
+    let highlights: Option<str> = if item.contents is .Some(c) { joined(c.highlights) } else { .None }
+    if highlights.is_some() { return highlights }
+    let snippets = joined(item.snippets)
+    if snippets.is_some() { snippets } else { item.description.clone() }
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let send_include = !include.is_empty() && include.len() <= MAX_INCLUDE
+    let send_exclude = !exclude.is_empty() && exclude.len() <= MAX_EXCLUDE && !send_include
+    let filtering = (!include.is_empty() && !send_include) || (!exclude.is_empty() && !send_exclude)
+
+    let wanted = std.num.max(req.num_results, 1)
+    let count = std.num.min(wanted, MAX_RESULTS)
+    if filtering { count = std.num.max(count, POST_FILTER_RESULTS) }
+    let not_applied: Vec<str> = []
+
+    let ask = std.json.object()
+    ask.push("query", provider_kit.json_value(req.query))
+    ask.push("count", provider_kit.json_value(count))
+    if req.freshness_days is .Some(d) {
+        let start = provider_kit.date_days_ago(std.num.max(d, 1))
+        ask.push("freshness", provider_kit.json_value("${start}to${provider_kit.date_days_ago(0)}"))
+    }
+    if req.country is .Some(c) {
+        let code = std.text.ascii_upper_str(provider_kit.country_code(c) ?? "")
+        if COUNTRIES.split(" ").contains(code) { ask.push("country", provider_kit.json_value(code)) } else { not_applied.push("country") }
+    }
+    if req.language is .Some(l) {
+        let code = std.text.ascii_upper_str(provider_kit.language_code(l) ?? "")
+        if LANGUAGES.split(" ").contains(code) { ask.push("language", provider_kit.json_value(code)) } else { not_applied.push("language") }
+    }
+    if send_include { ask.push("include_domains", provider_kit.json_value(include)) }
+    if send_exclude { ask.push("exclude_domains", provider_kit.json_value(exclude)) }
+
+    let res = send(cfg, provider_kit.Call {
+        url: "https://ydc-index.io/v1/search", auth: .Header { name: "X-API-Key" },
+        body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    })?
+    let found = provider_kit.decode<Found>(res)?
+
+    let links: Vec<provider_kit.Link> = []
+    if found.results.web is .Some(items) {
+        for item in items {
+            links.push(provider_kit.Link {
+                url: item.url.clone(), title: item.title.clone(), text: item_text(item), published_at: item.page_age.clone(),
+            })
+        }
+    }
+    let (hits, dropped) = provider_kit.web_hits(links, .You)
+    let guarded = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: send_include, exclude: send_exclude })
+    let request_id: Option<str> = if found.metadata is .Some(m) { m.search_uuid.clone() } else { .None }
+    core.Reply {
+        value: provider_kit.top_hits(guarded.hits.clone(), wanted), usage: billed(res), request_id,
+        post_filtered: guarded.post_filtered.clone(), not_applied, dropped: dropped + guarded.dropped,
+        maybe_provider_cached: req.force_refresh || req.max_age_s.is_some(),
+    }
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    let want_fresh = req.force_refresh || req.max_age_s.is_some()
+
+    let formats: Vec<str> = ["markdown"]
+    let full_page = std.json.object()
+    full_page.push("extraction_formats", provider_kit.json_value(formats))
+    let ask = std.json.object()
+    ask.push("url", provider_kit.json_value(req.url))
+    ask.push("full_page", full_page.finish())
+    if want_fresh { ask.push("extraction_source", provider_kit.json_value("fetch")) }
+    ask.push("parse_effort", provider_kit.json_value("lite"))
+    ask.push("timeout", provider_kit.json_value(std.num.clamp(req.timeout_ms / 1_000, 2, 100)))
+
+    let res = send(cfg, provider_kit.Call {
+        url: "https://ydc-index.io/v1/extract", auth: .Header { name: "X-API-Key" },
+        body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
+    })?
+    let got = provider_kit.decode<Extracted>(res)?
+    let markdown: Option<str> = if got.contents is .Some(c) && c.full_page is .Some(page) { provider_kit.non_empty(page.markdown) } else { .None }
+    let .Some(text) = markdown else {
+        fail core.ProviderError { kind: .Refused, http_status: .Some(res.status), message: "you: no content", may_have_billed: true }
+    }
+    core.Reply {
+        value: core.FetchedPage { title: provider_kit.non_empty(got.title), text, url: req.url.clone(), final_url: provider_kit.non_empty(got.url).filter { u => u != req.url } },
+        usage: billed(res),
+        not_applied: if req.format == .Text { ["format"] } else { [] },
+        maybe_provider_cached: !want_fresh,
+    }
+}
+
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = send(cfg, provider_kit.Call {
+        method: .Get, url: "https://api.you.com/v1/billing/account_balance", auth: .Header { name: "X-API-Key" }, timeout_ms: 10_000,
+    })?
+    let cents = provider_kit.decode<Account>(res)?.data.attributes.balance
+    let remaining = if cents > 0.0 { (std.num.min(cents, MAX_BALANCE_CENTS) * 10_000.0).to_u64() } else { 0 }
+    core.OfficialQuota { unit: .MicroUsd, remaining }
+}

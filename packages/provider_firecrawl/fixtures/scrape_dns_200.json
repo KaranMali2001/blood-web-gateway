@@ -1,0 +1,5 @@
+{
+ "success": false,
+ "code": "SCRAPE_DNS_RESOLUTION_ERROR",
+ "error": "DNS resolution failed for the hostname"
+}

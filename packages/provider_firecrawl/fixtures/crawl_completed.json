@@ -1,0 +1,30 @@
+{
+ "success": true,
+ "status": "completed",
+ "total": 3,
+ "completed": 3,
+ "creditsUsed": 3,
+ "expiresAt": "2027-01-02T10:00:00.000Z",
+ "data": [
+  {
+   "markdown": "# B",
+   "metadata": {
+    "title": "B",
+    "sourceURL": "https://a.com/docs/b",
+    "url": "https://a.com/docs/b",
+    "statusCode": 200,
+    "contentType": "text/html"
+   }
+  },
+  {
+   "markdown": "",
+   "metadata": {
+    "sourceURL": "https://a.com/e"
+   }
+  },
+  {
+   "markdown": "# no url",
+   "metadata": {}
+  }
+ ]
+}

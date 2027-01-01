@@ -1,0 +1,14 @@
+{
+ "success": true,
+ "data": {
+  "markdown": "# Title\ntext",
+  "metadata": {
+   "title": "Title",
+   "sourceURL": "https://a.com/x",
+   "url": "https://a.com/x/",
+   "statusCode": 200,
+   "contentType": "text/html",
+   "creditsUsed": 1
+  }
+ }
+}

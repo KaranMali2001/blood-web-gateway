@@ -1,0 +1,25 @@
+{
+ "results": [
+  {
+   "title": "Sayings to Test",
+   "url": "https://sayings.example.com/js/",
+   "author": "Ada Example",
+   "text": "Sayings to Test\n\n# Sayings to Test \n\n“A lamp that is never lit still knows the shape of the room around it.” by Ada Example\n\n“We paint the door twice, Robin, once for the rain and once for the guests.” by B.C. Sample\n\n“There are only three ways to fold a map. The first is wrong, the second is slow, "
+  }
+ ],
+ "statuses": [
+  {
+   "status": "success",
+   "source": "cached",
+   "id": "https://sayings.example.com/js/"
+  }
+ ],
+ "costDollars": {
+  "total": 0.001,
+  "contents": {
+   "text": 0.001
+  }
+ },
+ "searchTime": 5.25,
+ "requestId": "r2"
+}

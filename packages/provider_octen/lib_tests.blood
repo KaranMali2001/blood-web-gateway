@@ -1,0 +1,351 @@
+namespace provider_octen
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_slice(std.sys.Fs.read("packages/provider_octen/fixtures/$name") ?? []) ?? ""
+}
+
+priv fn hints(c: str, l: str) -> core.SearchRequest {
+    core.SearchRequest { query: "q", country: .Some(c.clone()), language: .Some(l.clone()) }
+}
+
+priv fn page() -> core.FetchRequest {
+    core.FetchRequest { url: "https://x.test/a" }
+}
+
+priv fn search_reply(body: str, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } {
+        search(provider_kit.test_config(), req)?
+    }
+}
+
+priv fn search_error(move r: http.StubReply, req: core.SearchRequest) -> core.ProviderError {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(move r)) } {
+        provider_kit.error_of(try search(provider_kit.test_config(), req))
+    }
+}
+
+priv fn search_call(req: core.SearchRequest) -> http.ClientRequest {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(500, ""))) } {
+        let _ = try search(provider_kit.test_config(), req)
+        http.ClientStubCtrl.requests()[0].clone()
+    }
+}
+
+priv fn fetch_reply(body: str, req: core.FetchRequest) -> core.Reply<core.FetchedPage> fails { core.ProviderError } {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } { fetch(provider_kit.test_config(), req)? }
+}
+
+priv fn fetch_error(move r: http.StubReply, req: core.FetchRequest) -> core.ProviderError {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } { provider_kit.error_of(try fetch(provider_kit.test_config(), req)) }
+}
+
+priv fn fetch_call(req: core.FetchRequest) -> http.ClientRequest {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(500, ""))) } {
+        let _ = try fetch(provider_kit.test_config(), req)
+        http.ClientStubCtrl.requests()[0].clone()
+    }
+}
+
+priv fn sent(r: http.ClientRequest) -> str {
+    if r.body is .Json { data } { data.clone() } else { "" }
+}
+
+test "octen: every shared error case maps for search" {
+    for c in provider_kit.error_cases() {
+        assert provider_kit.error_problem(c, search_error(c.reply.clone(), core.SearchRequest { query: "q" })) == .None
+    }
+}
+
+test "octen: every shared error case maps for fetch" {
+    for c in provider_kit.error_cases() {
+        assert provider_kit.error_problem(c, fetch_error(c.reply.clone(), page())) == .None
+    }
+}
+
+test "octen: 429 with retry-after sets retry_after_ms" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "7")?
+    let e = search_error(.Ok { status: 429, headers: move headers, body: std.bytes.of_str("{}") }, core.SearchRequest { query: "q" })
+    assert e.kind == .RateLimited && e.retry_after_ms == .Some(7_000)
+}
+
+test "octen: search sends the exact body" {
+    let req = core.SearchRequest {
+        query: "q", freshness_days: .Some(7), country: .Some("in"), language: .Some("EN-us"),
+        include_domains: ["www.A.com"], exclude_domains: ["b.com"], max_age_s: .Some(7_199),
+    }
+    let call = search_call(req)
+    assert call.url == "https://api.octen.ai/search"
+    assert call.headers.get("authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
+    assert sent(call) == "{\"query\":\"q\",\"count\":10,\"include_domains\":[\"a.com\"],\"exclude_domains\":[\"b.com\"],\"time_basis\":\"published\",\"start_time\":\"2026-12-25T00:00:00Z\",\"language\":[\"en\"],\"user_location\":{\"type\":\"approximate\",\"country\":\"IN\"}}"
+}
+
+test "octen: search sends only required fields by default" {
+    assert sent(search_call(core.SearchRequest { query: "q", num_results: 0 })) == "{\"query\":\"q\",\"count\":1}"
+    assert sent(search_call(core.SearchRequest { query: "q", num_results: 9_999 })).contains("\"count\":100}")
+}
+
+test "octen: freshness sends the cutoff date" {
+    let body = sent(search_call(core.SearchRequest { query: "q", freshness_days: .Some(7) }))
+    assert body.contains("\"time_basis\":\"published\",\"start_time\":\"2026-12-25T00:00:00Z\"")
+}
+
+test "octen: search maps the saved reply" {
+    provide { std.sys.SystemFs } {
+        let r = search_reply(fixture("search.json"), core.SearchRequest { query: "q" })?
+        assert r.value.len() == 2 && r.dropped == 0
+        let first = r.value[0]
+        assert first.title == "Widgets and tasks — Sample 3.15.3 documentation"
+        assert first.url == "https://docs.example.com/3/library/widget-task.html"
+        assert first.snippet.starts_with("stop_time = clock.now()")
+        assert first.published_at == .None
+        assert first.rank == 1 && r.value[1].rank == 2 && first.provider == .Octen
+        assert r.value[1].published_at == .Some("2026-11-12T00:00:00Z")
+        assert r.request_id == .Some("r3") && r.maybe_provider_cached
+        assert r.post_filtered.is_empty() && r.not_applied.is_empty()
+    }
+}
+
+test "octen: search empty is a success" {
+    provide { std.sys.SystemFs } {
+        let r = search_reply(fixture("search_empty.json"), core.SearchRequest { query: "q" })?
+        assert r.value.is_empty() && r.dropped == 0
+    }
+}
+
+test "octen: search tolerates null and missing fields" {
+    let r = search_reply(results("[{\"url\":\"https://a.com\",\"title\":null,\"highlight\":null,\"time_published\":null},{\"url\":\"https://b.com\"}]"), core.SearchRequest { query: "q" })?
+    assert r.value.len() == 2
+    assert r.value[0].title == "https://a.com" && r.value[0].snippet == "" && r.value[0].published_at == .None
+    assert r.request_id == .None
+}
+
+test "octen: search skips a hit without url" {
+    let r = search_reply(results("[{\"title\":\"x\"},{\"url\":null},{\"url\":\"https://b.com\"}]"), core.SearchRequest { query: "q" })?
+    assert r.value.len() == 1 && r.value[0].rank == 1 && r.dropped == 2
+}
+
+test "octen: reply without results is BadReply" {
+    for body in ["{}", results("null")] {
+        assert search_error(provider_kit.reply(200, body), core.SearchRequest { query: "q" }).kind == .BadReply
+        assert fetch_error(provider_kit.reply(200, body), page()).kind == .BadReply
+    }
+}
+
+test "octen: guard drops a banned domain and says so" {
+    let body = results("[{\"url\":\"https://a.com/1\"},{\"url\":\"https://x.b.com/1\"},{\"url\":\"https://c.com/1\"}]")
+    let r = search_reply(body, core.SearchRequest { query: "q", include_domains: ["a.com", "b.com"], exclude_domains: ["b.com"] })?
+    assert r.value.len() == 1 && r.dropped == 2
+    assert r.post_filtered == ["include_domains", "exclude_domains"]
+    let clean = search_reply(body, core.SearchRequest { query: "q", exclude_domains: ["z.com"] })?
+    assert clean.value.len() == 3 && clean.post_filtered.is_empty()
+}
+
+test "octen: over-long domain list is filtered locally" {
+    let list: Vec<str> = ["z.com"]
+    list.push("${"a".repeat(57)}.com")
+    let req = core.SearchRequest { query: "q", exclude_domains: list }
+    assert !sent(search_call(req)).contains("z.com")
+    let r = search_reply(results("[{\"url\":\"https://a.com/1\"},{\"url\":\"https://z.com/1\"}]"), req)?
+    assert r.value.len() == 1 && r.dropped == 1 && r.post_filtered == ["exclude_domains"]
+}
+
+test "octen: a domain filter that is not a domain is refused without a call" {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        let e = provider_kit.error_of(try search(provider_kit.test_config(), core.SearchRequest { query: "q", include_domains: ["a.com/docs"] }))
+        assert e.kind == .BadRequest && !e.may_have_billed && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "octen: unsupported hints are reported" {
+    let r = search_reply(results("[]"), hints("IND", "sv"))?
+    assert r.not_applied == ["language", "country"]
+    let call = sent(search_call(hints("IND", "sv")))
+    assert call == sent(search_call(core.SearchRequest { query: "q" }))
+}
+
+test "octen: fetch maps the saved reply" {
+    provide { std.sys.SystemFs } {
+        let r = fetch_reply(fixture("fetch.json"), page())?
+        assert r.value.title == .None
+        assert r.value.text.starts_with("# A")
+        assert r.value.url == "https://x.test/a" && r.value.final_url == .None
+        assert r.value.content_type == .None && r.value.published_at == .None
+        assert r.request_id == .Some("r4") && r.maybe_provider_cached
+        let moved = fetch_reply(fixture("fetch.json"), core.FetchRequest { url: "https://old.test/" })?
+        assert moved.value.url == "https://old.test/" && moved.value.final_url == .Some("https://x.test/a")
+    }
+}
+
+test "octen: fetch failure inside 200 is an error" {
+    provide { std.sys.SystemFs } {
+        let e = fetch_error(provider_kit.reply(200, fixture("fetch_failed.json")), page())
+        assert e.kind == .BadRequest && e.http_status == .Some(200) && !e.may_have_billed
+        assert e.message == "octen extract: Target returned HTTP 404"
+    }
+}
+
+test "octen: fetch empty text is BadReply" {
+    let e = fetch_error(provider_kit.reply(200, pages("[{\"url\":\"https://x.test/a\",\"full_content\":\" \\n\"}]")), page())
+    assert e.kind == .BadReply && e.message == "empty page"
+}
+
+test "octen: browser fetch is refused without a call" {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        let req = core.FetchRequest { url: "https://x.test/a", browser: true }
+        let e = provider_kit.error_of(try fetch(provider_kit.test_config(), req))
+        assert e.kind == .Unsupported && !e.may_have_billed && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "octen: a URL over 2048 characters is refused without a call" {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        let req = core.FetchRequest { url: "https://x.test/${"a".repeat(2_048)}" }
+        let e = provider_kit.error_of(try fetch(provider_kit.test_config(), req))
+        assert e.kind == .BadRequest && !e.may_have_billed && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn results(list: str) -> str {
+    "{\"code\":0,\"data\":{\"results\":$list}}"
+}
+
+priv fn pages(list: str) -> str {
+    results(list)
+}
+
+priv fn micros(amount: u64) -> Vec<core.Usage> {
+    [core.Usage { unit: .MicroUsd, amount, exact: false }]
+}
+
+priv fn error_kind(status: u16, code: i64, msg: str) -> core.ErrorKind {
+    search_error(provider_kit.reply(status, "{\"code\":$code,\"msg\":\"$msg\"}"), core.SearchRequest { query: "q" }).kind
+}
+
+test "octen: capabilities values" {
+    let c = capabilities()
+    assert c.search == core.OpCaps {
+        supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+        max_results: 100, max_parallel: 4, per_minute: .Some(600),
+    }
+    assert c.fetch == core.OpCaps { supported: true, freshness: true, max_results: 1, max_parallel: 4, per_minute: .Some(2_000) }
+    assert !c.map.supported && !c.crawl.supported
+}
+
+test "octen: usage from the reply" {
+    provide { std.sys.SystemFs } {
+        assert search_reply(fixture("search.json"), core.SearchRequest { query: "q" })?.usage == micros(1_000)
+        assert fetch_reply(fixture("fetch.json"), page())?.usage == micros(1_000)
+    }
+    let extra = "{\"data\":{\"results\":[]},\"meta\":{\"usage\":{\"num_search_queries\":2,\"full_content_extra_count\":3}}}"
+    assert search_reply(extra, core.SearchRequest { query: "q" })?.usage == micros(3_500)
+    let advanced = "{\"data\":{\"results\":[{\"full_content\":\"a\"}]},\"meta\":{\"usage\":{\"successful_by_mode\":{\"advanced_urls\":1}}}}"
+    assert fetch_reply(advanced, page())?.usage == micros(2_500)
+}
+
+test "octen: missing usage is empty" {
+    for meta in ["null", "{}", "{\"usage\":{}}", "{\"usage\":{\"successful_by_mode\":{}}}"] {
+        assert search_reply("{\"data\":{\"results\":[]},\"meta\":$meta}", core.SearchRequest { query: "q" })?.usage.is_empty()
+        assert fetch_reply("{\"data\":{\"results\":[{\"full_content\":\"a\"}]},\"meta\":$meta}", page())?.usage.is_empty()
+    }
+}
+
+test "octen: estimates" {
+    assert estimate_search(core.SearchRequest { query: "q", num_results: 100 }) == micros(1_000)
+    assert estimate_fetch(page()) == micros(1_000)
+}
+
+test "octen: no error contains the key" {
+    let bad = search_error(provider_kit.reply(400, "{\"msg\":\"${provider_kit.TEST_KEY}\"}"), core.SearchRequest { query: "q" })
+    assert bad.kind == .BadRequest && !"${bad}".contains(provider_kit.TEST_KEY)
+    let body = pages("[{\"status\":\"failed\",\"error_message\":\"bad ${provider_kit.TEST_KEY}\"}]")
+    assert fetch_error(provider_kit.reply(200, body), page()).message == "octen extract: bad <REDACTED>"
+}
+
+test "octen: 403 payment method is QuotaExhausted" {
+    provide { std.sys.SystemFs } {
+        let e = fetch_error(provider_kit.reply(403, fixture("error_403_payment.json")), page())
+        assert e.kind == .QuotaExhausted && e.http_status == .Some(403) && !e.may_have_billed
+    }
+}
+
+test "octen: 403 insufficient balance is QuotaExhausted" {
+    provide { std.sys.SystemFs } {
+        assert search_error(provider_kit.reply(403, fixture("error_403_balance.json")), core.SearchRequest { query: "q" }).kind == .QuotaExhausted
+    }
+    assert error_kind(403, 403, "Insufficient balance. Add credits") == .QuotaExhausted
+}
+
+test "octen: 403 top-up is QuotaExhausted" {
+    assert error_kind(403, 403, "Top-up required. x") == .QuotaExhausted
+}
+
+test "octen: 403 forbidden is Refused" {
+    assert error_kind(403, 403, "Forbidden. Account suspended") == .Refused
+    assert error_kind(403, 403, "Feature is not enabled for this account.") == .Refused
+    assert search_error(provider_kit.reply(403, "<html>Insufficient balance"), core.SearchRequest { query: "q" }).kind == .Refused
+}
+
+test "octen: 200 with nonzero code is an error" {
+    let want: Vec<(i64, str, core.ErrorKind)> = [
+        (400, "bad", .BadRequest), (400_107, "bad", .BadRequest), (401, "key", .AuthInvalid),
+        (403, "Forbidden.", .Refused), (403, "Insufficient balance.", .QuotaExhausted),
+        (429, "slow", .RateLimited), (42_901, "busy", .RateLimited), (429_101, "busy", .RateLimited),
+        (500, "down", .ServerError), (529, "down", .ServerError), (409, "x", .Other), (1, "x", .Other), (-1, "x", .Other),
+    ]
+    for w in want {
+        assert error_kind(200, w.0, w.1) == w.2
+    }
+}
+
+test "octen: result text saying insufficient balance is not an error" {
+    let body = results("[{\"url\":\"https://a.com\",\"title\":\"Payment method required.\",\"highlight\":\"Insufficient balance. Top-up required.\"}]")
+    assert search_reply(body, core.SearchRequest { query: "q" })?.value.len() == 1
+}
+
+test "octen: empty time_published is none" {
+    let body = results("[{\"url\":\"https://a.com\",\"time_published\":\"\"}]")
+    assert search_reply(body, core.SearchRequest { query: "q" })?.value[0].published_at == .None
+}
+
+test "octen: fetch sends the exact body" {
+    assert sent(fetch_call(page())) == "{\"urls\":[\"https://x.test/a\"],\"mode\":\"standard\",\"format\":\"markdown\",\"timeout\":13}"
+    let call = fetch_call(core.FetchRequest { url: "https://x.test/a", format: .Text, timeout_ms: 0 })
+    assert call.url == "https://api.octen.ai/extract"
+    assert sent(call).contains("\"format\":\"text\",\"timeout\":1}")
+}
+
+test "octen: extract max age is clamped to 300" {
+    let want: Vec<(u64, str)> = [(0, "300"), (299, "300"), (4_000, "4000"), (std.u64.MAX, "31536000")]
+    for w in want {
+        let req = core.FetchRequest { url: "https://x.test/a", max_age_s: .Some(w.0) }
+        assert sent(fetch_call(req)).contains("\"max_age_seconds\":${w.1}}")
+    }
+    let fresh = core.FetchRequest { url: "https://x.test/a", max_age_s: .Some(4_000), force_refresh: true }
+    assert sent(fetch_call(fresh)).contains("\"max_age_seconds\":300}")
+}
+
+test "octen: every extract error message maps" {
+    let want: Vec<(str, core.ErrorKind)> = [
+        ("Extraction timed out after 13s", .Timeout),
+        ("Blocked by target anti-bot protection", .Refused), ("Target rate limited (HTTP 429)", .Refused),
+        ("Target returned HTTP 401", .Refused), ("Target returned HTTP 403", .Refused),
+        ("Target returned HTTP 404", .BadRequest), ("Invalid URL format", .BadRequest), ("Content type not supported: image/png", .BadRequest),
+        ("PDF has no extractable text (likely scanned)", .Other), ("Failed to resolve domain", .Other), ("Target host unreachable", .Other),
+        ("Target server error (HTTP 502)", .Other), ("Page requires JavaScript rendering but failed", .Other), ("Failed to parse page content", .Other),
+    ]
+    for w in want {
+        let e = fetch_error(provider_kit.reply(200, pages("[{\"status\":\"failed\",\"error_message\":\"${w.0}\"}]")), page())
+        assert e.kind == w.1 && e.message == "octen extract: ${w.0}" && !e.may_have_billed
+    }
+}
+
+test "octen: long query is refused locally" {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(200, results("[]")))) } {
+        let cfg = provider_kit.test_config()
+        let e = provider_kit.error_of(try search(cfg, core.SearchRequest { query: "a".repeat(1_001) }))
+        assert e.kind == .BadRequest && !e.may_have_billed && http.ClientStubCtrl.request_count() == 0
+        let _ = search(cfg, core.SearchRequest { query: "é".repeat(1_000) })?
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

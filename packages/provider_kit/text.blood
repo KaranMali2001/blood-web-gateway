@@ -1,0 +1,88 @@
+namespace provider_kit
+
+pub const SNIPPET_CHARS: u64 = 500
+
+/// The only names allowed in `Reply.not_applied` and `Reply.post_filtered`.
+pub fn hint_names() -> Vec<str> {
+    ["include_domains", "exclude_domains", "freshness_days", "country", "language", "format"]
+}
+
+/// Removes the key, also in its URL-encoded form.
+pub fn redact(text: str, key: str) -> str {
+    if key.is_empty() {
+        return text.clone()
+    }
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, key)
+    text.replace(key, "<REDACTED>").replace(encoded, "<REDACTED>")
+}
+
+/// At most `max` bytes, cut at a character and marked when cut.
+pub fn clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    let end = text.floor_char_boundary(max)
+    "${text[0..end]}…"
+}
+
+pub fn snippet(text: str) -> str {
+    let words: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            words.push(t)
+        }
+    }
+    clip(std.text.join(words, " "), SNIPPET_CHARS)
+}
+
+/// Lowercase host without `www.`, or empty when the URL is not valid.
+pub fn domain(url: str) -> str {
+    let parsed = try std.url.parse(url)
+    let .Ok(u) = move parsed else { return "" }
+    let host = u.host.clone()
+    if host.starts_with("www.") { host[4..host.len()].clone() } else { host }
+}
+
+pub fn in_domain(url: str, wanted: str) -> bool {
+    let host = domain(url)
+    let lower = std.text.ascii_lower_str(wanted)
+    let want = if lower.starts_with("www.") { lower[4..lower.len()].clone() } else { lower }
+    host == want || host.ends_with(".$want")
+}
+
+/// Keeps hits that pass both lists, and numbers the ranks again from 1.
+pub fn filter_domains(move hits: Vec<core.SearchHit>, include: Vec<str>, exclude: Vec<str>) -> Vec<core.SearchHit> {
+    let out: Vec<core.SearchHit> = []
+    for h in hits {
+        let wanted = include.is_empty() || include.any { d => in_domain(h.url, d) }
+        let banned = exclude.any { d => in_domain(h.url, d) }
+        if wanted && !banned {
+            let kept = h.clone()
+            kept.rank = (out.len() + 1).to_u32()
+            out.push(kept)
+        }
+    }
+    out
+}
+
+/// Rounds up, so a cost is never under-counted.
+pub fn micro_usd(usd: f64) -> u64 {
+    if !(usd > 0.0) || usd > 1_000_000.0 {
+        return 0
+    }
+    let scaled = usd * 1_000_000.0
+    let whole = (scaled + 0.000001).to_u64()
+    if scaled - whole.to_f64() > 0.000001 { whole + 1 } else { whole }
+}
+
+/// `YYYY-MM-DD`, UTC. Days are capped so a huge number cannot trap civil_from_days.
+pub fn date_days_ago(days: u32) -> str needs { std.sys.Clock } {
+    let day = std.time.wall_ns() / 86_400_000_000_000 - std.num.min(days, 36_500).to_i64()
+    std.time.format_date(std.time.civil_from_days(day))
+}
+
+pub fn json_value<T: std.Json>(v: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(v)) ?? .Null
+}

@@ -1,0 +1,423 @@
+namespace provider_tavily
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_slice(std.sys.Fs.read("packages/provider_tavily/fixtures/$name") ?? []) ?? ""
+}
+
+priv fn hints(c: str, l: str) -> core.SearchRequest {
+    core.SearchRequest { query: "q", country: .Some(c.clone()), language: .Some(l.clone()) }
+}
+
+priv fn page() -> core.FetchRequest {
+    core.FetchRequest { url: "https://x.test/a" }
+}
+
+priv fn search_reply(body: str, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } {
+        search(provider_kit.test_config(), req)?
+    }
+}
+
+priv fn search_error(move r: http.StubReply, req: core.SearchRequest) -> core.ProviderError {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(move r)) } {
+        provider_kit.error_of(try search(provider_kit.test_config(), req))
+    }
+}
+
+priv fn search_call(req: core.SearchRequest) -> http.ClientRequest {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(500, ""))) } {
+        let _ = try search(provider_kit.test_config(), req)
+        http.ClientStubCtrl.requests()[0].clone()
+    }
+}
+
+priv fn fetch_reply(body: str, req: core.FetchRequest) -> core.Reply<core.FetchedPage> fails { core.ProviderError } {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } { fetch(provider_kit.test_config(), req)? }
+}
+
+priv fn fetch_error(move r: http.StubReply, req: core.FetchRequest) -> core.ProviderError {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } { provider_kit.error_of(try fetch(provider_kit.test_config(), req)) }
+}
+
+priv fn fetch_call(req: core.FetchRequest) -> http.ClientRequest {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(500, ""))) } {
+        let _ = try fetch(provider_kit.test_config(), req)
+        http.ClientStubCtrl.requests()[0].clone()
+    }
+}
+
+priv fn sent(r: http.ClientRequest) -> str {
+    if r.body is .Json { data } { data.clone() } else { "" }
+}
+
+test "tavily: every shared error case maps for search" {
+    for c in provider_kit.error_cases() {
+        assert provider_kit.error_problem(c, search_error(c.reply.clone(), core.SearchRequest { query: "q" })) == .None
+    }
+}
+
+test "tavily: every shared error case maps for fetch" {
+    for c in provider_kit.error_cases() {
+        assert provider_kit.error_problem(c, fetch_error(c.reply.clone(), page())) == .None
+    }
+}
+
+test "tavily: 429 with retry-after sets retry_after_ms" {
+    let headers = http.ClientHeaders.new()
+    headers.set("Retry-After", "7")?
+    let e = search_error(.Ok { status: 429, headers: move headers, body: std.bytes.of_str("{}") }, core.SearchRequest { query: "q" })
+    assert e.kind == .RateLimited && e.retry_after_ms == .Some(7_000)
+}
+
+test "tavily: search sends the exact body" {
+    let req = core.SearchRequest {
+        query: "q", freshness_days: .Some(7), country: .Some("in"), language: .Some("EN-us"),
+        include_domains: ["www.A.com"], exclude_domains: ["b.com"], max_age_s: .Some(7_199),
+    }
+    let call = search_call(req)
+    assert call.url == "https://api.tavily.com/search"
+    assert call.headers.get("authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
+    assert sent(call) == "{\"query\":\"q\",\"search_depth\":\"basic\",\"max_results\":10,\"include_usage\":true,\"include_published_date\":true,\"include_domains\":[\"a.com\"],\"exclude_domains\":[\"b.com\"],\"start_date\":\"2026-12-25\",\"filter_by_published_date\":true,\"country\":\"india\",\"language\":\"en\",\"max_age_hours\":1}"
+}
+
+test "tavily: search sends only required fields by default" {
+    assert sent(search_call(core.SearchRequest { query: "q", num_results: 0 })) == "{\"query\":\"q\",\"search_depth\":\"basic\",\"max_results\":1,\"include_usage\":true,\"include_published_date\":true}"
+    assert sent(search_call(core.SearchRequest { query: "q", num_results: 9_999 })).contains("\"max_results\":20,")
+}
+
+test "tavily: freshness sends the cutoff date" {
+    let body = sent(search_call(core.SearchRequest { query: "q", freshness_days: .Some(7) }))
+    assert body.contains("\"start_date\":\"2026-12-25\",\"filter_by_published_date\":true")
+}
+
+test "tavily: search maps the saved reply" {
+    provide { std.sys.SystemFs } {
+        let r = search_reply(fixture("search.json"), core.SearchRequest { query: "q" })?
+        assert r.value.len() == 2 && r.dropped == 0
+        let first = r.value[0]
+        assert first.title == "Widgets and Tasks — Sample 3.12.16 documentation"
+        assert first.url == "https://docs.example.com/3.12/library/widget-task.html#task-cancellation"
+        assert first.snippet.starts_with("# Widgets and Tasks")
+        assert first.published_at == .Some("Mon, 14 Apr 2025 09:00:00 GMT")
+        assert first.rank == 1 && r.value[1].rank == 2 && first.provider == .Tavily
+        assert r.value[1].published_at == .None
+        assert r.request_id == .Some("r5") && r.maybe_provider_cached
+        assert r.post_filtered.is_empty() && r.not_applied.is_empty()
+    }
+}
+
+test "tavily: search empty is a success" {
+    provide { std.sys.SystemFs } {
+        let r = search_reply(fixture("search_empty.json"), core.SearchRequest { query: "q" })?
+        assert r.value.is_empty() && r.dropped == 0
+    }
+}
+
+test "tavily: search tolerates null and missing fields" {
+    let r = search_reply(results("[{\"url\":\"https://a.com\",\"title\":null,\"content\":null,\"published_date\":null},{\"url\":\"https://b.com\"}]"), core.SearchRequest { query: "q" })?
+    assert r.value.len() == 2
+    assert r.value[0].title == "https://a.com" && r.value[0].snippet == "" && r.value[0].published_at == .None
+    assert r.request_id == .None
+}
+
+test "tavily: search skips a hit without url" {
+    let r = search_reply(results("[{\"title\":\"x\"},{\"url\":null},{\"url\":\"https://b.com\"}]"), core.SearchRequest { query: "q" })?
+    assert r.value.len() == 1 && r.value[0].rank == 1 && r.dropped == 2
+}
+
+test "tavily: reply without results is BadReply" {
+    for body in ["{}", results("null")] {
+        assert search_error(provider_kit.reply(200, body), core.SearchRequest { query: "q" }).kind == .BadReply
+        assert fetch_error(provider_kit.reply(200, body), page()).kind == .BadReply
+    }
+}
+
+test "tavily: guard drops a banned domain and says so" {
+    let body = results("[{\"url\":\"https://a.com/1\"},{\"url\":\"https://x.b.com/1\"},{\"url\":\"https://c.com/1\"}]")
+    let r = search_reply(body, core.SearchRequest { query: "q", include_domains: ["a.com", "b.com"], exclude_domains: ["b.com"] })?
+    assert r.value.len() == 1 && r.dropped == 2
+    assert r.post_filtered == ["include_domains", "exclude_domains"]
+    let clean = search_reply(body, core.SearchRequest { query: "q", exclude_domains: ["z.com"] })?
+    assert clean.value.len() == 3 && clean.post_filtered.is_empty()
+}
+
+test "tavily: over-long domain list is filtered locally" {
+    let list: Vec<str> = ["z.com"]
+    for i in 0..150 { list.push("d$i.com") }
+    let req = core.SearchRequest { query: "q", exclude_domains: list }
+    assert !sent(search_call(req)).contains("z.com")
+    let r = search_reply(results("[{\"url\":\"https://a.com/1\"},{\"url\":\"https://z.com/1\"}]"), req)?
+    assert r.value.len() == 1 && r.dropped == 1 && r.post_filtered == ["exclude_domains"]
+}
+
+test "tavily: a domain filter that is not a domain is refused without a call" {
+    provide { provider_kit.FixedWall(provider_kit.TEST_WALL_NS), http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        let e = provider_kit.error_of(try search(provider_kit.test_config(), core.SearchRequest { query: "q", include_domains: ["a.com/docs"] }))
+        assert e.kind == .BadRequest && !e.may_have_billed && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "tavily: unsupported hints are reported" {
+    let r = search_reply(results("[]"), hints("IND", "english"))?
+    assert r.not_applied == ["country", "language"]
+    let call = sent(search_call(hints("IND", "english")))
+    assert call == sent(search_call(core.SearchRequest { query: "q" }))
+}
+
+test "tavily: fetch maps the saved reply" {
+    provide { std.sys.SystemFs } {
+        let r = fetch_reply(fixture("fetch.json"), core.FetchRequest { url: "https://sayings.example.com/js/" })?
+        assert r.value.title == .Some("Sayings to Test")
+        assert r.value.text.starts_with("# [Sayings to Test]")
+        assert r.value.url == "https://sayings.example.com/js/" && r.value.final_url == .None
+        assert r.value.content_type == .None && r.value.published_at == .None
+        assert r.request_id == .Some("r6") && r.maybe_provider_cached
+        let moved = fetch_reply(fixture("fetch.json"), core.FetchRequest { url: "https://old.test/" })?
+        assert moved.value.url == "https://old.test/" && moved.value.final_url == .Some("https://sayings.example.com/js/")
+    }
+}
+
+test "tavily: fetch failure inside 200 is an error" {
+    provide { std.sys.SystemFs } {
+        let e = fetch_error(provider_kit.reply(200, fixture("fetch_failed.json")), page())
+        assert e.kind == .Other && e.http_status == .Some(200) && !e.may_have_billed
+        assert e.message == "tavily extract: Failed to fetch url"
+    }
+}
+
+test "tavily: fetch empty text is BadReply" {
+    let e = fetch_error(provider_kit.reply(200, pages("[{\"url\":\"https://x.test/a\",\"raw_content\":\" \\n\"}]")), page())
+    assert e.kind == .BadReply && e.message == "empty page"
+}
+
+test "tavily: browser fetch is refused without a call" {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        let req = core.FetchRequest { url: "https://x.test/a", browser: true }
+        let e = provider_kit.error_of(try fetch(provider_kit.test_config(), req))
+        assert e.kind == .Unsupported && !e.may_have_billed && http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn results(list: str) -> str {
+    "{\"results\":$list}"
+}
+
+priv fn pages(list: str) -> str {
+    results(list)
+}
+
+priv fn credit(amount: u64, exact: bool) -> Vec<core.Usage> {
+    [core.Usage { unit: .Credit, amount, exact }]
+}
+
+priv fn site(max_pages: u32) -> core.CrawlRequest {
+    core.CrawlRequest { url: "https://x.test", max_pages }
+}
+
+@derive(Copy)
+priv enum SiteOp { Map, Crawl, Quota }
+
+priv fn site_error(op: SiteOp, move r: http.StubReply) -> core.ProviderError {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } {
+        match op {
+            .Map => provider_kit.error_of(try map(provider_kit.test_config(), site(3))),
+            .Crawl => provider_kit.error_of(try crawl_once(provider_kit.test_config(), site(3))),
+            .Quota => provider_kit.error_of(try official_quota(provider_kit.test_config())),
+        }
+    }
+}
+
+priv fn site_request(req: core.CrawlRequest, with_pages: bool) -> http.ClientRequest {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(500, ""))) } {
+        if with_pages { let _ = try crawl_once(provider_kit.test_config(), req) } else { let _ = try map(provider_kit.test_config(), req) }
+        http.ClientStubCtrl.requests()[0].clone()
+    }
+}
+
+priv fn quota_of(body: str) -> core.OfficialQuota fails { core.ProviderError } {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } { official_quota(provider_kit.test_config())? }
+}
+
+test "tavily: capabilities values" {
+    let c = capabilities()
+    assert c.search == core.OpCaps {
+        supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+        max_results: 20, max_parallel: 4, per_minute: .Some(100),
+    }
+    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(100) }
+    assert c.map == core.OpCaps { supported: true, max_results: 500, max_parallel: 2, per_minute: .Some(100) }
+    assert c.crawl == core.OpCaps { supported: true, max_results: 100, max_parallel: 2, per_minute: .Some(100) }
+}
+
+test "tavily: usage from the reply" {
+    provide { std.sys.SystemFs } {
+        assert search_reply(fixture("search.json"), core.SearchRequest { query: "q" })?.usage == credit(1, true)
+    }
+}
+
+test "tavily: zero credits gives empty usage" {
+    provide { std.sys.SystemFs } { assert fetch_reply(fixture("fetch.json"), page())?.usage.is_empty() }
+}
+
+test "tavily: missing usage is empty" {
+    for extra in ["", ",\"usage\":null", ",\"usage\":{}", ",\"usage\":{\"credits\":null}"] {
+        assert search_reply("{\"results\":[]$extra}", core.SearchRequest { query: "q" })?.usage.is_empty()
+    }
+}
+
+test "tavily: credits accept integer and fraction" {
+    let want: Vec<(str, u64)> = [("2", 2), ("2.0", 2), ("0.2", 1), ("1.5", 2)]
+    for w in want {
+        assert search_reply("{\"results\":[],\"usage\":{\"credits\":${w.0}}}", core.SearchRequest { query: "q" })?.usage == credit(w.1, true)
+    }
+}
+
+test "tavily: estimates" {
+    assert estimate_search(core.SearchRequest { query: "q" }) == credit(1, false)
+    assert estimate_fetch(page()) == credit(1, false)
+}
+
+test "tavily: crawl estimate formula" {
+    let want: Vec<(u32, u64, u64)> = [(0, 1, 2), (1, 1, 2), (10, 1, 3), (11, 2, 5), (100, 10, 30)]
+    for w in want {
+        assert estimate_crawl(.Map, site(w.0)) == credit(w.1, false)
+        assert estimate_crawl(.Crawl, site(w.0)) == credit(w.2, false)
+    }
+    assert estimate_crawl(.Search, site(1)).is_empty() && estimate_crawl(.Fetch, site(1)).is_empty()
+}
+
+test "tavily: no error contains the key" {
+    let bad = search_error(provider_kit.reply(400, "{\"detail\":{\"error\":\"${provider_kit.TEST_KEY}\"}}"), core.SearchRequest { query: "q" })
+    assert bad.kind == .BadRequest && !"${bad}".contains(provider_kit.TEST_KEY)
+    let inside = fetch_error(provider_kit.reply(200, "{\"results\":[],\"failed_results\":[{\"error\":\"bad ${provider_kit.TEST_KEY}\"}]}"), page())
+    assert inside.message == "tavily extract: bad <REDACTED>"
+}
+
+test "tavily: 432 is QuotaExhausted" {
+    provide { std.sys.SystemFs } {
+        assert search_error(provider_kit.reply(432, fixture("error_432.json")), core.SearchRequest { query: "q" }).kind == .QuotaExhausted
+    }
+}
+
+test "tavily: 433 is QuotaExhausted" {
+    assert search_error(provider_kit.reply(433, "{}"), core.SearchRequest { query: "q" }).kind == .QuotaExhausted
+}
+
+test "tavily: 434 is Refused" {
+    assert search_error(provider_kit.reply(434, "{}"), core.SearchRequest { query: "q" }).kind == .Refused
+}
+
+test "tavily: country code becomes a name" {
+    for w in [("us", "united states"), ("GB", "united kingdom"), ("Cz", "czech republic")] {
+        assert sent(search_call(core.SearchRequest { query: "q", country: .Some(w.0.clone()) })).contains("\"country\":\"${w.1}\"")
+    }
+    let unknown = core.SearchRequest { query: "q", country: .Some("zz") }
+    assert search_reply(results("[]"), unknown)?.not_applied == ["country"]
+}
+
+test "tavily: chinese is sent as zh-cn" {
+    for l in ["zh", "zh-TW"] {
+        assert sent(search_call(core.SearchRequest { query: "q", language: .Some(l.clone()) })).contains("\"language\":\"zh-cn\"")
+    }
+}
+
+test "tavily: max age 0 is not marked cached" {
+    for req in [core.SearchRequest { query: "q", force_refresh: true }, core.SearchRequest { query: "q", max_age_s: .Some(60) }] {
+        assert sent(search_call(req)).contains("\"max_age_hours\":0}")
+        assert !search_reply(results("[]"), req)?.maybe_provider_cached
+    }
+    assert search_reply(results("[]"), core.SearchRequest { query: "q", max_age_s: .Some(3_600) })?.maybe_provider_cached
+}
+
+test "tavily: fetch sends the exact body" {
+    let call = fetch_call(page())
+    assert call.url == "https://api.tavily.com/extract"
+    assert sent(call) == "{\"urls\":[\"https://x.test/a\"],\"extract_depth\":\"basic\",\"format\":\"markdown\",\"include_usage\":true,\"include_published_date\":true,\"timeout\":13}"
+    assert sent(fetch_call(core.FetchRequest { url: "https://x.test/a", format: .Text })).contains("\"format\":\"text\"")
+}
+
+test "tavily: map sends allow_external false" {
+    let call = site_request(site(3), false)
+    assert call.url == "https://api.tavily.com/map"
+    assert sent(call) == "{\"url\":\"https://x.test\",\"max_depth\":2,\"max_breadth\":3,\"limit\":3,\"allow_external\":false,\"include_usage\":true,\"timeout\":15}"
+}
+
+test "tavily: crawl sends the exact body" {
+    let call = site_request(site(3), true)
+    assert call.url == "https://api.tavily.com/crawl"
+    assert sent(call) == "{\"url\":\"https://x.test\",\"max_depth\":2,\"max_breadth\":3,\"limit\":3,\"allow_external\":false,\"include_usage\":true,\"timeout\":15,\"extract_depth\":\"basic\",\"format\":\"markdown\"}"
+}
+
+test "tavily: crawl limits are clamped" {
+    let low = sent(site_request(core.CrawlRequest { url: "https://x.test", max_pages: 0, max_depth: 0 }, true))
+    assert low.contains("\"max_depth\":1,\"max_breadth\":1,\"limit\":1,")
+    let high = sent(site_request(core.CrawlRequest { url: "https://x.test", max_pages: 900, max_depth: 9 }, true))
+    assert high.contains("\"max_depth\":5,\"max_breadth\":500,\"limit\":900,")
+}
+
+test "tavily: crawl timeout is clamped to 10 and 150" {
+    let want: Vec<(u64, str, u64)> = [(0, "10", 15_000), (20_000, "20", 25_000), (std.u64.MAX, "150", 155_000)]
+    for w in want {
+        let call = site_request(core.CrawlRequest { url: "https://x.test", max_pages: 3, timeout_ms: w.0 }, true)
+        assert sent(call).contains("\"timeout\":${w.1},") && call.timeout.total_ms == w.2
+    }
+}
+
+test "tavily: map keeps the order of the saved reply" {
+    provide { std.sys.SystemFs } {
+        provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, fixture("map.json")))) } {
+            let r = map(provider_kit.test_config(), site(3))?
+            assert r.value == ["https://x.test/", "https://x.test/a"]
+            assert r.usage == credit(1, true) && r.request_id == .Some("r7") && r.maybe_provider_cached
+        }
+    }
+}
+
+test "tavily: crawl skips empty pages" {
+    provide { std.sys.SystemFs } {
+        provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, fixture("crawl.json")))) } {
+            let r = crawl_once(provider_kit.test_config(), site(3))?
+            assert r.value == core.CrawlBatch { pages: [core.FetchedPage { url: "https://x.test/", text: "# Home" }], done: true }
+            assert r.dropped == 2 && r.usage == credit(1, true) && r.request_id == .Some("r8") && r.maybe_provider_cached
+        }
+    }
+}
+
+test "tavily: a crawl with no pages is a success" {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, results("[]")))) } {
+        assert crawl_once(provider_kit.test_config(), site(3))?.value.pages.is_empty()
+        assert map(provider_kit.test_config(), site(3))?.value.is_empty()
+    }
+}
+
+test "tavily: every shared error case maps for map, crawl and quota" {
+    for op in [SiteOp.Map, SiteOp.Crawl, SiteOp.Quota] {
+        for c in provider_kit.error_cases() {
+            assert provider_kit.error_problem(c, site_error(op, c.reply.clone())) == .None
+        }
+        assert site_error(op, provider_kit.reply(200, "{}")).kind == .BadReply
+    }
+}
+
+test "tavily: quota maps the saved reply" {
+    provide { std.sys.SystemFs } {
+        provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, fixture("usage.json")))) } {
+            assert official_quota(provider_kit.test_config())? == core.OfficialQuota { unit: .Credit, remaining: 500, used: .Some(500) }
+            let call = http.ClientStubCtrl.requests()[0].clone()
+            assert call.method == .Get && call.url == "https://api.tavily.com/usage" && call.body == .Empty
+        }
+    }
+}
+
+test "tavily: quota takes the lower of plan and key" {
+    let account = "\"account\":{\"plan_usage\":500,\"plan_limit\":1000}"
+    assert quota_of("{\"key\":{\"usage\":150,\"limit\":200},$account}")?.remaining == 50
+    assert quota_of("{\"key\":{\"usage\":150,\"limit\":900},$account}")?.remaining == 500
+    assert quota_of("{\"key\":{\"usage\":300,\"limit\":200},$account}")?.remaining == 0
+    assert quota_of("{$account}")?.remaining == 500
+}
+
+test "tavily: quota ignores paygo" {
+    let q = quota_of("{\"account\":{\"plan_usage\":1200,\"plan_limit\":1000,\"paygo_usage\":0,\"paygo_limit\":5000}}")?
+    assert q.remaining == 0 && q.used == .Some(1_200)
+}

@@ -1,0 +1,23 @@
+{
+ "results": [
+  {
+   "url": "https://docs.example.com/3.12/library/widget-task.html#task-cancellation",
+   "title": "Widgets and Tasks — Sample 3.12.16 documentation",
+   "score": 0.8125,
+   "content": "# Widgets and Tasks¶\n## Widget Groups¶\nA widget group joins a way to make widgets with an easy and safe way to wait until every widget in the group is ready.\n\nclass widgets.WidgetGroup¶\n\nAn\n\nasynchronous context manager that holds a set of widgets. New widgets join the set through `make_widget()` an",
+   "raw_content": null,
+   "published_date": "Mon, 14 Apr 2025 09:00:00 GMT"
+  },
+  {
+   "url": "https://docs.example.com/3.11/library/widget-task.html#widgets.WidgetGroup",
+   "title": "Widgets and Tasks — Sample 3.11.18 documentation",
+   "score": 0.75,
+   "content": "# Widgets and Tasks¶\n## Making Widgets¶\nNote\n\n`widgets.WidgetGroup.make_widget()` is a newer choice that makes it easy to wait for a set of widgets that belong together.\n\nImportant\n\nKeep the value that this function gives back, or the widget may vanish while it is being painted. The shop only rememb",
+   "raw_content": null
+  }
+ ],
+ "usage": {
+  "credits": 1
+ },
+ "request_id": "r5"
+}

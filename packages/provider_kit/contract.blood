@@ -1,0 +1,65 @@
+namespace provider_kit
+
+/// One reply every adapter must turn into the right error. Adapters loop over `error_cases()`
+/// for each operation and add their own provider-specific cases.
+pub struct ErrorCase {
+    pub name: str,
+    pub reply: http.StubReply,
+    pub kind: core.ErrorKind,
+}
+
+pub const TEST_KEY: str = "test-key-Zx91/+="
+
+pub fn reply(status: u16, body: str) -> http.StubReply {
+    .Ok { status, body: std.bytes.of_str(body) }
+}
+
+pub fn stub(move r: http.StubReply) -> http.ClientStubConfig {
+    http.ClientStubConfig { default_reply: .Some(move r) }
+}
+
+pub fn test_config() -> core.ProviderConfig {
+    core.ProviderConfig { key: std.Redacted.new(TEST_KEY.clone()), zone: "test_zone" }
+}
+
+pub fn error_cases() -> Vec<ErrorCase> {
+    [
+        ErrorCase { name: "bad key", reply: reply(401, "{\"error\":\"bad $TEST_KEY\"}"), kind: .AuthInvalid },
+        ErrorCase { name: "payment", reply: reply(402, "{}"), kind: .QuotaExhausted },
+        ErrorCase { name: "rate limit", reply: reply(429, "{}"), kind: .RateLimited },
+        ErrorCase { name: "server error", reply: reply(503, "down $TEST_KEY"), kind: .ServerError },
+        ErrorCase { name: "broken json", reply: reply(200, "{\"results\": [" ), kind: .BadReply },
+        ErrorCase { name: "timeout", reply: .Err { kind: .Timeout { phase: .Header } }, kind: .Timeout },
+        ErrorCase { name: "no connection", reply: .Err { kind: .Connect { detail: "refused" } }, kind: .ConnectFailed },
+    ]
+}
+
+/// The error of a call that must fail; a success becomes `.Other` so the test still fails.
+pub fn error_of<T>(move r: std.Result<T, core.ProviderError>) -> core.ProviderError {
+    match move r {
+        .Err(e) => e,
+        .Ok(_) => core.ProviderError { kind: .Other, message: "the call succeeded" },
+    }
+}
+
+/// The name of the first broken rule, or `.None` when the error is right.
+pub fn error_problem(c: ErrorCase, e: core.ProviderError) -> Option<str> {
+    if e.kind != c.kind {
+        return .Some("${c.name}: got ${e.kind}, want ${c.kind}")
+    }
+    if "${e}".contains(TEST_KEY) {
+        return .Some("${c.name}: the key is in the error")
+    }
+    .None
+}
+
+/// 1 Jan 2027 UTC, so 7 days back is 2026-12-25.
+pub const TEST_WALL_NS: i64 = 1_798_761_600_000_000_000
+
+/// A clock stopped at `wall_ns`, for tests that check a date.
+pub layer FixedWall(wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}

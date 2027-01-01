@@ -1,0 +1,11 @@
+{
+ "base_url": "x.test",
+ "results": [
+  "https://x.test/",
+  "https://x.test/a"
+ ],
+ "usage": {
+  "credits": 1
+ },
+ "request_id": "r7"
+}

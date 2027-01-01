@@ -1,0 +1,41 @@
+namespace provider_kit
+
+/// The query plus `site:` terms, not URL-encoded. Google does not promise to obey them, so also
+/// run `filter_domains` on the hits.
+pub fn google_query(query: str, include: Vec<str>, exclude: Vec<str>) -> str {
+    let parts: Vec<str> = [query.clone()]
+    let sites: Vec<str> = []
+    for d in include {
+        sites.push("site:$d")
+    }
+    if sites.len() == 1 {
+        parts.push(sites[0].clone())
+    } else if sites.len() > 1 {
+        parts.push("(${std.text.join(sites, " OR ")})")
+    }
+    for d in exclude {
+        parts.push("-site:$d")
+    }
+    std.text.join(parts, " ")
+}
+
+@derive(std.Eq, std.Show)
+pub struct GoogleRecent {
+    /// Value of Google's `tbs` parameter, or `.None` to send none.
+    pub tbs: Option<str>,
+    /// False when the window is not the one asked for: add `freshness_days` to `not_applied`.
+    pub exact: bool,
+}
+
+/// The smallest documented window that covers `days`. 0 means no filter was asked for.
+pub fn google_recent(days: u32) -> GoogleRecent {
+    let tbs: Option<str> = match days {
+        0 => .None,
+        1 => .Some("qdr:d"),
+        x if x <= 7 => .Some("qdr:w"),
+        x if x <= 31 => .Some("qdr:m"),
+        x if x <= 365 => .Some("qdr:y"),
+        _ => .None,
+    }
+    GoogleRecent { tbs, exact: days is 0 | 1 | 7 | 30 | 31 | 365 }
+}

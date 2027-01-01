@@ -1,0 +1,105 @@
+namespace provider_serpapi
+
+priv const CACHE_S: u64 = 3_600
+
+@derive(std.Json)
+priv struct Meta { status: str, id: Option<str> }
+@derive(std.Json)
+priv struct Row { title: Option<str>, link: Option<str>, snippet: Option<str>, date: Option<str> }
+@derive(std.Json)
+priv struct Found { search_metadata: Meta, organic_results: Option<Vec<Row>>, error: Option<str> }
+@derive(std.Json)
+priv struct Account { total_searches_left: i64, this_month_usage: Option<i64>, plan_renewal_date: Option<str> }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: 10, max_parallel: 4, per_minute: .Some(10),
+        },
+    }
+}
+
+/// The most this search can cost.
+pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .Request, amount: 1, exact: false }]
+}
+
+priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
+    if status == 429 && body.contains("run out of searches") { .Some(.QuotaExhausted) } else { .None }
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let not_applied: Vec<str> = []
+    let query: str = "engine=google&q="
+    std.url.encode_component(mut query, provider_kit.google_query(req.query, include, exclude))
+    if req.country is .Some(c) {
+        match provider_kit.country_code(c) {
+            .Some(code) => query.push("&gl=$code"),
+            .None => not_applied.push("country"),
+        }
+    }
+    if req.language is .Some(l) {
+        match provider_kit.language_code(l) {
+            .Some(code) => query.push("&hl=$code"),
+            .None => not_applied.push("language"),
+        }
+    }
+    let days = req.freshness_days ?? 0
+    if days > 0 { query.push("&as_qdr=d$days") }
+    let fresh = req.force_refresh || (req.max_age_s ?? CACHE_S) < CACHE_S
+    if fresh { query.push("&no_cache=true") }
+
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url: "https://serpapi.com/search.json?$query", auth: .Query { name: "api_key" }, timeout_ms: req.timeout_ms,
+    }, special)?
+    let found = provider_kit.decode<Found>(res)?
+    let links: Vec<provider_kit.Link> = []
+    for r in results(cfg, res.status, found)? {
+        links.push(provider_kit.Link { url: r.link.clone(), title: r.title.clone(), text: r.snippet.clone(), published_at: r.date.clone() })
+    }
+    let (hits, dropped) = provider_kit.web_hits(links, .SerpApi)
+    let kept = provider_kit.guard_domains(move hits, include, exclude, provider_kit.SentDomains { include: false, exclude: false })
+    core.Reply {
+        value: provider_kit.top_hits(kept.hits.clone(), req.num_results),
+        request_id: found.search_metadata.id.clone(),
+        post_filtered: kept.post_filtered.clone(),
+        not_applied: move not_applied,
+        dropped: dropped.saturating_add(kept.dropped),
+        maybe_provider_cached: !fresh,
+    }
+}
+
+priv fn results(cfg: core.ProviderConfig, status: u16, found: Found) -> Vec<Row> fails { core.ProviderError } {
+    let error = found.error.clone() ?? ""
+    if error.contains("hasn't returned any results") {
+        return found.organic_results.clone() ?? []
+    }
+    if found.search_metadata.status == "Error" || (!error.is_empty() && found.organic_results is .None) {
+        fail core.ProviderError {
+            kind: .ServerError,
+            http_status: .Some(status),
+            message: provider_kit.clip(provider_kit.redact(error, cfg.key.expose()), 300),
+            may_have_billed: true,
+        }
+    }
+    found.organic_results.clone() ?? []
+}
+
+/// The reply also holds the API key and the account email, so only the counts are decoded.
+pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { http.Client } fails { core.ProviderError } {
+    let res = provider_kit.send(cfg, provider_kit.Call {
+        method: .Get, url: "https://serpapi.com/account.json", auth: .Query { name: "api_key" }, timeout_ms: 15_000,
+    }, special)?
+    let account = provider_kit.decode<Account>(res)?
+    let resets_at_ms: Option<i64> = .None
+    if account.plan_renewal_date is .Some(d) { resets_at_ms = provider_kit.rfc3339_ms("${d}T00:00:00Z") }
+    core.OfficialQuota {
+        unit: .Request,
+        remaining: std.num.max(account.total_searches_left, 0).to_u64(),
+        used: account.this_month_usage.map { move n => std.num.max(n, 0).to_u64() },
+        resets_at_ms,
+    }
+}

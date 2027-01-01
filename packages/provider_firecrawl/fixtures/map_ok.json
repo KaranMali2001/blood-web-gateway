@@ -1,0 +1,18 @@
+{
+ "success": true,
+ "links": [
+  {
+   "url": "https://a.com/p",
+   "title": "P"
+  },
+  {
+   "url": "https://www.a.com/q"
+  },
+  {
+   "url": "https://docs.a.com/r"
+  },
+  {
+   "title": "No URL"
+  }
+ ]
+}

@@ -1,0 +1,165 @@
+namespace provider_exa
+
+priv const MAX_RESULTS: u32 = 100
+priv const MAX_DOMAINS: u64 = 1_200
+priv const MAX_URL_CHARS: u64 = 2_048
+
+@derive(std.Json, Copy)
+priv struct Cost { total: Option<f64> }
+@derive(std.Json)
+priv struct Hit { title: Option<str>, url: Option<str>, highlights: Option<Vec<str>>, publishedDate: Option<str> }
+@derive(std.Json)
+priv struct Found { requestId: Option<str>, results: Option<Vec<Hit>>, costDollars: Option<Cost> }
+@derive(std.Json)
+priv struct Page { title: Option<str>, url: Option<str>, text: Option<str>, publishedDate: Option<str> }
+@derive(std.Json)
+priv struct StatusError { tag: Option<str>, httpStatusCode: Option<i64> }
+@derive(std.Json)
+priv struct Status { status: Option<str>, source: Option<str>, error: Option<StatusError> }
+@derive(std.Json)
+priv struct Contents { requestId: Option<str>, results: Option<Vec<Page>>, statuses: Option<Vec<Status>>, costDollars: Option<Cost> }
+
+pub fn capabilities() -> core.Capabilities {
+    core.Capabilities {
+        search: core.OpCaps {
+            supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true,
+            max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(600),
+        },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(6_000) },
+    }
+}
+
+priv fn result_count(req: core.SearchRequest) -> u32 {
+    std.num.clamp(req.num_results, 1, MAX_RESULTS)
+}
+
+/// The most this search can cost.
+pub fn estimate_search(req: core.SearchRequest) -> Vec<core.Usage> {
+    let extra = result_count(req).saturating_sub(10).to_u64()
+    [core.Usage { unit: .MicroUsd, amount: 7_000 + 1_000 * extra, exact: false }]
+}
+
+pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    let include = provider_kit.clean_domains(req.include_domains)?
+    let exclude = provider_kit.clean_domains(req.exclude_domains)?
+    let sent = provider_kit.SentDomains { include: include.len() <= MAX_DOMAINS, exclude: exclude.len() <= MAX_DOMAINS }
+    let not_applied: Vec<str> = []
+
+    let contents = std.json.object()
+    contents.push("highlights", provider_kit.json_value(true))
+    if provider_kit.max_age_hours(req.max_age_s, req.force_refresh) is .Some(h) { contents.push("maxAgeHours", provider_kit.json_value(h)) }
+    let ask = std.json.object()
+    ask.push("query", provider_kit.json_value(req.query))
+    ask.push("type", provider_kit.json_value("auto"))
+    ask.push("numResults", provider_kit.json_value(result_count(req)))
+    ask.push("contents", contents.finish())
+    if sent.include && !include.is_empty() { ask.push("includeDomains", provider_kit.json_value(include)) }
+    if sent.exclude && !exclude.is_empty() { ask.push("excludeDomains", provider_kit.json_value(exclude)) }
+    if req.freshness_days is .Some(d) {
+        ask.push("startPublishedDate", provider_kit.json_value("${provider_kit.date_days_ago(d)}T00:00:00.000Z"))
+    }
+    if req.country is .Some(c) {
+        if provider_kit.country_code(c) is .Some(code) {
+            ask.push("userLocation", provider_kit.json_value(std.text.ascii_upper_str(code)))
+        } else {
+            not_applied.push("country")
+        }
+    }
+    if req.language is .Some(_) { not_applied.push("language") }
+
+    let res = provider_kit.send(cfg, call("https://api.exa.ai/search", ask.finish().encode(), req.timeout_ms), provider_kit.no_special_errors)?
+    let found = provider_kit.decode<Found>(res)?
+    let .Some(results) = found.results else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let links: Vec<provider_kit.Link> = []
+    for r in results {
+        links.push(provider_kit.Link {
+            url: r.url.clone(),
+            title: r.title.clone(),
+            text: .Some(std.text.join(r.highlights.clone() ?? [], " ")),
+            published_at: provider_kit.non_empty(r.publishedDate),
+        })
+    }
+    let (hits, skipped) = provider_kit.web_hits(links, .Exa)
+    let g = provider_kit.guard_domains(move hits, include, exclude, sent)
+    core.Reply {
+        value: g.hits.clone(), usage: cost_usage(found.costDollars), request_id: provider_kit.non_empty(found.requestId),
+        post_filtered: g.post_filtered.clone(), not_applied: move not_applied, dropped: skipped + g.dropped,
+        maybe_provider_cached: true,
+    }
+}
+
+pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
+    [core.Usage { unit: .MicroUsd, amount: 1_000, exact: false }]
+}
+
+pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    if req.browser { fail provider_kit.unsupported("browser") }
+    if std.text.char_count(req.url) > MAX_URL_CHARS { fail core.ProviderError { kind: .BadRequest, message: "the URL is over 2048 characters" } }
+    let urls: Vec<str> = [req.url.clone()]
+    let ask = std.json.object()
+    ask.push("urls", provider_kit.json_value(urls))
+    ask.push("text", provider_kit.json_value(true))
+    if provider_kit.max_age_hours(req.max_age_s, req.force_refresh) is .Some(h) { ask.push("maxAgeHours", provider_kit.json_value(h)) }
+
+    let res = provider_kit.send(cfg, call("https://api.exa.ai/contents", ask.finish().encode(), req.timeout_ms), provider_kit.no_special_errors)?
+    let got = provider_kit.decode<Contents>(res)?
+    let usage = cost_usage(got.costDollars)
+    let cached = true
+    for s in got.statuses.clone() ?? [] {
+        if s.status == .Some("error") { fail status_error(s.error, cfg.key.expose(), usage.any { u => u.amount > 0 }) }
+        if s.source == .Some("crawled") { cached = false }
+    }
+    let pages = got.results.clone() ?? []
+    let .Some(page) = pages.get_cloned(0) else { fail provider_kit.bad_reply(res.status, "reply has no results") }
+    let .Some(text) = provider_kit.non_empty(page.text) else { fail provider_kit.bad_reply(res.status, "empty page") }
+    let final_url = provider_kit.non_empty(page.url)
+    if final_url == .Some(req.url.clone()) { final_url = .None }
+    core.Reply {
+        value: core.FetchedPage {
+            title: provider_kit.non_empty(page.title), text, url: req.url.clone(), final_url,
+            published_at: provider_kit.non_empty(page.publishedDate),
+        },
+        usage,
+        request_id: provider_kit.non_empty(got.requestId),
+        not_applied: if req.format is .Text { ["format"] } else { [] },
+        maybe_provider_cached: cached,
+    }
+}
+
+priv fn call(url: str, body: str, timeout_ms: u64) -> provider_kit.Call {
+    provider_kit.Call { url: url.clone(), auth: .Header { name: "x-api-key" }, body_json: .Some(body.clone()), timeout_ms }
+}
+
+priv fn cost_usage(cost: Option<Cost>) -> Vec<core.Usage> {
+    if cost is .Some(c) {
+        if c.total is .Some(usd) {
+            return [core.Usage { unit: .MicroUsd, amount: provider_kit.micro_usd(usd), exact: true }]
+        }
+    }
+    []
+}
+
+priv fn status_error(error: Option<StatusError>, key: str, billed: bool) -> core.ProviderError {
+    let tag: str = "no tag"
+    let code: str = ""
+    if error is .Some(e) {
+        tag = e.tag.clone() ?? "no tag"
+        if e.httpStatusCode is .Some(n) { code = " $n" }
+    }
+    core.ProviderError {
+        kind: tag_kind(tag),
+        http_status: .Some(200),
+        message: provider_kit.clip(provider_kit.redact("exa fetch: $tag$code", key), 300),
+        may_have_billed: billed,
+    }
+}
+
+priv fn tag_kind(tag: str) -> core.ErrorKind {
+    match tag {
+        "CRAWL_TIMEOUT" | "CRAWL_LIVECRAWL_TIMEOUT" => .Timeout,
+        "SOURCE_NOT_AVAILABLE" | "CRAWL_HTTP_401" | "CRAWL_HTTP_403" | "CRAWL_HTTP_429" => .Refused,
+        "CRAWL_NOT_FOUND" | "UNSUPPORTED_URL" => .BadRequest,
+        t if t.starts_with("CRAWL_HTTP_4") => .BadRequest,
+        _ => .Other,
+    }
+}

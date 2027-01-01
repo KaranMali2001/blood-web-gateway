@@ -1,0 +1,31 @@
+{
+ "success": true,
+ "status": "completed",
+ "total": 3,
+ "completed": 3,
+ "creditsUsed": 3,
+ "expiresAt": "2027-01-02T10:00:00.000Z",
+ "next": "https://api.firecrawl.dev/v2/crawl/0199-ab?skip=2",
+ "data": [
+  {
+   "markdown": "# A",
+   "metadata": {
+    "title": "A",
+    "sourceURL": "https://a.com/docs",
+    "url": "https://a.com/docs",
+    "statusCode": 200,
+    "contentType": "text/html"
+   }
+  },
+  {
+   "markdown": "# Gone",
+   "metadata": {
+    "title": "Gone",
+    "sourceURL": "https://a.com/docs/gone",
+    "url": "https://a.com/docs/gone",
+    "statusCode": 404,
+    "contentType": "text/html"
+   }
+  }
+ ]
+}

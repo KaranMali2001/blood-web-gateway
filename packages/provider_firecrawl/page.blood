@@ -1,0 +1,51 @@
+namespace provider_firecrawl
+
+@derive(std.Json)
+struct Metadata {
+    title: Option<std.json.Value>,
+    url: Option<str>,
+    sourceURL: Option<str>,
+    statusCode: Option<u16>,
+    contentType: Option<str>,
+    creditsUsed: Option<f64>,
+    numPages: Option<u64>,
+    totalPages: Option<u64>,
+}
+
+@derive(std.Json)
+struct Page { markdown: Option<str>, metadata: Option<Metadata> }
+
+fn Page.status(p: Page) -> u16 {
+    let .Some(m) = p.metadata.clone() else { return 200 }
+    m.statusCode ?? 200
+}
+
+/// The title is a string, or a list when the page has several.
+priv fn title_of(title: Option<std.json.Value>) -> Option<str> {
+    let .Some(v) = title else { return .None }
+    if v.as_str() is .Some(s) {
+        return provider_kit.non_empty(.Some(s))
+    }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { return .None }
+        if item.as_str() is .Some(s) {
+            return provider_kit.non_empty(.Some(s))
+        }
+    }
+    .None
+}
+
+/// `.None` when there is no text or no URL. Without `asked`, the URL comes from the reply.
+fn Page.to_page(p: Page, asked: Option<str>) -> Option<core.FetchedPage> {
+    let .Some(text) = provider_kit.non_empty(p.markdown) else { return .None }
+    let .Some(m) = p.metadata.clone() else {
+        let .Some(url) = asked else { return .None }
+        return .Some(core.FetchedPage { text, url: url.clone() })
+    }
+    let url = asked.clone() ?? m.sourceURL.clone() ?? m.url.clone() ?? ""
+    if url.is_empty() { return .None }
+    let shown = m.numPages ?? 0
+    let total = m.totalPages ?? 0
+    if shown > 0 && total > shown { text.push("\n\n[PDF cut at $shown of $total pages]") }
+    .Some(core.FetchedPage { title: title_of(m.title), text, url, final_url: m.url.clone(), content_type: m.contentType.clone() })
+}
