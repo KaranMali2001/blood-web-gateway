@@ -1,0 +1,60 @@
+TLS	Expired, wrong-host and self-signed certificates	tls	refused: expired certificate
+TLS	Expired, wrong-host and self-signed certificates	tls	refused: wrong-host certificate
+TLS	Expired, wrong-host and self-signed certificates	tls	refused: self-signed certificate
+Routing	Exa preferred and working	router	a_preferred_provider_that_works_is_the_only_one_called
+Routing	Exa returns 429	router	a_rate_limited_provider_is_replaced_rested_and_the_reason_shown
+Routing	Exa returns 401	router	a_rejected_key_turns_the_provider_off_for_every_operation
+Routing	`only` and Exa fails	router	only_never_falls_back
+Routing	`only` with a fallback list	router	only_never_falls_back
+Routing	Exa times out	router	a_timeout_is_charged_and_never_sent_to_the_same_provider_again
+Routing	Provider can't filter by domain	router	a_provider_that_cannot_filter_by_domain_is_skipped_with_a_reason
+Quota	Two calls race for the last credit	store	eight workers racing for the last credit get one
+Quota	Process killed between reserve and settle	store	kill and reopen keeps the ledger
+Quota	Octen fetch returns 403 "payment required"	router	no_fetch_quota_leaves_search_on
+Quota	Octen fetch returns 403 "payment required"	provider_octen	octen: 403 payment method is QuotaExhausted
+Quota	Provider has no known limit	router	a_provider_without_quota_or_without_a_limit_is_passed_over
+Load	One 15-second call and ten fast ones	gatewayd_smoke	one_slow_call_does_not_delay_ten_fast_ones
+Jobs	Daemon killed during a job	jobs	a killed research job goes on without paying again for finished steps
+Jobs	Daemon killed during a job	gatewayd_smoke	kill_during_a_job
+Jobs	Daemon killed during a job	joined	kill_during_a_crawl
+Jobs	Daemon killed during a job	joined	stop_during_a_crawl
+Jobs	Cancel	jobs	a cancelled research job starts no new call and keeps what it read
+Jobs	Cancel	jobs	cancelling a crawl stops it at the provider and keeps its pages
+Cache	Same query, then a different country	router	a_saved_answer_is_used_only_for_the_same_request_until_it_expires
+Cache	Entry past its time, all providers down	router	a_saved_answer_is_used_only_for_the_same_request_until_it_expires
+Cache	`force_refresh`, and each `cache clear` option	router	a_saved_answer_is_used_only_for_the_same_request_until_it_expires
+Cache	`force_refresh`, and each `cache clear` option	store	clear removes matching rows and files
+Cache	`force_refresh`, and each `cache clear` option	gatewayd	clearing the cache removes only what the filter names
+Cache	`force_refresh`, and each `cache clear` option	gatewayd_smoke	search_then_cache_then_clear
+Quota	Official balance is lower than ours	store	sqlite store follows the contract
+Quota	Calls made after the last official reading	store	sqlite store follows the contract
+Quota	Bright Data's credit count can't be read	gatewayd	Bright Data stays off until its own count was read
+Errors	Each provider's own error codes	provider_octen	octen: 403 insufficient balance is QuotaExhausted
+Errors	Each provider's own error codes	provider_octen	octen: 403 payment method is QuotaExhausted
+Errors	Each provider's own error codes	provider_tavily	tavily: 432 is QuotaExhausted
+Errors	Each provider's own error codes	provider_tavily	tavily: 433 is QuotaExhausted
+Errors	Each provider's own error codes	provider_serpapi	out of searches is quota, other 429 is rate limit
+Errors	Each provider's own error codes	provider_you	you_spend_cap_429_is_quota_exhausted
+Errors	Each provider's own error codes	provider_brave	brave_quota_limited_is_quota_exhausted
+Errors	Each provider's own error codes	provider_brave	brave_bad_key_422_is_auth_invalid
+Cache	Fallback result saved, then `only: exa`	router	a_saved_fallback_answer_is_not_used_for_only
+Jobs	Restart during a Tavily crawl	jobs	a one-reply crawl cut off by a restart fails and is not paid for twice
+Jobs	Restart during a Tavily crawl	store	repair charges open rows and ends leases
+Fetch	`localhost`, private IP, `file:`, URL with a password	safety	url table
+Fetch	`localhost`, private IP, `file:`, URL with a password	gatewayd	a private or signed link is refused before any provider call
+Fetch	Signed link	gatewayd	a private or signed link is refused before any provider call
+Fetch	200,000-character page	gatewayd	a 200,000 character page joins back exactly
+Secrets	Every provider error path	provider_exa	exa: no error contains the key
+Secrets	Every provider error path	provider_octen	octen: no error contains the key
+Secrets	Every provider error path	provider_tavily	tavily: no error contains the key
+Secrets	Every provider error path	provider_brave	no_key_in_any_error
+Secrets	Every provider error path	provider_you	no_key_in_any_error
+Secrets	Every provider error path	provider_jina	no_key_in_any_error
+Secrets	Every provider error path	provider_serpapi	no key in any error, reply or url
+Secrets	Every provider error path	provider_brightdata	no key in any error, reply or url
+Secrets	Every provider error path	provider_firecrawl	no key in any error, reply or url
+Secrets	Every provider error path	gatewayd_smoke	no_key_or_token_in_logs_database_or_replies
+MCP	Conformance tool, over HTTP and STDIO	conformance	conformance http
+MCP	Conformance tool, over HTTP and STDIO	conformance	conformance stdio
+MCP	Missing or wrong token	gatewayd	a missing or wrong token gets 401 before any tool runs
+Startup	One missing key	gatewayd_smoke	one_missing_key_turns_off_only_that_provider
