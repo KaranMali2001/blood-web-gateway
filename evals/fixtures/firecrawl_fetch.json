@@ -1,0 +1,28 @@
+{
+ "body": {
+  "success": true,
+  "data": {
+   "markdown": "# [Sayings to Test](https://sayings.example.com/)\n\n[Login](https://sayings.example.com/login)\n\n“A lamp that is never lit still knows the shape of the room around it. It waits without asking for anything.”by Ada Example\n\nTags: lampswaiting-roomspatience\n\n“A lamp that is never lit still knows the shap",
+   "metadata": {
+    "headings": [
+     {
+      "level": 1,
+      "text": "Sayings to Test"
+     }
+    ],
+    "title": "Sayings to Test",
+    "language": "en",
+    "sourceURL": "https://sayings.example.com/js/",
+    "url": "https://sayings.example.com/js/",
+    "statusCode": 200,
+    "contentType": "text/html; charset=utf-8",
+    "proxyUsed": "basic",
+    "cacheState": "hit",
+    "cachedAt": "2026-11-20T08:00:00.000Z",
+    "markdownSource": "html-conversion",
+    "creditsUsed": 1,
+    "concurrencyLimited": false
+   }
+  }
+ }
+}

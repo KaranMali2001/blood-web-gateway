@@ -1,0 +1,16 @@
+{
+ "body": {
+  "organic_results": [
+   {
+    "title": "Widgets and tasks",
+    "link": "https://docs.example.com/3/library/widget-task.html",
+    "snippet": "Widget groups: A widgets.WidgetGroup closes its waiting widgets and the body of its block when one of the widgets breaks or when ..."
+   },
+   {
+    "title": "widgets.collect vs widgets.wait (vs widgets.WidgetGroup)",
+    "link": "https://questions.example.org/questions/10001/widgets-collect-vs-widgets-wait-vs-widgets-widgetgroup",
+    "snippet": "widgets.collect and widgets.wait look alike to me: I have a pile of widgets that I want to paint/wait for (not always waiting for ..."
+   }
+  ]
+ }
+}

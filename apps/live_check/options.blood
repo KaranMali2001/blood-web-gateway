@@ -1,0 +1,111 @@
+namespace live_check
+
+priv const MAX_COUNT: u32 = 10
+priv const MAX_PAGES: u32 = 3
+priv const MAX_DEPTH: u32 = 2
+
+@derive(Copy)
+enum Op { Search, Fetch, Map, Crawl, CrawlOnce, Quota }
+
+fn Op.parse(text: str) -> Option<Op> {
+    match text {
+        "search" => .Some(.Search),
+        "fetch" => .Some(.Fetch),
+        "map" => .Some(.Map),
+        "crawl" => .Some(.Crawl),
+        "crawl-once" => .Some(.CrawlOnce),
+        "quota" => .Some(.Quota),
+        _ => .None,
+    }
+}
+
+struct Ask {
+    provider: core.ProviderId,
+    op: Op,
+    search: core.SearchRequest,
+    fetch: core.FetchRequest,
+    crawl: core.CrawlRequest,
+    cancel: bool,
+}
+
+struct BadArgs { message: str }
+
+fn split_root(args: Vec<str>) -> (str, Vec<str>) {
+    if args.len() < 2 || args[0] != "--root" {
+        return (".", args.clone())
+    }
+    (args[1].clone(), args[2..].to_vec())
+}
+
+fn parse_ask(args: Vec<str>) -> Ask fails { BadArgs } {
+    let .Some(provider) = core.ProviderId.parse(args.get_cloned(0) ?? "") else { fail BadArgs { message: USAGE } }
+    let .Some(op) = Op.parse(args.get_cloned(1) ?? "") else { fail BadArgs { message: USAGE } }
+    let target = args.get_cloned(2) ?? ""
+    if (op is .Quota) != target.trim().is_empty() || target.starts_with("--") {
+        fail BadArgs { message: USAGE }
+    }
+    let timeout_ms: u64 = if op is .CrawlOnce { 150_000 } else { 30_000 }
+    let searching = op is .Search
+    let cached = op is .Search | .Fetch
+    let crawling = op is .Map | .Crawl | .CrawlOnce
+    let ask = Ask {
+        provider,
+        op,
+        search: core.SearchRequest { query: target.clone(), num_results: 3, timeout_ms: 30_000 },
+        fetch: core.FetchRequest { url: target.clone(), timeout_ms: 30_000 },
+        crawl: core.CrawlRequest {
+            url: target.clone(), max_pages: MAX_PAGES, max_depth: MAX_DEPTH, timeout_ms,
+        },
+        cancel: false,
+    }
+    let i: u64 = 3
+    while i < args.len() {
+        let name = args[i].clone()
+        if name == "--force-refresh" && cached {
+            ask.search.force_refresh = true
+            ask.fetch.force_refresh = true
+            i += 1
+            continue
+        }
+        if name == "--patient" && searching {
+            ask.search.patient = true
+            i += 1
+            continue
+        }
+        if name == "--cancel" && op is .Crawl {
+            ask.cancel = true
+            i += 1
+            continue
+        }
+        let value = args.get_cloned(i + 1) ?? ""
+        if value.is_empty() || value.starts_with("--") {
+            fail BadArgs { message: USAGE }
+        }
+        match name {
+            "--country" if searching => { ask.search.country = .Some(value) }
+            "--language" if searching => { ask.search.language = .Some(value) }
+            "--days" if searching => { ask.search.freshness_days = .Some(number(name, value, 36_500)?) }
+            "--include" if searching => { ask.search.include_domains.push(value) }
+            "--exclude" if searching => { ask.search.exclude_domains.push(value) }
+            "--count" if searching => { ask.search.num_results = number(name, value, MAX_COUNT)? }
+            "--max-age" if cached => {
+                let age = std.num.parse_u64(value) catch { _ => fail BadArgs { message: "--max-age must be a number of seconds" } }
+                ask.search.max_age_s = .Some(age)
+                ask.fetch.max_age_s = .Some(age)
+            }
+            "--pages" if crawling => { ask.crawl.max_pages = number(name, value, MAX_PAGES)? }
+            "--depth" if crawling => { ask.crawl.max_depth = number(name, value, MAX_DEPTH)? }
+            _ => fail BadArgs { message: USAGE },
+        }
+        i += 2
+    }
+    ask
+}
+
+priv fn number(name: str, value: str, max: u32) -> u32 fails { BadArgs } {
+    let n = std.num.parse_u32(value) ?? 0
+    if n < 1 || n > max {
+        fail BadArgs { message: "$name must be 1 to $max" }
+    }
+    n
+}

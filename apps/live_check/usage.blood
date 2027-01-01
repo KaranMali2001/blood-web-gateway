@@ -1,0 +1,50 @@
+namespace live_check
+
+priv fn unit_name(u: core.Unit) -> str {
+    match u {
+        .MicroUsd => "usd",
+        .Credit => "credit",
+        .Request => "request",
+        .Token => "token",
+    }
+}
+
+fn amount_text(u: core.Usage) -> str {
+    if u.unit != .MicroUsd {
+        return "${u.amount}"
+    }
+    let digits = "${1_000_000 + u.amount % 1_000_000}"
+    "${u.amount / 1_000_000}.${digits[1..7]}"
+}
+
+fn usage_text(usage: Vec<core.Usage>) -> str {
+    let parts: Vec<str> = []
+    for u in usage {
+        parts.push("${amount_text(u)} ${unit_name(u.unit)}${if u.exact { "" } else { " (estimate)" }}")
+    }
+    if parts.is_empty() { "not reported" } else { std.text.join(parts, ", ") }
+}
+
+fn usage_lines(time: str, p: core.ProviderId, operation: str, usage: Vec<core.Usage>) -> str {
+    let out: str = ""
+    for u in usage {
+        out.push("{\"time\": \"$time\", \"provider\": \"${p.name()}\", \"operation\": \"$operation\", \"unit\": \"${unit_name(u.unit)}\", \"amount\": ${amount_text(u)}}\n")
+    }
+    out
+}
+
+/// Every call sent leaves a line, so the live call budget can be counted.
+fn charged(usage: Vec<core.Usage>, estimate: Vec<core.Usage>, billed: bool) -> Vec<core.Usage> {
+    if !usage.is_empty() {
+        return usage.clone()
+    }
+    if billed && !estimate.is_empty() {
+        return estimate.clone()
+    }
+    [core.Usage { unit: .Request, amount: if billed { 1 } else { 0 }, exact: false }]
+}
+
+/// False when the adapter refused before sending anything.
+fn was_sent(e: core.ProviderError) -> bool {
+    e.http_status is .Some(_) || e.kind is .Timeout | .ConnectFailed | .BadReply | .Other
+}

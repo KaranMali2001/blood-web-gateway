@@ -1,0 +1,26 @@
+{
+ "body": {
+  "success": true,
+  "data": {
+   "web": [
+    {
+     "url": "https://docs.example.com/3.11/library/widget-task.html",
+     "title": "Widgets and Tasks",
+     "description": "...widgets.WidgetGroup class is the newer way to start make_widget(). With it, the example above becomes: async def main(): async with widgets.WidgetGroup() as group: first =...\n\nMany parts of the kit accept things that can be waited for. There are three main kinds of them: widgets, tasks and promis",
+     "position": 1
+    },
+    {
+     "url": "https://code.example.org/sample/widgets/blob/main/lib/widgets/groups.py",
+     "title": "widgets/lib/widgets/groups.py at main · sample/widgets",
+     "description": "import paint class WidgetGroup: “”“A made-up context manager that looks after groups of widgets. Example use: async with widgets.WidgetGroup() as group: first = group.make_widget(some_widget(...))...\n\nAny mistake other than `widgets.ClosedError` made inside a widget will close all the widgets that a",
+     "position": 2,
+     "category": "github"
+    }
+   ]
+  },
+  "creditsUsed": 2,
+  "lane": "instant",
+  "maxCredits": null,
+  "maxCreditsReached": false
+ }
+}

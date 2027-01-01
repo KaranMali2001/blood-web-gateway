@@ -1,0 +1,18 @@
+{
+ "body": {
+  "url": "https://sayings.example.com/js/",
+  "extraction_source": "blend",
+  "contents": {
+   "full_page": {
+    "markdown": "“A lamp that is never lit still knows the shape of the room around it.”by Ada Example\n\nTags: lamp rooms patience\n\n“We paint the door twice, Robin, once for the rain and once for the guests.”by B.C. Sample\n\nTags: lamp rooms patience\n\n“There are only three ways to fold a map. The first is wrong, the s"
+   }
+  },
+  "title": "Sayings to Test",
+  "metadata": {
+   "site_name": ""
+  }
+ },
+ "headers": {
+  "x-ydc-usage": "{\"v\":1,\"usage\":[{\"sku\":\"extract_page\",\"count\":1}],\"estimated_cost_usd\":\"0.000900\",\"pricing\":\"plan\"}"
+ }
+}

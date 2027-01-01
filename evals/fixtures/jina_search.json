@@ -1,0 +1,32 @@
+{
+ "body": {
+  "code": 200,
+  "status": 20000,
+  "data": [
+   {
+    "title": "Widgets and tasks",
+    "url": "https://docs.example.com/3/library/widget-task.html",
+    "description": "Widget groups: A widgets.WidgetGroup closes its waiting widgets and the body of its block when one of the widgets breaks or when ...",
+    "content": "",
+    "usage": {
+     "tokens": 1100
+    }
+   },
+   {
+    "title": "Sample Widget Groups Explained",
+    "url": "https://www.example.org/sample/widget-groups-explained/",
+    "description": "This made-up article shows how to use Widget Groups in Sample. Widget groups are new in Sample 3.11",
+    "date": "Aug 14, 2025",
+    "content": "",
+    "usage": {
+     "tokens": 1100
+    }
+   }
+  ],
+  "meta": {
+   "usage": {
+    "tokens": 10000
+   }
+  }
+ }
+}

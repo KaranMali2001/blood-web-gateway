@@ -1,0 +1,30 @@
+docs	Courier send API Idempotency-Key header x-idempotency-expiration docs	courier.com
+docs	RabbitMQ consumer acknowledgements prefetch dead letter documentation	rabbitmq.com
+docs	kernel.io_uring_disabled sysctl documentation admin-guide values 0 1 2 io_uring_group	kernel.org
+docs	RFC 9110 301 Moved Permanently heuristically cacheable 302 Found	rfc-editor.org,ietf.org,httpwg.org
+docs	nginx proxy_cache_lock proxy_cache_use_stale updating documentation	nginx.org
+docs	Claude Code memory docs MEMORY.md CLAUDE.md loaded at start of every session	claude.com,anthropic.com
+docs	Codex CLI hooks PreToolUse block command docs 2026	openai.com,github.com
+docs	Excalidraw updateScene captureUpdate IMMEDIATELY EVENTUALLY NEVER history undo	excalidraw.com,github.com
+docs	pip install --dry-run executes setup.py sdist metadata arbitrary code --only-binary :all:	pypa.io,python.org
+docs	Apple Human Interface Guidelines sheets modal presentation	apple.com
+fresh	Go 1.27 release notes generic methods json/v2 garbage collector	go.dev
+fresh	npm 12 release install scripts blocked by default allowScripts changelog GitHub 2026	github.blog,npmjs.com,github.com
+fresh	axios npm compromised March 2026 plain-crypto-js postinstall maintainer account	
+fresh	render.com post-mortem October 14 2026 outage database migration	render.com
+fresh	Nx Console 18.95.0 compromised extension persistence indicators	nx.dev,github.com
+fresh	Xcode 27 iOS Simulator macOS 27.2 security vulnerability exploited December 2026	apple.com
+github	oasdiff breaking changes openapi compare two specs github action	github.com,oasdiff.com
+github	queryspy pytest N+1 query detection github action	github.com,pypi.org
+github	xcprivacy lint privacy manifest missing required reason API checker github	github.com
+github	local payment gateway emulator for tests stripe mock webhooks retries github	github.com
+arch	Google SRE book handling overload retry budget 10% per-request three attempts	sre.google
+arch	Kleppmann please stop calling databases CP or AP	kleppmann.com
+arch	Twitter home timeline fanout Redis celebrity merge at read time engineering	
+arch	Uber engineering H3 hexagonal hierarchical spatial index blog	uber.com,h3geo.org
+arch	buffer-based rate adaptation Netflix SIGCOMM paper Huang Johari McKeown	stanford.edu,acm.org,sigcomm.org
+arch	Docker Sandboxes microVM architecture why not Firecracker custom VMM macOS Hypervisor.framework	docker.com
+niche	eslogger macOS Endpoint Security events open exec command line tool requires Full Disk Access root	apple.com
+niche	agent sandbox warm pool exhausted cold start latency SandboxWarmPool Kubernetes	k8s.io,kubernetes.io,google.com,github.com
+niche	expertise reversal effect meta-analysis 2025 prior knowledge instructional assistance	
+niche	pie menus vs linear menus Fitts law study faster selection radial menu	

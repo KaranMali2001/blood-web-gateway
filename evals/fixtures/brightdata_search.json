@@ -1,0 +1,16 @@
+{
+ "body": {
+  "organic": [
+   {
+    "title": "\"TIL: widgets.WidgetGroup in Samp…\" - Notes - Ada Example",
+    "link": "https://social.example.org/@ada/100000000000000001",
+    "description": "WidgetGroup in Sample 3.11+ keeps your widgets tidy at no cost. Start several widgets together - if one breaks, the others get ...Read more"
+   },
+   {
+    "title": "Виджеты и задачи | Учебная документация 3.11",
+    "link": "https://ru.example.org/docs/sample/3.11/library/widget-task/",
+    "description": "Части набора widgets, которые помогают держать порядок, например widgets.WidgetGroup и widgets.pause() , сделаны с помощью ...Read more"
+   }
+  ]
+ }
+}

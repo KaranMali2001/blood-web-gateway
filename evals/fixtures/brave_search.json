@@ -1,0 +1,26 @@
+{
+ "body": {
+  "web": {
+   "results": [
+    {
+     "title": "Widgets and tasks — Sample 3.15.3 documentation",
+     "url": "https://docs.example.com/3/library/widget-task.html",
+     "description": "Instead, <strong>use widgets</strong>. The widgets. WidgetGroup class is the newer way to start make_widget().",
+     "extra_snippets": [
+      "Note that this way never waits for the widgets, so when one breaks, nobody asks why and the shop writes a “Widget was never collected” line once the widget is thrown away. To prevent this, use widgets.WidgetGroup, which holds on to every widget, waits for each one and passes on what went wrong in an",
+      "If close() is called before the group is opened, the group closes as soon as it opens. This helps when one part of a program hands an unused widgets.WidgetGroup to another part and wants to be able to stop whatever is painted inside it later on. A closed group cannot be opened a second time, so make"
+     ]
+    },
+    {
+     "title": "Widgets and Tasks — Sample 3.12.16 documentation",
+     "url": "https://docs.example.com/3.12/library/widget-task.html",
+     "description": "A newer way to make widgets side by side and wait until they are ready is <strong>widgets</strong>.",
+     "extra_snippets": [
+      "WidgetGroup gives firmer promises than collect when widgets are nested inside widgets: if one widget (or a widget that it made) breaks, WidgetGroup will, while collect will not, stop all the widgets that are still waiting). ... import widgets async def paint(name, colour) and then the long example g",
+      "The widgets.WidgetGroup class is the newer way to start make_widget()."
+     ]
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,38 @@
+{
+ "body": {
+  "results": {
+   "web": [
+    {
+     "url": "https://docs.example.com/3/library/widget-task.html",
+     "title": "Widgets and tasks — Sample 3.15.3 documentation",
+     "description": "Note that this way never waits for the widgets, so when one breaks, nobody asks why and the shop writes a “Widget was never collected” line once the widget is thrown away. To prevent this, use widgets.WidgetGroup, which holds on to every widget, waits for each one and passes on what went wrong in an",
+     "thumbnail_url": "https://docs.example.com/3.15/_images/previews/widget-task_00000001.png",
+     "original_thumbnail_url": "https://docs.example.com/3.15/_images/previews/widget-task_00000001.png",
+     "page_age": "2026-09-09T08:00:00",
+     "snippets": [
+      "Note that this way never waits for the widgets, so when one breaks, nobody asks why and the shop writes a “Widget was never collected” line once the widget is thrown away. To prevent this, use widgets.WidgetGroup, which holds on to every widget, waits for each one and passes on what went wrong in an",
+      "If close() is called before the group is opened, the group closes as soon as it opens. This helps when one part of a program hands an unused widgets.WidgetGroup to another part and wants to be able to stop whatever is painted inside it later on. A closed group cannot be opened a second time, so make"
+     ]
+    },
+    {
+     "url": "https://questions.example.org/questions/10001/widgets-collect-vs-widgets-wait-vs-widgets-widgetgroup",
+     "title": "sample - widgets.collect vs widgets.wait (vs widgets.WidgetGroup) ...",
+     "description": "Although alike in most cases (\"paint and collect many widgets\"), each one has something of its own for other cases (and see also WidgetGroup for Sample 3.11+ below): Gives back a Promise, so that widgets can be put in larger groups: import widgets from printer import show import random and the rest ",
+     "thumbnail_url": "https://questions.example.org/img/x?v=000000000001",
+     "original_thumbnail_url": "https://questions.example.org/img/x?v=000000000001",
+     "snippets": [
+      "Although alike in most cases (\"paint and collect many widgets\"), each one has something of its own for other cases (and see also WidgetGroup for Sample 3.11+ below): Gives back a Promise, so that widgets can be put in larger groups: import widgets from printer import show import random and the rest ",
+      "Since Sample 3.11 there is one more part like these, widgets.WidgetGroup."
+     ]
+    }
+   ]
+  },
+  "metadata": {
+   "query": "sample widgets WidgetGroup documentation",
+   "latency": 0.25
+  }
+ },
+ "headers": {
+  "x-ydc-usage": "{\"v\":1,\"usage\":[{\"sku\":\"web_search\",\"count\":1}],\"estimated_cost_usd\":\"0.005000\",\"pricing\":\"plan\"}"
+ }
+}

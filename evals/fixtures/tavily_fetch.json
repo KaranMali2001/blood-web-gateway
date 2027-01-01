@@ -1,0 +1,17 @@
+{
+ "body": {
+  "results": [
+   {
+    "url": "https://sayings.example.com/js/",
+    "title": "Sayings to Test",
+    "raw_content": "# [Sayings to Test](https://sayings.example.com/)\n\n[Login](https://sayings.example.com/login)\n\n“A lamp that is never lit still knows the shape of the room around it. It waits without asking for anything.”by Ada Example\n\nTags: [lamps](https://sayings.example.com/js/)[waiting-rooms](https://sayings.ex",
+    "images": []
+   }
+  ],
+  "failed_results": [],
+  "response_time": 0.01,
+  "usage": {
+   "credits": 0
+  }
+ }
+}

@@ -1,0 +1,184 @@
+namespace live_check
+
+priv fn keys() -> std.Map<core.ProviderId, core.ProviderConfig> {
+    read_keys("# a comment\n#EXA_API_KEY=k-old\n\nTAVILY_API_KEY=k-tav+1\nexport BRAVE_API_KEY=k-bra\nYOU_API_KEY=\"k-you\"\nJINA_API_KEY='k-jin'\n OCTEN_API_KEY = k-oct= \nSERPAPI_API_KEY=k-ser\nBRIGHTDATA_API_KEY=k-bri\nFIRECRAWL_API_KEY=k-fir\nexport EXA_API_KEY=\"k-exa\"\nOPENAI_API_KEY=k-other\nno equals sign\n")
+}
+
+test "all nine keys are read from .env lines" {
+    let all = keys()
+    for p in core.ProviderId.all() {
+        assert all.contains(p)
+    }
+    assert all.get(.BrightData)?.zone == "gateway_serp"
+    assert all.get(.Exa)?.key.expose() == "k-exa"
+    assert all.get(.Brave)?.key.expose() == "k-bra"
+    assert all.get(.You)?.key.expose() == "k-you"
+    assert all.get(.Jina)?.key.expose() == "k-jin"
+    assert all.get(.Octen)?.key.expose() == "k-oct="
+    assert read_keys("EXA_API_KEY=\nJINA_API_KEY=''\n").is_empty()
+}
+
+test "every key is redacted, also URL-encoded" {
+    assert redact_all("a k-exa b k-tav%2B1 c k-tav+1", keys()) == "a <REDACTED> b <REDACTED> c <REDACTED>"
+}
+
+priv fn output(script: core.FakeProviders, args: Vec<str>) -> (u8, str, str) fails { std.Malformed } {
+    let state = std.sync.Shared.new_mutex<core.FakeProviders>(script.clone())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { std.sys.Stdio.Capture, std.sys.MemFs(), std.sys.Clock.Test, core.Providers.Fake(state) } {
+        let code = run(args, keys(), "/usage.jsonl")
+        (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Fs.read_text("/usage.jsonl") ?? "")
+    }
+}
+
+test "a search prints three redacted results and logs its usage" {
+    let hits: Vec<core.SearchHit> = []
+    for i in 1..=5 {
+        hits.push(core.fake_hit(.Exa, "https://a.com/$i?k=k-bra", i.to_u32()))
+    }
+    let script = core.FakeProviders {}
+    script.search.insert(.Exa, [.Ok(core.Reply { value: move hits, usage: [core.Usage { unit: .MicroUsd, amount: 7_000, exact: true }] })])
+    let (code, out, log) = output(script, ["exa", "search", "q"])?
+    assert code == 0
+    assert out.contains("https://a.com/3?k=<REDACTED>")
+    assert !out.contains("a.com/4")
+    assert out.contains("usage: 0.007000 usd\n")
+    assert log == "{\"time\": \"1970-01-01T00:00:00Z\", \"provider\": \"exa\", \"operation\": \"search\", \"unit\": \"usd\", \"amount\": 0.007000}\n"
+}
+
+test "a provider error hides its message, and a refused call is not logged" {
+    let script = core.FakeProviders {}
+    script.search.insert(.Brave, [
+        .Err(core.ProviderError { kind: .ServerError, http_status: .Some(503), message: "raw body", may_have_billed: true }),
+    ])
+    let (code, out, log) = output(script, ["brave", "search", "q"])?
+    assert code == 1
+    assert out.starts_with("error: ErrorKind.ServerError, HTTP 503\n")
+    assert log.contains("\"amount\": 1}")
+
+    let (_, refused, empty) = output(core.FakeProviders {}, ["exa", "quota"])?
+    assert refused.starts_with("error: ErrorKind.Unsupported")
+    assert empty == ""
+}
+
+test "every option reaches its request" {
+    let s = parse_ask(["exa", "search", "q", "--country", "IN", "--language", "hi", "--days", "7", "--include", "a.com", "--include", "b.com",
+        "--exclude", "c.com", "--count", "10", "--max-age", "60", "--force-refresh", "--patient"])?.search
+    assert s == core.SearchRequest {
+        query: "q", num_results: 10, freshness_days: .Some(7), country: .Some("IN"), language: .Some("hi"),
+        include_domains: ["a.com", "b.com"], exclude_domains: ["c.com"], max_age_s: .Some(60), force_refresh: true,
+        timeout_ms: 30_000, patient: true,
+    }
+    assert !parse_ask(["exa", "search", "q"])?.search.patient
+    let f = parse_ask(["exa", "fetch", "https://a.com", "--force-refresh", "--max-age", "0"])?.fetch
+    assert f == core.FetchRequest { url: "https://a.com", max_age_s: .Some(0), force_refresh: true, timeout_ms: 30_000 }
+    let c = parse_ask(["tavily", "crawl-once", "https://a.com", "--pages", "2", "--depth", "1"])?.crawl
+    assert c == core.CrawlRequest { url: "https://a.com", max_pages: 2, max_depth: 1, timeout_ms: 150_000 }
+}
+
+test "bad or too large arguments are refused before any call" {
+    let bad: Vec<Vec<str>> = [
+        ["exa", "search"], ["exa", "search", "--count"], ["nope", "search", "q"], ["exa", "quota", "q"],
+        ["exa", "search", "q", "--count", "11"], ["exa", "search", "q", "--count", "0"], ["exa", "search", "q", "--days", "x"],
+        ["exa", "search", "q", "--country"], ["exa", "search", "q", "--pages", "1"], ["exa", "fetch", "u", "--count", "1"],
+        ["tavily", "map", "u", "--pages", "4"], ["tavily", "crawl", "u", "--pages", "4"], ["tavily", "crawl-once", "u", "--depth", "3"],
+        ["exa", "search", "q", "extra"], ["exa", "fetch", "u", "--patient"], ["firecrawl", "map", "u", "--cancel"],
+        ["exa", "search", "q", "--cancel"],
+    ]
+    for args in bad {
+        let (code, out, log) = output(core.FakeProviders {}, args)?
+        assert code == 2 && out == "" && log == ""
+    }
+}
+
+test "a search reply shows its facts, dates and every host" {
+    let hits: Vec<core.SearchHit> = []
+    for i in 1..=5 {
+        hits.push(core.fake_hit(.Exa, "https://h$i.com/", i.to_u32()))
+    }
+    hits[0].published_at = .Some("2026-12-25")
+    let script = core.FakeProviders {}
+    script.search.insert(.Exa, [.Ok(core.Reply {
+        value: move hits, not_applied: ["language"], post_filtered: ["include_domains", "freshness"], dropped: 2, maybe_provider_cached: true,
+    })])
+    let (_, out, _) = output(script, ["exa", "search", "q", "--count", "5"])?
+    assert out.contains("5 results | not_applied: language | post_filtered: include_domains, freshness (not a standard name) | dropped: 2 | maybe_provider_cached: true\n")
+    assert out.contains("| https://h1.com/ | 2026-12-25 | text\n")
+    assert out.contains("| https://h3.com/ | no date | text\n")
+    assert !out.contains("https://h4.com/")
+    assert out.contains("hosts: h1.com, h2.com, h3.com, h4.com, h5.com\n")
+}
+
+test "a key at the cut of a long line does not leak in part" {
+    let title: str = "x".repeat(97)
+    title.push("k-exa")
+    let script = core.FakeProviders {}
+    script.fetch.insert(.Exa, [.Ok(core.Reply { value: core.FetchedPage { title: .Some(title), text: "t", url: "https://a.com" } })])
+    let (_, out, _) = output(script, ["exa", "fetch", "https://a.com"])?
+    assert out.contains("x<RE |") && !out.contains("k-e")
+}
+
+priv fn batch(pages: u64, done: bool, usage: Vec<core.Usage>) -> std.Result<core.Reply<core.CrawlBatch>, core.ProviderError> {
+    let list: Vec<core.FetchedPage> = []
+    for i in 0..pages {
+        list.push(core.FetchedPage { title: .Some("page $i"), text: "k-fir", url: "https://a.com/$i" })
+    }
+    .Ok(core.Reply { value: core.CrawlBatch { pages: list, done, cursor: if done { .None } else { .Some("c") } }, usage: usage.clone() })
+}
+
+test "a crawl logs every call and its cost once" {
+    let script = core.FakeProviders { batches: [batch(0, false, []), batch(2, false, []), batch(2, true, [core.Usage { unit: .Credit, amount: 4, exact: true }])] }
+    let (code, out, log) = output(script, ["firecrawl", "crawl", "https://a.com"])?
+    assert code == 0
+    assert log.lines().len() == 4
+    assert log.lines()[0].contains("\"operation\": \"start_crawl\", \"unit\": \"request\", \"amount\": 0}")
+    assert log.lines()[3].contains("\"operation\": \"poll_crawl\", \"unit\": \"credit\", \"amount\": 4}")
+    assert log.split("credit").len() == 2
+    assert out.split("| <REDACTED>\n").len() == 4
+    assert !out.contains("cancelled")
+    assert out.contains("usage: 4 credit\n")
+}
+
+test "a crawl that is not done in 90 seconds is cancelled and charged its estimate" {
+    let batches: Vec<std.Result<core.Reply<core.CrawlBatch>, core.ProviderError>> = []
+    for _ in 0u64..40 {
+        batches.push(batch(0, false, []))
+    }
+    let (code, out, log) = output(core.FakeProviders { batches: move batches }, ["firecrawl", "crawl", "https://a.com", "--pages", "2"])?
+    assert code == 1
+    assert out.contains("the crawl was cancelled")
+    assert out.contains("time: 90000 ms")
+    let lines = log.lines()
+    assert lines.len() == 20
+    assert lines[19].contains("\"operation\": \"cancel_crawl\", \"unit\": \"request\", \"amount\": 2}")
+}
+
+test "a failed poll cancels the crawl" {
+    let script = core.FakeProviders { batches: [.Err(core.ProviderError { kind: .ServerError, http_status: .Some(500), message: "raw body" })] }
+    let (code, out, log) = output(script, ["firecrawl", "crawl", "https://a.com"])?
+    assert code == 1 && !out.contains("raw body")
+    assert log.lines().len() == 3
+    assert log.lines()[2].contains("cancel_crawl")
+}
+
+test "map and crawl-once print three lines and log one call" {
+    let (code, out, log) = output(core.FakeProviders {}, ["tavily", "map", "https://a.com"])?
+    assert code == 0 && out.contains("1 URLs | not_applied: none") && log.contains("\"operation\": \"map\"")
+    let (_, pages, once) = output(core.FakeProviders { batches: [batch(5, true, [])] }, ["tavily", "crawl-once", "https://a.com"])?
+    assert pages.contains("https://a.com/2") && !pages.contains("https://a.com/3")
+    assert once.lines().len() == 1 && once.contains("\"operation\": \"crawl_once\"")
+}
+
+test "--cancel cancels a crawl at once, without a poll" {
+    let (code, out, log) = output(core.FakeProviders { batches: [batch(2, true, [])] }, ["firecrawl", "crawl", "https://a.com", "--cancel", "--pages", "2"])?
+    assert code == 0
+    assert out.contains("cancelled at once, as asked\n") && out.contains("time: 0 ms")
+    let lines = log.lines()
+    assert lines.len() == 2
+    assert lines[0].contains("start_crawl") && lines[1].contains("\"operation\": \"cancel_crawl\"")
+}
+
+test "the folder comes from --root, or is the current one" {
+    assert split_root(["--root", "/tmp/a", "exa", "quota"]) == ("/tmp/a", ["exa", "quota"])
+    assert split_root(["exa", "quota"]) == (".", ["exa", "quota"])
+}

@@ -1,0 +1,59 @@
+namespace live_check
+
+priv fn provider_named(name: str) -> Option<core.ProviderId> {
+    match name {
+        "EXA_API_KEY" => .Some(.Exa),
+        "OCTEN_API_KEY" => .Some(.Octen),
+        "TAVILY_API_KEY" => .Some(.Tavily),
+        "BRAVE_API_KEY" => .Some(.Brave),
+        "YOU_API_KEY" => .Some(.You),
+        "JINA_API_KEY" => .Some(.Jina),
+        "SERPAPI_API_KEY" => .Some(.SerpApi),
+        "BRIGHTDATA_API_KEY" => .Some(.BrightData),
+        "FIRECRAWL_API_KEY" => .Some(.Firecrawl),
+        _ => .None,
+    }
+}
+
+priv fn unquoted(value: str) -> str {
+    for quote in ["\"", "'"] {
+        if value.len() > 1 && value.starts_with(quote) && value.ends_with(quote) {
+            return value[1..value.len() - 1].clone()
+        }
+    }
+    value.clone()
+}
+
+/// Reads the `NAME_API_KEY=value` lines of a `.env` file. Other lines are skipped and never shown.
+fn read_keys(text: str) -> std.Map<core.ProviderId, core.ProviderConfig> {
+    let out: std.Map<core.ProviderId, core.ProviderConfig> = std.Map.new()
+    for line in text.lines() {
+        let trimmed = line.trim()
+        let assignment = std.text.strip_prefix(trimmed, "export ") catch { std.NotFound => trimmed.clone() }
+        let parts = std.text.splitn(assignment, "=", 2)
+        if parts.len() != 2 {
+            continue
+        }
+        let key = unquoted(parts[1].trim())
+        if key.is_empty() {
+            continue
+        }
+        if provider_named(parts[0].trim()) is .Some(p) {
+            out.insert(p, core.ProviderConfig {
+                key: std.Redacted.new(key),
+                zone: if p == .BrightData { "gateway_serp" } else { "" },
+            })
+        }
+    }
+    out
+}
+
+fn redact_all(text: str, keys: std.Map<core.ProviderId, core.ProviderConfig>) -> str {
+    let out = text.clone()
+    for p in core.ProviderId.all() {
+        if keys.get_view(p) is .Some(c) {
+            out = provider_kit.redact(out, c.key.expose())
+        }
+    }
+    out
+}

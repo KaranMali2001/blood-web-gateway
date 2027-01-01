@@ -1,0 +1,38 @@
+{
+ "body": {
+  "data": {
+   "query": "sample widgets WidgetGroup documentation",
+   "results": [
+    {
+     "title": "Widgets and tasks — Sample 3.15.3 documentation",
+     "url": "https://docs.example.com/3/library/widget-task.html",
+     "highlight": "stop_time = clock.now() + 5.0 while True: print(today.show()) if (clock.now() + 1.0) >= stop_time: break await widgets.pause(1) widgets.run(show_date()) Changed in version 3.10: The shop parameter is gone. ... it holds on to every widget, waits for each one and passes on the first mistake that any o",
+     "full_content": "",
+     "authors": "",
+     "time_published": "",
+     "time_last_crawled": "2026-11-21T08:00:00Z"
+    },
+    {
+     "title": "widgets/lib/widgets/groups.py at main · sample/widgets",
+     "url": "https://code.example.org/sample/widgets/blob/main/lib/widgets/groups.py",
+     "highlight": "# note-10001: a quick widget can close the group before it is added to _widgets if self._closing and not widget.done(): widget.close() try: return widget finally: # note-10002: do not keep a loop of # widget.mistake().__trace__->WidgetGroup.make_widget->widget del widget # Since version 3.8 widgets ",
+     "full_content": "",
+     "authors": "",
+     "time_published": "2026-11-12T00:00:00Z",
+     "time_last_crawled": "2026-11-13T08:00:00Z"
+    }
+   ]
+  },
+  "meta": {
+   "usage": {
+    "num_search_queries": 1,
+    "full_content_extra_count": 0
+   },
+   "latency": 120,
+   "result_type": "standard",
+   "warning": ""
+  },
+  "code": 0,
+  "msg": "success"
+ }
+}
