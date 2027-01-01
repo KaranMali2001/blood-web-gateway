@@ -1,0 +1,235 @@
+namespace core
+
+pub const DASHBOARD_DAYS: u64 = 30
+pub const DASHBOARD_CALLS: u64 = 50
+pub const DASHBOARD_JOBS: u64 = 20
+
+/// `day_starts` holds the reader's last `DASHBOARD_DAYS` midnights, oldest first. The period is the last `days` of them.
+@derive(std.Eq, std.Show)
+pub struct DashboardQuery {
+    pub now_ms: i64,
+    pub day_starts: Vec<i64>,
+    pub days: u64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum CallResult {
+    Running,
+    Ok,
+    Failed { kind: ErrorKind },
+    /// The gateway stopped before the answer came, so the estimate is charged.
+    CutOff,
+}
+
+/// What one provider did in the period. `imported` is spending from before the gateway, never a call.
+@derive(std.Eq, std.Show, Copy)
+pub struct ProviderUsage {
+    pub provider: ProviderId,
+    pub calls: u64 = 0,
+    pub failed: u64 = 0,
+    pub cost: JobCost = JobCost {},
+    pub imported: JobCost = JobCost {},
+}
+
+/// Calls only, without imported spending.
+@derive(std.Eq, std.Show, Copy)
+pub struct DayCost {
+    pub start_ms: i64,
+    pub provider: ProviderId,
+    pub cost: JobCost = JobCost {},
+}
+
+@derive(std.Eq, std.Show)
+pub struct RecentCall {
+    pub at_ms: i64,
+    pub provider: ProviderId,
+    pub operation: Operation,
+    pub latency_ms: Option<u64>,
+    pub cost: JobCost = JobCost {},
+    pub result: CallResult,
+    pub fallback_reason: Option<str>,
+    pub in_job: bool,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RecentJob {
+    pub kind: str,
+    pub status: JobStatus,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    pub cost: JobCost = JobCost {},
+    pub error: Option<str>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct CacheLookups {
+    pub operation: Operation,
+    pub hits: u64 = 0,
+    pub misses: u64 = 0,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CacheUse {
+    pub entries: u64 = 0,
+    pub bytes: u64 = 0,
+    pub max_bytes: Option<u64> = .None,
+    pub lookups: Vec<CacheLookups> = [],
+    /// The first day with a counted lookup.
+    pub counted_since_ms: Option<i64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Dashboard {
+    pub quota: Vec<QuotaView> = [],
+    pub states: Vec<(ProviderId, Operation, ProviderState)> = [],
+    pub usage: Vec<ProviderUsage> = [],
+    pub days: Vec<DayCost> = [],
+    pub recent: Vec<RecentCall> = [],
+    pub jobs: Vec<RecentJob> = [],
+    pub jobs_running: u64 = 0,
+    pub jobs_queued: u64 = 0,
+    pub cache: CacheUse = CacheUse {},
+}
+
+/// Which of `day_starts` a time falls in, or `.None` before the first.
+pub fn DashboardQuery.day_of(q: DashboardQuery, at_ms: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..q.day_starts.len() {
+        if q.day_starts[i] <= at_ms { found = .Some(i) }
+    }
+    found
+}
+
+priv fn DashboardQuery.in_period(q: DashboardQuery, day: u64) -> bool {
+    day + q.days >= q.day_starts.len()
+}
+
+/// Cache lookups are saved under the daemon's own midnight. Half a day of slack keeps a day in the
+/// reader's period when the two midnights differ, as on a clock change.
+pub fn DashboardQuery.lookups_after_ms(q: DashboardQuery) -> i64 {
+    q.day_starts[q.day_starts.len().saturating_sub(q.days)] - 43_200_000
+}
+
+priv fn usage_row(mut d: Dashboard, p: ProviderId) -> u64 {
+    for i in 0..d.usage.len() {
+        if d.usage[i].provider == p { return i }
+    }
+    d.usage.push(ProviderUsage { provider: p })
+    d.usage.len() - 1
+}
+
+pub fn Dashboard.add_calls(mut d: Dashboard, q: DashboardQuery, day: u64, p: ProviderId, calls: u64, failed: u64) {
+    if q.in_period(day) {
+        let i = usage_row(mut d, p)
+        d.usage[i].calls += calls
+        d.usage[i].failed += failed
+    }
+}
+
+pub fn Dashboard.add_cost(mut d: Dashboard, q: DashboardQuery, limits: Vec<Limit>, day: u64, p: ProviderId, imported: bool, u: Usage) {
+    if q.in_period(day) {
+        let i = usage_row(mut d, p)
+        if imported { d.usage[i].imported.add(limits, p, u) } else { d.usage[i].cost.add(limits, p, u) }
+    }
+    if imported || u.amount == 0 { return }
+    let start_ms = q.day_starts[day]
+    for i in 0..d.days.len() {
+        if d.days[i].start_ms == start_ms && d.days[i].provider == p {
+            d.days[i].cost.add(limits, p, u)
+            return
+        }
+    }
+    let row = DayCost { start_ms, provider: p }
+    row.cost.add(limits, p, u)
+    d.days.push(row)
+}
+
+/// One limit at the prices in the settings.
+@derive(std.Eq, std.Show, Copy)
+pub struct LimitLeft {
+    pub provider: ProviderId,
+    pub unit: Unit,
+    pub cap_micro_usd: u64,
+    pub left_micro_usd: u64,
+    /// `.None` when searches are not counted in this unit.
+    pub searches_left: Option<u64>,
+    pub renews: bool,
+}
+
+/// What one usable provider adds to the sums. With several limits, the one that stops it first.
+@derive(std.Eq, std.Show, Copy)
+pub struct ProviderLeft {
+    pub provider: ProviderId,
+    pub cap_micro_usd: u64 = 0,
+    pub left_micro_usd: u64 = 0,
+    pub searches_left: Option<u64> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct QuotaTotals {
+    pub limits: Vec<LimitLeft> = [],
+    pub providers: Vec<ProviderLeft> = [],
+    pub cap_micro_usd: u64 = 0,
+    pub left_micro_usd: u64 = 0,
+    pub searches_left: u64 = 0,
+    pub renewing_micro_usd: u64 = 0,
+    pub once_micro_usd: u64 = 0,
+}
+
+/// `unusable` providers are left out of `providers` and the sums. `search_refused` ones keep their dollars but have no searches left.
+pub fn quota_totals(limits: Vec<Limit>, quota: Vec<QuotaView>, unusable: Vec<ProviderId>, search_refused: Vec<ProviderId>, now_ms: i64) -> QuotaTotals needs { Providers } {
+    let t = QuotaTotals {}
+    for p in ProviderId.all() {
+        let estimate = Providers.estimate_search(p, SearchRequest { query: "a", num_results: 10 })
+        let can_search = Providers.capabilities(p).search.supported
+        let (known, used_up, renews) = (false, false, false)
+        let searches: Option<u64> = .None
+        let uncounted = false
+        let sum = ProviderLeft { provider: p }
+        for l in limits {
+            if l.provider != p { continue }
+            let available: u64 = 0
+            for q in quota {
+                if q.provider == p && q.unit == l.unit { available = q.available }
+            }
+            let row = LimitLeft {
+                provider: p,
+                unit: l.unit,
+                cap_micro_usd: cost_micro_usd(l.cap, l.nano_usd_per_unit),
+                left_micro_usd: cost_micro_usd(available, l.nano_usd_per_unit),
+                searches_left: if !can_search { .None } else if search_refused.contains(p) { .Some(0) } else { searches_in(available, l.unit, estimate) },
+                renews: !(l.reset is .Once { .. }),
+            }
+            t.limits.push(row)
+            used_up = used_up || available == 0
+            match row.searches_left {
+                .Some(n) => searches = .Some(std.num.min(n, searches ?? n)),
+                .None => uncounted = true,
+            }
+            let ended = if l.reset is .Once { at_ms } { at_ms > 0 && at_ms <= now_ms } else { false }
+            if !ended && (!known || row.left_micro_usd < sum.left_micro_usd) {
+                sum.cap_micro_usd = row.cap_micro_usd
+                sum.left_micro_usd = row.left_micro_usd
+                renews = row.renews
+                known = true
+            }
+        }
+        if !limits.any({ l => l.provider == p }) || unusable.contains(p) { continue }
+        // The ledger refuses every call of a provider once one of its limits is empty.
+        if used_up { sum.left_micro_usd = 0 }
+        sum.searches_left = if uncounted { .None } else { searches }
+        t.cap_micro_usd = t.cap_micro_usd.saturating_add(sum.cap_micro_usd)
+        t.left_micro_usd = t.left_micro_usd.saturating_add(sum.left_micro_usd)
+        t.searches_left = t.searches_left.saturating_add(sum.searches_left ?? 0)
+        if renews { t.renewing_micro_usd = t.renewing_micro_usd.saturating_add(sum.cap_micro_usd) } else { t.once_micro_usd = t.once_micro_usd.saturating_add(sum.cap_micro_usd) }
+        t.providers.push(sum)
+    }
+    t
+}
+
+priv fn searches_in(available: u64, unit: Unit, estimate: Vec<Usage>) -> Option<u64> {
+    for u in estimate {
+        if u.unit == unit && u.amount > 0 { return .Some(available / u.amount) }
+    }
+    .None
+}

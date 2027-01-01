@@ -1,0 +1,51 @@
+namespace safety
+
+priv const MAX_SETTINGS_BYTES: u64 = 262_144
+
+@derive(std.Eq, std.Show)
+pub enum SetupError {
+    Missing { path: str },
+    Unsafe { path: str, message: str },
+    Invalid { path: str, message: str },
+}
+
+/// One line for a person. Holds the path, never what the file says.
+pub fn SetupError.text(e: SetupError) -> str {
+    match e {
+        .Missing { path } => "$path is missing",
+        .Unsafe { path, message } => "$path: $message",
+        .Invalid { path, message } => "$path: $message",
+    }
+}
+
+priv fn read_error(path: str, e: std.sys.IoError) -> SetupError {
+    if e.kind == .NotFound {
+        SetupError.Missing { path: path.clone() }
+    } else {
+        SetupError.Invalid { path: path.clone(), message: "cannot be read" }
+    }
+}
+
+pub struct Loaded { pub settings: Settings, pub redactor: Redactor }
+
+/// Reads `<dir>/gateway.toml` and `<dir>/secrets.json`. `dir` is a full path; the daemon resolves `~`.
+pub fn load(dir: str) -> Loaded needs { std.sys.Fs } fails { SetupError } {
+    let path = std.path.join(dir, "gateway.toml")
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SETTINGS_BYTES) catch { e => fail read_error(path, e) }
+    let text = bytes.to_str() catch { _ => fail SetupError.Invalid { path: path.clone(), message: "cannot be read" } }
+    let secrets_result = try load_secrets(std.path.join(dir, "secrets.json"))
+    let (secrets, problem): (Secrets, Option<str>) = match move secrets_result {
+        .Ok(s) => (s, .None),
+        .Err(e) => (Secrets.empty(), .Some(e.text())),
+    }
+    let settings = parse_settings(text, secrets)?
+    if problem is .Some(why) {
+        for i in 0..settings.providers.len() {
+            if settings.providers[i].off_reason == .Some(NO_KEY) {
+                settings.providers[i].off_reason = .Some("$NO_KEY ($why)")
+            }
+        }
+        settings.warnings.push(why.clone())
+    }
+    Loaded { settings: settings, redactor: Redactor.new(secrets.all()) }
+}

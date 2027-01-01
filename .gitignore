@@ -1,0 +1,13 @@
+api.txt
+.env
+secrets.json
+state.json
+.state.lock
+.state-*
+evals/usage.jsonl
+evals/runs/
+.claude/settings.local.json
+__pycache__/
+*.sqlite
+*.sqlite-*
+/build/

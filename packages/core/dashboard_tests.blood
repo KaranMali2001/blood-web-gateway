@@ -1,0 +1,68 @@
+namespace core
+
+priv layer Providers.Estimates: Providers needs { Providers } {
+    fn estimate_search(p: ProviderId, _req: SearchRequest) -> Vec<Usage> {
+        match p {
+            .Exa | .You => [Usage { unit: .MicroUsd, amount: 7_000, exact: false }],
+            .Jina => [Usage { unit: .Token, amount: 10_000, exact: false }],
+            .Firecrawl => [Usage { unit: .Credit, amount: 2, exact: false }, Usage { unit: .Request, amount: 1, exact: false }],
+            .Octen => [Usage { unit: .Credit, amount: 1, exact: false }],
+            .SerpApi => [Usage { unit: .Request, amount: 1, exact: false }, Usage { unit: .Credit, amount: 1, exact: false }],
+            _ => [Usage { unit: .Request, amount: 1, exact: false }],
+        }
+    }
+    ..
+}
+
+test "the total is what can still be used, and nothing counts twice" {
+    let memory = std.sync.Shared.new_mutex<MemoryState>(MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let fakes = std.sync.Shared.new_mutex<FakeProviders>(FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let limits: Vec<Limit> = [
+        Limit { provider: .Exa, unit: .MicroUsd, cap: 10_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        Limit { provider: .Octen, unit: .Request, cap: 1_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000_000 },
+        Limit { provider: .Tavily, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 8_000_000 },
+        Limit { provider: .You, unit: .MicroUsd, cap: 9_990_000, reset: .Once { at_ms: T0 }, nano_usd_per_unit: 1_000 },
+        Limit { provider: .Jina, unit: .Token, cap: 9_846_746, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 50 },
+        Limit { provider: .Brave, unit: .Request, cap: 100, reset: .MonthStart, nano_usd_per_unit: 5_000_000 },
+        Limit { provider: .Brave, unit: .Token, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 1_000_000 },
+        Limit { provider: .SerpApi, unit: .Request, cap: 250, reset: .Once { at_ms: T0 }, nano_usd_per_unit: 25_000_000 },
+        Limit { provider: .SerpApi, unit: .Credit, cap: 100, reset: .MonthStart, nano_usd_per_unit: 25_000_000 },
+        Limit { provider: .BrightData, unit: .Request, cap: 4_500, reset: .MonthStart, nano_usd_per_unit: 1_500_000 },
+        Limit { provider: .Firecrawl, unit: .Credit, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 2_000_000 },
+        Limit { provider: .Firecrawl, unit: .Request, cap: 50, reset: .MonthStart, nano_usd_per_unit: 2_000_000 },
+    ]
+    provide { Store.Memory(memory), Providers.Fake(fakes) } { provide { Providers.Estimates } {
+        Store.set_limits(limits)?
+        Store.import_opening("before", .Exa, [Usage { unit: .MicroUsd, amount: 480_000, exact: true }], T0)?
+        Store.record_official(.BrightData, OfficialQuota { unit: .Request, remaining: 100 }, T0)?
+        let t = quota_totals(limits, Store.quota(T0)?, [.Tavily], [], T0)
+        assert t.providers == [
+            ProviderLeft { provider: .Exa, cap_micro_usd: 10_000_000, left_micro_usd: 9_520_000, searches_left: .Some(1_360) },
+            ProviderLeft { provider: .Octen, cap_micro_usd: 1_000_000, left_micro_usd: 1_000_000, searches_left: .None },
+            ProviderLeft { provider: .Brave, cap_micro_usd: 500_000, left_micro_usd: 500_000, searches_left: .None },
+            ProviderLeft { provider: .You, cap_micro_usd: 0, left_micro_usd: 0, searches_left: .Some(0) },
+            ProviderLeft { provider: .Jina, cap_micro_usd: 492_338, left_micro_usd: 492_338, searches_left: .Some(984) },
+            ProviderLeft { provider: .SerpApi, cap_micro_usd: 2_500_000, left_micro_usd: 0, searches_left: .Some(0) },
+            ProviderLeft { provider: .BrightData, cap_micro_usd: 6_750_000, left_micro_usd: 150_000, searches_left: .Some(100) },
+            ProviderLeft { provider: .Firecrawl, cap_micro_usd: 100_000, left_micro_usd: 100_000, searches_left: .Some(50) },
+        ]
+        assert (t.cap_micro_usd, t.left_micro_usd, t.searches_left) == (21_342_338, 11_762_338, 2_494)
+        assert (t.renewing_micro_usd, t.once_micro_usd) == (19_850_000, 1_492_338)
+    } }
+}
+
+test "a cap near the top of u64 does not overflow the total" {
+    let fakes = std.sync.Shared.new_mutex<FakeProviders>(FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let (limits, quota): (Vec<Limit>, Vec<QuotaView>) = ([], [])
+    for provider in [ProviderId.Brave, ProviderId.SerpApi] {
+        limits.push(Limit { provider, unit: .Request, cap: std.u64.MAX, reset: .MonthStart, nano_usd_per_unit: 25_000_000 })
+        quota.push(QuotaView { provider, unit: .Request, cap: std.u64.MAX, used: 0, available: std.u64.MAX })
+    }
+    provide { Providers.Fake(fakes) } {
+        let t = quota_totals(limits, quota, [], [], T0)
+        assert (t.cap_micro_usd, t.left_micro_usd, t.searches_left, t.renewing_micro_usd) == (std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX)
+    }
+}

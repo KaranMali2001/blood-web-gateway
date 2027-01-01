@@ -1,0 +1,30 @@
+namespace safety
+
+priv fn redactor_of(keys: Vec<str>) -> Redactor {
+    let secrets: Vec<std.Redacted<str>> = []
+    for key in keys {
+        secrets.push(std.Redacted.new(key.clone()))
+    }
+    Redactor.new(secrets)
+}
+
+test "redacts several keys" {
+    let r = redactor_of(["first-key-1", "second-key-2", "first-key-1"])
+    assert r.text("a first-key-1 b second-key-2 c first-key-1") == "a <REDACTED> b <REDACTED> c <REDACTED>"
+    assert r.text("nothing here") == "nothing here"
+}
+
+test "redacts the encoded form" {
+    let r = redactor_of(["ab/cd+ef=gh"])
+    assert r.text("?k=ab%2Fcd%2Bef%3Dgh and ab/cd+ef=gh") == "?k=<REDACTED> and <REDACTED>"
+}
+
+test "longest key goes first" {
+    let r = redactor_of(["made-up-key", "made-up-key-longer"])
+    assert r.text("made-up-key-longer, made-up-key") == "<REDACTED>, <REDACTED>"
+}
+
+test "short secrets are ignored" {
+    let r = redactor_of(["", "the", "1234567"])
+    assert r.text("the 1234567 page") == "the 1234567 page"
+}

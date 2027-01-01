@@ -1,0 +1,33 @@
+namespace core
+
+priv fn is_tracking(param: str) -> bool {
+    let end = param.find("=") ?? param.len()
+    let name = std.text.ascii_lower_str(param[0..end].clone())
+    name.starts_with("utm_") || match name {
+        "gclid" | "fbclid" | "msclkid" | "dclid" | "igshid" | "mc_cid" | "mc_eid" => true,
+        _ => false,
+    }
+}
+
+/// One spelling per page, for comparing and caching. Returns the input when it is not a URL.
+pub fn clean_url(url: str) -> str {
+    let parsed = try std.url.parse(url)
+    let .Ok(u) = move parsed else { return url.clone() }
+    let text = u.href()
+    let end = std.num.min(text.find("?") ?? text.len(), text.find("#") ?? text.len())
+    let kept: Vec<str> = []
+    for param in std.text.split(u.query ?? "", "&") {
+        if !is_tracking(param) {
+            kept.push(param.clone())
+        }
+    }
+    let query = std.text.join(kept, "&")
+    if query.is_empty() { text[0..end].clone() } else { "${text[0..end]}?$query" }
+}
+
+/// Lowercase host, or empty when it is not a URL.
+pub fn url_host(url: str) -> str {
+    let parsed = try std.url.parse(url)
+    let .Ok(u) = move parsed else { return "" }
+    std.text.ascii_lower_str(u.host)
+}

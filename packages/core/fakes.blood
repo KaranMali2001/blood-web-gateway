@@ -1,0 +1,152 @@
+namespace core
+
+/// Scripted answers for `Providers.Fake`. Each list is used front to back, per provider.
+pub struct FakeProviders {
+    pub caps: Capabilities = Capabilities {
+        search: OpCaps { supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true },
+        fetch: OpCaps { supported: true, browser: true },
+        map: OpCaps { supported: true },
+        crawl: OpCaps { supported: true, resumable: true },
+    },
+    pub caps_for: std.Map<ProviderId, Capabilities> = std.Map.new(),
+    pub estimate: Vec<Usage> = [Usage { unit: .Request, amount: 1, exact: false }],
+    pub search: std.Map<ProviderId, Vec<std.Result<Reply<Vec<SearchHit>>, ProviderError>>> = std.Map.new(),
+    pub fetch: std.Map<ProviderId, Vec<std.Result<Reply<FetchedPage>, ProviderError>>> = std.Map.new(),
+    pub batches: Vec<std.Result<Reply<CrawlBatch>, ProviderError>> = [],
+    /// Every call in order, such as `search exa`.
+    pub calls: Vec<str> = [],
+}
+
+pub fn fail_with(kind: ErrorKind) -> ProviderError {
+    ProviderError { kind, message: "fake ${kind}" }
+}
+
+pub fn fake_hit(p: ProviderId, url: str, rank: u32) -> SearchHit {
+    SearchHit { title: "Title of $url", url: url.clone(), snippet: "text", rank, provider: p }
+}
+
+priv fn take_first<T>(mut m: std.Map<ProviderId, Vec<T>>, p: ProviderId) -> Option<T> {
+    let .Some(list) = m.remove(p) else { return .None }
+    let rest: Vec<T> = []
+    let first: Option<T> = .None
+    for x in move list {
+        if first is .None { first = .Some(move x) } else { rest.push(move x) }
+    }
+    m.insert(p, move rest)
+    first
+}
+
+pub layer Providers.Fake(state: std.sync.Shared<std.sync.Mutex<FakeProviders>>): Providers {
+    fn capabilities(p: ProviderId) -> Capabilities {
+        std.sync.Shared.with_mutex(state) { mut s => s.caps_for.lookup(p) ?? s.caps.clone() }
+    }
+    fn estimate_search(_p: ProviderId, _req: SearchRequest) -> Vec<Usage> {
+        std.sync.Shared.with_mutex(state) { mut s => s.estimate.clone() }
+    }
+    fn estimate_fetch(_p: ProviderId, _req: FetchRequest) -> Vec<Usage> {
+        std.sync.Shared.with_mutex(state) { mut s => s.estimate.clone() }
+    }
+    fn estimate_crawl(_p: ProviderId, _op: Operation, req: CrawlRequest) -> Vec<Usage> {
+        [Usage { unit: .Request, amount: req.max_pages.to_u64(), exact: false }]
+    }
+    fn search(p: ProviderId, _req: SearchRequest) -> Reply<Vec<SearchHit>> fails { ProviderError } {
+        let r = std.sync.Shared.with_mutex(state) { mut s =>
+            s.calls.push("search ${p.name()}")
+            take_first(mut s.search, p)
+        }
+        (move r ?? .Err(fail_with(.Unsupported)))?
+    }
+    fn fetch(p: ProviderId, _req: FetchRequest) -> Reply<FetchedPage> fails { ProviderError } {
+        let r = std.sync.Shared.with_mutex(state) { mut s =>
+            s.calls.push("fetch ${p.name()}")
+            take_first(mut s.fetch, p)
+        }
+        (move r ?? .Err(fail_with(.Unsupported)))?
+    }
+    fn map(p: ProviderId, req: CrawlRequest) -> Reply<Vec<str>> fails { ProviderError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("map ${p.name()}") }
+        Reply { value: [req.url.clone()] }
+    }
+    fn start_crawl(p: ProviderId, _req: CrawlRequest) -> Reply<CrawlHandle> fails { ProviderError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("start_crawl ${p.name()}") }
+        Reply { value: CrawlHandle { provider: p, provider_job_id: "fake-job" } }
+    }
+    fn poll_crawl(handle: CrawlHandle, _cursor: Option<str>) -> Reply<CrawlBatch> fails { ProviderError } {
+        next_batch(state, "poll_crawl ${handle.provider.name()}")?
+    }
+    fn cancel_crawl(handle: CrawlHandle) fails { ProviderError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.calls.push("cancel_crawl ${handle.provider.name()}") }
+    }
+    fn crawl_once(p: ProviderId, _req: CrawlRequest) -> Reply<CrawlBatch> fails { ProviderError } {
+        next_batch(state, "crawl_once ${p.name()}")?
+    }
+    fn official_quota(_p: ProviderId) -> OfficialQuota fails { ProviderError } {
+        fail fail_with(.Unsupported)
+    }
+}
+
+priv fn next_batch(state: std.sync.Shared<std.sync.Mutex<FakeProviders>>, call: str) -> Reply<CrawlBatch> fails { ProviderError } {
+    let r: Option<std.Result<Reply<CrawlBatch>, ProviderError>> = std.sync.Shared.with_mutex(state) { mut s =>
+        s.calls.push(call.clone())
+        try s.batches.remove(0)
+    }
+    (move r ?? .Ok(Reply { value: CrawlBatch { done: true } }))?
+}
+
+/// Answers every call with one fixed result, for tests of the jobs and the MCP tools.
+pub layer Router.Fake(hits: Vec<SearchHit>, page_text: str): Router {
+    fn search(_req: SearchRequest, _choice: Choice) -> Answer<Vec<SearchHit>> fails { GatewayError } {
+        Answer { value: hits.clone(), provider: .Exa, fetched_at_ms: 1 }
+    }
+    fn fetch(req: FetchRequest, _choice: Choice) -> Answer<FetchedPage> fails { GatewayError } {
+        if req.url.contains("missing") {
+            fail GatewayError.AllFailed { attempts: [], skipped: [] }
+        }
+        Answer { value: FetchedPage { text: page_text.clone(), url: req.url.clone() }, provider: .Tavily, fetched_at_ms: 1 }
+    }
+    fn map(req: CrawlRequest, _choice: Choice) -> Answer<Vec<str>> fails { GatewayError } {
+        Answer { value: [req.url.clone()], provider: .Firecrawl, fetched_at_ms: 1 }
+    }
+    fn crawl_start(_req: CrawlRequest, _choice: Choice) -> Answer<CrawlStart> fails { GatewayError } {
+        Answer {
+            value: .Running { handle: CrawlHandle { provider: .Firecrawl, provider_job_id: "fake-job" } },
+            provider: .Firecrawl,
+            fetched_at_ms: 1,
+        }
+    }
+    fn crawl_poll(_handle: CrawlHandle, _cursor: Option<str>) -> CrawlBatch fails { GatewayError } {
+        CrawlBatch { pages: [FetchedPage { text: page_text.clone(), url: "https://a.com/1" }], done: true }
+    }
+    fn crawl_cancel(_handle: CrawlHandle) fails { GatewayError } {}
+}
+
+/// Every job is already completed with `result_json`.
+pub layer Jobs.Fake(result_json: str): Jobs {
+    fn research(_req: ResearchRequest, _key: Option<str>, _wait_ms: u64) -> Job fails { GatewayError } {
+        fake_job("research", result_json)
+    }
+    fn crawl(_req: CrawlRequest, _choice: Choice, _key: Option<str>, _wait_ms: u64) -> Job fails { GatewayError } {
+        fake_job("crawl", result_json)
+    }
+    fn get(id: str) -> Job fails { GatewayError } {
+        if id != "job-1" {
+            fail GatewayError.NotFound { what: "job $id" }
+        }
+        fake_job("research", result_json)
+    }
+    fn cancel(_id: str) -> Job fails { GatewayError } {
+        fake_job("research", result_json)
+    }
+}
+
+priv fn fake_job(kind: str, result_json: str) -> Job {
+    Job {
+        id: "job-1", kind: kind.clone(), status: .Completed, input_json: "{}",
+        result_json: .Some(result_json.clone()), created_at_ms: 1, updated_at_ms: 2,
+    }
+}
+
+pub layer UrlGuard.AllowAll: UrlGuard {
+    fn input(_url: str, _allow_sensitive: bool) -> Option<str> { .None }
+    fn final_url(_url: str) -> Option<str> { .None }
+}

@@ -1,0 +1,34 @@
+namespace safety
+
+priv const MIN_SECRET_BYTES: u64 = 8
+
+pub struct Redactor { priv needles: Vec<str> }
+
+pub fn Redactor.new(secrets: Vec<std.Redacted<str>>) -> Redactor {
+    let needles: Vec<str> = []
+    for secret in secrets {
+        let raw = secret.expose().to_owned()
+        if raw.len() < MIN_SECRET_BYTES {
+            continue
+        }
+        let encoded: str = ""
+        std.url.encode_component(mut encoded, raw)
+        if !needles.contains(encoded) {
+            needles.push(encoded.clone())
+        }
+        if !needles.contains(raw) {
+            needles.push(raw)
+        }
+    }
+    // A key inside a longer key must go second, or the longer one leaves its tail.
+    needles.sort_by { a, b => b.len().cmp(a.len()) }
+    Redactor { needles: needles }
+}
+
+pub fn Redactor.text(r: Redactor, text: str) -> str {
+    let out = text.clone()
+    for needle in r.needles {
+        out = out.replace(needle, "<REDACTED>")
+    }
+    out
+}

@@ -1,0 +1,344 @@
+namespace safety
+
+priv const NO_KEY: str = "no key in secrets.json"
+priv const MAX_CAP: u64 = 1_000_000_000_000
+priv const MAX_TTL_MS: u64 = 2_592_000_000
+/// There are four units and none may repeat, so more entries than this are never valid.
+priv const LIMIT_SLOTS: u64 = 16
+
+pub struct ProviderSettings {
+    pub provider: core.ProviderId,
+    /// `.None`: may be used.
+    pub off_reason: Option<str>,
+    /// `.None` when there is no key.
+    pub config: Option<core.ProviderConfig>,
+    /// Empty when the block is broken.
+    pub limits: Vec<core.Limit>,
+}
+
+pub struct Settings {
+    pub port: u16,
+    pub workers: u32,
+    pub call_timeout_ms: u64,
+    pub attempt_timeout_ms: u64,
+    pub search: Vec<core.ProviderId>,
+    pub fetch: Vec<core.ProviderId>,
+    pub fetch_browser: Vec<core.ProviderId>,
+    pub crawl: Vec<core.ProviderId>,
+    pub max_attempts: u32,
+    pub allow_paid: bool,
+    pub cache_enabled: bool,
+    pub cache_max_bytes: u64,
+    pub time_sensitive_ttl_ms: i64,
+    pub search_ttl_ms: i64,
+    pub page_ttl_ms: i64,
+    /// All nine, in `ProviderId.all()` order.
+    pub providers: Vec<ProviderSettings>,
+    /// For gateway_status and the log.
+    pub warnings: Vec<str>,
+}
+
+/// `exact` is false when the number had to be rounded up.
+@derive(std.Eq, std.Show, Copy)
+priv struct Scaled { value: u64, exact: bool }
+
+priv fn digits(text: str) -> Option<u64> {
+    let bytes: [u8] = text
+    if text.is_empty() || !bytes.all({ b => std.text.is_ascii_digit(b) }) {
+        return .None
+    }
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
+/// Reads `12`, `1.5` or `5e-8` and multiplies by 10 to the power `scale`. `.None` for anything else.
+priv fn scaled_decimal(text: str, scale: i64) -> Option<Scaled> {
+    let lower = std.text.ascii_lower_str(text)
+    let e_at = lower.find("e") ?? lower.len()
+    let number = lower[0..e_at].clone()
+    let exponent: i64 = 0
+    if e_at < lower.len() {
+        let raw = lower[e_at + 1..lower.len()].clone()
+        let negative = raw.starts_with("-")
+        let unsigned = if negative || raw.starts_with("+") { raw[1..raw.len()].clone() } else { raw }
+        let .Some(n) = digits(unsigned) else { return .None }
+        if n > 1_000 {
+            return .None
+        }
+        exponent = if negative { 0 - n.to_i64() } else { n.to_i64() }
+    }
+    let dot = number.find(".") ?? number.len()
+    let whole = number[0..dot].clone()
+    let fraction: str = ""
+    if dot < number.len() {
+        fraction = number[dot + 1..number.len()].clone()
+        if whole.is_empty() || fraction.is_empty() {
+            return .None
+        }
+    }
+    let .Some(mantissa) = digits("$whole$fraction") else { return .None }
+    let shift = exponent + scale - fraction.len().to_i64()
+    let value = mantissa
+    let exact = true
+    let left = if shift < 0 { 0 - shift } else { shift }
+    while left > 0 && value > 0 {
+        if shift > 0 {
+            let .Ok(next) = try value.checked_mul(10) else { return .None }
+            value = next
+        } else {
+            exact = exact && value % 10 == 0
+            value = value / 10
+        }
+        left -= 1
+    }
+    if !exact {
+        value += 1
+    }
+    .Some(Scaled { value: value, exact: exact })
+}
+
+priv fn duration_ms(text: str) -> Option<i64> {
+    if text.len() < 2 || !std.text.is_ascii(text) {
+        return .None
+    }
+    let end = text.len() - 1
+    let unit_ms: u64 = match text[end..text.len()] {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return .None,
+    }
+    let .Some(n) = digits(text[0..end]) else { return .None }
+    let .Ok(ms) = try n.checked_mul(unit_ms) else { return .None }
+    if ms < 1_000 || ms > MAX_TTL_MS { .None } else { .Some(ms.to_i64()) }
+}
+
+priv fn raw(snap: config.Snapshot, key: str) -> Option<str> {
+    match snap.get_str(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+/// Only `true` and `false`, unlike config.parse_bool: `1` must not turn paid use on.
+priv fn bool_of(text: str) -> Option<bool> {
+    match text {
+        "true" => .Some(true),
+        "false" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn in_range(text: str, low: u64, high: u64) -> Option<u64> {
+    let .Some(n) = digits(text) else { return .None }
+    if n < low || n > high { .None } else { .Some(n) }
+}
+
+priv fn daemon_number(snap: config.Snapshot, key: str, fallback: u64, low: u64, high: u64) -> u64 fails { SetupError } {
+    let .Some(text) = raw(snap, key) else { return fallback }
+    let .Some(n) = in_range(text, low, high) else {
+        fail SetupError.Invalid { path: "gateway.toml", message: "$key must be a whole number from $low to $high" }
+    }
+    n
+}
+
+priv fn soft<T>(snap: config.Snapshot, key: str, move fallback: T, read: |str| -> Option<T>, mut warnings: Vec<str>) -> T {
+    let .Some(text) = raw(snap, key) else { return fallback }
+    if read(text) is .Some(v) {
+        return v
+    }
+    warnings.push("bad setting: $key; using the default")
+    fallback
+}
+
+priv fn route(snap: config.Snapshot, key: str, move fallback: Vec<core.ProviderId>, mut warnings: Vec<str>) -> Vec<core.ProviderId> {
+    if snap.contains(key) {
+        warnings.push("bad setting: $key; using the default")
+        return fallback
+    }
+    let out: Vec<core.ProviderId> = []
+    let i: u64 = 0
+    while raw(snap, "$key.$i") is .Some(name) {
+        match core.ProviderId.parse(name) {
+            .Some(p) => if out.contains(p) {
+                warnings.push("repeated provider left out: $key.$i")
+            } else {
+                out.push(p)
+            },
+            .None => warnings.push("unknown provider left out: $key.$i"),
+        }
+        i += 1
+    }
+    if !out.is_empty() {
+        return out
+    }
+    if i > 0 {
+        warnings.push("no usable provider in $key; using the default")
+    }
+    fallback
+}
+
+@derive(std.Eq, std.Show)
+priv struct BadKey { key: str }
+
+priv fn need(snap: config.Snapshot, key: str) -> str fails { BadKey } {
+    let .Some(text) = raw(snap, key) else { fail BadKey { key: key.clone() } }
+    text
+}
+
+priv fn refuse_if_set(snap: config.Snapshot, key: str) fails { BadKey } {
+    if snap.contains(key) {
+        fail BadKey { key: key.clone() }
+    }
+}
+
+priv fn reset_of(snap: config.Snapshot, at: str) -> core.Reset fails { BadKey } {
+    let (period_key, day_key, expires_key) = ("$at.period", "$at.day", "$at.expires")
+    let period = need(snap, period_key)?
+    if period != "month_day" {
+        refuse_if_set(snap, day_key)?
+    }
+    if period != "once" {
+        refuse_if_set(snap, expires_key)?
+    }
+    match period {
+        "month" => core.Reset.MonthStart,
+        "month_day" => {
+            let .Some(day) = in_range(need(snap, day_key)?, 1, 31) else { fail BadKey { key: day_key } }
+            core.Reset.MonthDay { day: day.to_u8() }
+        },
+        "once" => {
+            let .Some(text) = raw(snap, expires_key) else { return core.Reset.Once { at_ms: 0 } }
+            let .Ok(date) = try std.time.parse_date(text) else { fail BadKey { key: expires_key } }
+            let days = std.time.days_from_civil(date)
+            // 0 means "never expires", so 1970-01-01 and older cannot be stored.
+            if days <= 0 {
+                fail BadKey { key: expires_key }
+            }
+            core.Reset.Once { at_ms: days * 86_400_000 }
+        },
+        _ => fail BadKey { key: period_key },
+    }
+}
+
+priv fn limit_of(snap: config.Snapshot, provider: core.ProviderId, at: str) -> core.Limit fails { BadKey } {
+    let (unit_key, cap_key, price_key) = ("$at.unit", "$at.cap", "$at.usd_per_unit")
+    let unit: core.Unit = match need(snap, unit_key)? {
+        "usd" => .MicroUsd,
+        "credit" => .Credit,
+        "request" => .Request,
+        "token" => .Token,
+        _ => fail BadKey { key: unit_key },
+    }
+    let is_usd = unit == .MicroUsd
+    let .Some(cap) = scaled_decimal(need(snap, cap_key)?, if is_usd { 6 } else { 0 }) else { fail BadKey { key: cap_key } }
+    if !cap.exact || cap.value == 0 || cap.value > MAX_CAP {
+        fail BadKey { key: cap_key }
+    }
+    let .Some(price) = scaled_decimal(need(snap, price_key)?, 9) else { fail BadKey { key: price_key } }
+    if is_usd && price != (Scaled { value: 1_000_000_000, exact: true }) {
+        fail BadKey { key: price_key }
+    }
+    core.Limit {
+        provider: provider,
+        unit: unit,
+        cap: cap.value,
+        reset: reset_of(snap, at)?,
+        nano_usd_per_unit: if is_usd { 1_000 } else { price.value },
+    }
+}
+
+priv fn limits_of(snap: config.Snapshot, provider: core.ProviderId) -> Vec<core.Limit> fails { BadKey } {
+    let list = "providers.${provider.name()}.limits"
+    refuse_if_set(snap, list)?
+    let out: Vec<core.Limit> = []
+    for i in 0..LIMIT_SLOTS {
+        let at = "$list.$i"
+        refuse_if_set(snap, at)?
+        let fields = ["unit", "cap", "usd_per_unit", "period", "day", "expires"]
+        if !fields.any({ f => snap.contains("$at.$f") }) {
+            continue
+        }
+        let limit = limit_of(snap, provider, at)?
+        if out.any({ l => l.unit == limit.unit }) {
+            fail BadKey { key: "$at.unit" }
+        }
+        out.push(limit)
+    }
+    out
+}
+
+priv fn provider_of(snap: config.Snapshot, secrets: Secrets, provider: core.ProviderId) -> ProviderSettings {
+    let block = "providers.${provider.name()}"
+    let enabled_key = "$block.enabled"
+    let enabled = bool_of(raw(snap, enabled_key) ?? "true")
+    let zone = if provider == .BrightData { raw(snap, "$block.serp_zone") ?? "" } else { "" }
+    let limits: Vec<core.Limit> = []
+    let bad: Option<str> = if enabled.is_none() { .Some(enabled_key) } else { .None }
+    match try limits_of(snap, provider) {
+        .Ok(found) => if bad.is_none() {
+            limits = found.clone()
+        },
+        .Err(e) => if bad.is_none() {
+            bad = .Some(e.key.clone())
+        },
+    }
+    let key = secrets.key(provider)
+    let off_reason: Option<str> = if enabled == .Some(false) {
+        .Some("turned off in gateway.toml")
+    } else if bad is .Some(name) {
+        .Some("bad setting: $name")
+    } else if limits.is_empty() {
+        .Some("no limit set in gateway.toml")
+    } else if key.is_none() {
+        .Some(NO_KEY)
+    } else if provider == .BrightData && zone.is_empty() {
+        .Some("no serp_zone set")
+    } else {
+        .None
+    }
+    let settings: Option<core.ProviderConfig> = match move key {
+        .Some(k) => .Some(core.ProviderConfig { key: k, zone: zone }),
+        .None => .None,
+    }
+    ProviderSettings { provider: provider, off_reason: off_reason, config: settings, limits: limits }
+}
+
+pub fn parse_settings(text: str, secrets: Secrets) -> Settings fails { SetupError } {
+    let snap = config.parse_toml_config(text, "gateway.toml") catch {
+        e => fail SetupError.Invalid { path: "gateway.toml", message: std.text.show(e) }
+    }
+    if snap.contains("daemon") {
+        fail SetupError.Invalid { path: "gateway.toml", message: "daemon must be a table" }
+    }
+    let warnings: Vec<str> = []
+    let call_timeout_ms = daemon_number(snap, "daemon.call_timeout_ms", 45_000, 1_000, 600_000)?
+    let default_attempt_ms = std.num.min(15_000, call_timeout_ms)
+    let providers: Vec<ProviderSettings> = []
+    for p in core.ProviderId.all() {
+        providers.push(provider_of(snap, secrets, p))
+    }
+    if !(raw(snap, "providers.brightdata.unlocker_zone") ?? "").is_empty() {
+        warnings.push("unlocker_zone is not supported yet")
+    }
+    Settings {
+        port: daemon_number(snap, "daemon.port", 43_127, 1_024, 65_535)?.to_u16(),
+        workers: daemon_number(snap, "daemon.workers", 16, 1, 64)?.to_u32(),
+        call_timeout_ms: call_timeout_ms,
+        attempt_timeout_ms: daemon_number(snap, "daemon.attempt_timeout_ms", default_attempt_ms, 1_000, call_timeout_ms)?,
+        search: route(snap, "routing.search", [.Exa, .Octen, .Brave, .You, .Tavily, .Firecrawl, .SerpApi, .BrightData, .Jina], mut warnings),
+        fetch: route(snap, "routing.fetch", [.Tavily, .Exa, .You, .Firecrawl, .Jina], mut warnings),
+        fetch_browser: route(snap, "routing.fetch_browser", [.Firecrawl], mut warnings),
+        crawl: route(snap, "routing.crawl", [.Firecrawl, .Tavily], mut warnings),
+        max_attempts: soft(snap, "routing.max_attempts", 3, { t => in_range(t, 1, 9) }, mut warnings).to_u32(),
+        allow_paid: soft(snap, "routing.allow_paid", false, { t => bool_of(t) }, mut warnings),
+        cache_enabled: soft(snap, "cache.enabled", true, { t => bool_of(t) }, mut warnings),
+        cache_max_bytes: soft(snap, "cache.max_bytes", 1_073_741_824, { t => in_range(t, 1_048_576, std.u64.MAX) }, mut warnings),
+        time_sensitive_ttl_ms: soft(snap, "cache.time_sensitive_ttl", 600_000, { t => duration_ms(t) }, mut warnings),
+        search_ttl_ms: soft(snap, "cache.search_ttl", 3_600_000, { t => duration_ms(t) }, mut warnings),
+        page_ttl_ms: soft(snap, "cache.page_ttl", 21_600_000, { t => duration_ms(t) }, mut warnings),
+        providers: providers,
+        warnings: warnings,
+    }
+}

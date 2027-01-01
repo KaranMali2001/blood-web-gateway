@@ -1,0 +1,189 @@
+namespace safety
+
+priv fn passing_urls() -> Vec<str> {
+    [
+        "https://example.com/a?b=1", "http://EXAMPLE.com./Path", "https://example.com:8443/x", "https://bücher.de/",
+        "https://xn--bcher-kva.de/", "http://93.184.216.34/", "http://[2606:4700:4700::1111]/",
+        "https://docs.python.org/3/library/re.html#re.match", "https://example.com/search?q=signature+token",
+        "https://example.com/a?policy=privacy&expires=never", "https://example.com/a?token=",
+        "https://example.com/a?key=intro", "https://example.com/?next=http://127.0.0.1/",
+        "https://localhost.example.com/", "http://172.32.0.1/", "http://100.128.0.1/",
+        " https://example.com/a ", "https:example.com",
+        "https://example.com/a?pageToken=x&next_token=x&nextPageToken=x&continuation-token=x&csrf_token=x",
+        "https://example.com/a?tokens=5&tokenizer=bpe", "https://example.com/#/docs?page=2",
+        "https://example.com/?next=https%3A%2F%2Fb.com%2Fa%3Fpage%3D2",
+    ]
+}
+
+priv fn blocked_urls() -> Vec<(UrlRule, Vec<str>)> {
+    [
+        (.Scheme, ["file:///etc/passwd", "ftp://example.com/a", "javascript:alert(1)", "data:text/html,hi"]),
+        (.Invalid, [
+            "example.com/a", "//example.com/a", "http://256.1.1.1/", "http://example.com:99999/",
+            "http://[fe80::1%25en0]/", "", "   ",
+        ]),
+        (.UserInfo, ["https://user:pw@example.com/", "https://user@example.com/", "http://127.0.0.1%2f@example.com/"]),
+        (.Port, ["http://example.com:0/"]),
+        (.Host, [
+            "http://localhost:3000/", "http://LOCALHOST./", "http://app.localhost/", "http://printer/", "http://nas.local/",
+            "http://metadata.google.internal/", "http://router.home.arpa/", "http://localhost../", "http://ⓛocalhost/",
+        ]),
+        (.PrivateAddress, [
+            "http://127.0.0.1/", "http://127.0.0.1./", "http://2130706433/", "http://0x7f000001/", "http://0177.0.0.1/",
+            "http://127.1/", "http://%31%32%37.0.0.1/", "http://１２７.0.0.1/", "http:\\\\127.0.0.1\\a", "http://0.0.0.0/",
+            "http://10.1.2.3/", "http://172.16.0.1/", "http://192.168.1.1/", "http://100.64.0.1/",
+            "http://169.254.169.254/latest/meta-data/", "http://198.18.0.1/", "http://224.0.0.1/", "http://255.255.255.255/",
+            "http://192.0.0.1/", "http://192.0.2.1/", "http://192.88.99.1/", "http://198.51.100.1/", "http://203.0.113.1/",
+        ]),
+        (.PrivateAddress, [
+            "http://[::1]/", "http://[::]/", "http://[::ffff:127.0.0.1]/", "http://[::ffff:8.8.8.8]/", "http://[fe80::1]/",
+            "http://[fd00::1]/", "http://[64:ff9b::7f00:1]/", "http://[2001:db8::1]/", "http://[2002:7f00:1::]/",
+            "http://[2001::1]/", "http://[3fff::1]/", "http://[ff02::1]/",
+        ]),
+    ]
+}
+
+priv fn sensitive_urls() -> Vec<str> {
+    [
+        "https://b.s3.amazonaws.com/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F20270101&X-Amz-Signature=ab",
+        "https://b.s3.amazonaws.com/k?AWSAccessKeyId=AK&Expires=1&Signature=ab",
+        "https://storage.googleapis.com/b/o?X-Goog-Signature=ab",
+        "https://storage.googleapis.com/b/o?GoogleAccessId=a&Expires=1&Signature=ab",
+        "https://a.blob.core.windows.net/c/b?sv=2024-11-04&sp=r&sig=ab",
+        "https://d1.cloudfront.net/a?Expires=1&Signature=ab&Key-Pair-Id=K1",
+        "https://d1.cloudfront.net/a?Policy=ab&Signature=cd&Key-Pair-Id=K1",
+        "https://example.com/a?a=1&%53ig=ab",
+        "https://example.com/cb#access_token=abc",
+        "https://example.com/a?state=eyJhbGciOi.eyJzdWIi.c2ln",
+        "https://example.com/a;jsessionid=1F?x=1",
+        "https://example.com/a?private_token=x", "https://example.com/a?accessToken=x", "https://example.com/a?api_token=x",
+        "https://example.com/a?session_token=x", "https://example.com/a?X-Amz-Security-Token=x",
+        "https://example.com/#/cb?access_token=x", "https://example.com/#token=?x",
+        "https://example.com/?next=https%3A%2F%2Fb.s3.amazonaws.com%2Fk%3FX-Amz-Signature%3Dab",
+    ]
+}
+
+priv fn rule_of(result: Result<str, UrlError>) -> Option<UrlRule> {
+    match result {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.rule),
+    }
+}
+
+priv fn row(url: str, rule: Option<UrlRule>) -> (str, Option<UrlRule>) {
+    (url.clone(), rule)
+}
+
+test "url table" {
+    for url in passing_urls() {
+        assert row(url, rule_of(try check_url(url, false))) == row(url, .None)
+    }
+    for group in blocked_urls() {
+        for url in group.1 {
+            assert row(url, rule_of(try check_url(url, false))) == row(url, .Some(group.0))
+        }
+    }
+    for url in sensitive_urls() {
+        assert row(url, rule_of(try check_url(url, false))) == row(url, .Some(.Sensitive))
+    }
+}
+
+test "address blocks end where the lists say" {
+    let public = [
+        "9.255.255.255", "11.0.0.0", "100.63.255.255", "169.253.255.255", "169.255.0.0", "172.15.255.255", "192.0.1.0",
+        "192.0.3.0", "192.167.255.255", "192.169.0.0", "198.17.255.255", "198.20.0.0", "223.255.255.255",
+        "[2001:200::1]", "[2001:db7::1]", "[2001:db9::1]", "[2003::1]", "[3fff:1000::1]", "[3ffe::1]",
+    ]
+    for host in public {
+        assert row(host, rule_of(try check_url("http://$host/", false))) == row(host, .None)
+    }
+    let private = [
+        "10.255.255.255", "100.127.255.255", "172.31.255.255", "198.19.255.255", "192.0.0.255", "239.1.1.1",
+        "[2001:1ff::1]", "[3fff:fff::1]", "[4000::1]", "[1fff::1]",
+    ]
+    for host in private {
+        assert row(host, rule_of(try check_url("http://$host/", false))) == row(host, .Some(.PrivateAddress))
+    }
+}
+
+test "sensitive rows pass only with the flag" {
+    for url in sensitive_urls() {
+        assert is_sensitive_url(url)
+        assert rule_of(try check_url(url, true)) == .None
+    }
+    for group in blocked_urls() {
+        for url in group.1 {
+            assert row(url, rule_of(try check_url(url, true))) == row(url, .Some(group.0))
+        }
+    }
+    for url in passing_urls() {
+        assert !is_sensitive_url(url)
+    }
+    assert !is_sensitive_url("not a url?sig=ab")
+}
+
+test "final url skips only the sensitive rule" {
+    for url in sensitive_urls() {
+        assert rule_of(try check_final_url(url)) == .None
+    }
+    for group in blocked_urls() {
+        for url in group.1 {
+            assert row(url, rule_of(try check_final_url(url))) == row(url, .Some(group.0))
+        }
+    }
+    assert rule_of(try check_final_url("/relative")) == .Some(.Invalid)
+}
+
+test "returned address is the standard form" {
+    assert check_url("https://bücher.de/", false)? == "https://xn--bcher-kva.de/"
+    assert check_url("https:example.com", false)? == "https://example.com/"
+    assert check_url("  HTTPS://Example.COM:443/a/../b ", false)? == "https://example.com/b"
+}
+
+test "long address is refused" {
+    let base = "https://example.com/"
+    let fits = "$base${std.text.repeat("a", 8_192 - base.len())}"
+    assert rule_of(try check_url(fits, false)) == .None
+    assert rule_of(try check_url("${fits}a", false)) == .Some(.TooLong)
+}
+
+test "messages never hold the address" {
+    let expected: Vec<(UrlRule, str)> = [
+        (.TooLong, "address is too long"),
+        (.Invalid, "not a full web address"),
+        (.Scheme, "only http and https addresses are allowed"),
+        (.UserInfo, "the address holds a user name or password"),
+        (.Port, "port 0 is not valid"),
+        (.Host, "not a public host name"),
+        (.PrivateAddress, "private or reserved address"),
+        (.Sensitive, "the address looks signed or carries a token; set allow_sensitive_url to send it"),
+    ]
+    for row in expected {
+        assert refuse(row.0) == UrlError { rule: row.0, message: row.1.clone() }
+    }
+}
+
+test "bad percent encoding does not hide a signature" {
+    assert is_sensitive_url("https://example.com/a?x=%zz&sig=ab")
+    assert is_sensitive_url("https://example.com/a?sig=%zz")
+}
+
+test "url guard gives the same answers" {
+    provide { core.UrlGuard.Live } {
+        for url in passing_urls() {
+            assert core.UrlGuard.input(url, false) == .None
+            assert core.UrlGuard.final_url(url) == .None
+        }
+        for group in blocked_urls() {
+            for url in group.1 {
+                assert core.UrlGuard.input(url, true) == .Some(refuse(group.0).message)
+                assert core.UrlGuard.final_url(url) == .Some(refuse(group.0).message)
+            }
+        }
+        for url in sensitive_urls() {
+            assert core.UrlGuard.input(url, false) == .Some(refuse(.Sensitive).message)
+            assert core.UrlGuard.input(url, true) == .None
+            assert core.UrlGuard.final_url(url) == .None
+        }
+    }
+}

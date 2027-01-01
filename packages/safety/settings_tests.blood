@@ -1,0 +1,321 @@
+namespace safety
+
+priv fn all_keys() -> Secrets {
+    let secrets = Secrets.empty()
+    for p in core.ProviderId.all() {
+        secrets.keys.push((p, "made-up-${p.name()}"))
+    }
+    secrets
+}
+
+priv fn provider(s: Settings, p: core.ProviderId) -> view ProviderSettings {
+    for i in 0..s.providers.len() {
+        if s.providers[i].provider == p {
+            return s.providers[i]
+        }
+    }
+    s.providers[0]
+}
+
+priv fn off_reason(s: Settings, p: core.ProviderId) -> str {
+    provider(s, p).off_reason.clone() ?? "on"
+}
+
+/// One Exa block whose only limit is `fields`.
+priv fn exa_with(fields: str) -> Settings fails { SetupError } {
+    parse_settings("[providers.exa]\nlimits = [{ $fields }]", all_keys())?
+}
+
+priv fn refusal(text: str) -> str {
+    match try parse_settings(text, all_keys()) {
+        .Ok(_) => "accepted",
+        .Err(e) => e.text(),
+    }
+}
+
+priv fn example() -> str needs { std.sys.Fs } {
+    std.text.from_utf8_slice(std.sys.Fs.read("config/gateway.example.toml") ?? []) ?? ""
+}
+
+priv const CREDITS: str = "unit = \"credit\", period = \"month\", cap = 10, usd_per_unit = 0.001"
+
+test "example file gives the nine limits" {
+    provide { std.sys.Host } {
+        let s = parse_settings(example(), all_keys())?
+        assert s.warnings.is_empty()
+        let you_end = std.time.days_from_civil(std.time.parse_date("2027-04-01")?) * 86_400_000
+        assert you_end == 1_806_537_600_000
+        let expected: Vec<core.Limit> = [
+            core.Limit { provider: .Exa, unit: .MicroUsd, cap: 10_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+            core.Limit { provider: .Octen, unit: .MicroUsd, cap: 5_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000 },
+            core.Limit { provider: .Tavily, unit: .Credit, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 8_000_000 },
+            core.Limit { provider: .Brave, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 5_000_000 },
+            core.Limit { provider: .You, unit: .MicroUsd, cap: 10_000_000, reset: .Once { at_ms: you_end }, nano_usd_per_unit: 1_000 },
+            core.Limit { provider: .Jina, unit: .Token, cap: 10_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 50 },
+            core.Limit { provider: .SerpApi, unit: .Request, cap: 250, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 25_000_000 },
+            core.Limit { provider: .BrightData, unit: .Request, cap: 4_500, reset: .MonthStart, nano_usd_per_unit: 1_500_000 },
+            core.Limit { provider: .Firecrawl, unit: .Credit, cap: 1_000, reset: .MonthDay { day: 1 }, nano_usd_per_unit: 2_000_000 },
+        ]
+        assert s.providers.len() == expected.len()
+        for i in 0..expected.len() {
+            assert s.providers[i].provider == expected[i].provider
+            assert s.providers[i].limits == [expected[i]]
+            assert s.providers[i].off_reason == .None
+            let .Some(c) = s.providers[i].config else { fail std.Malformed { at: i } }
+            assert c.key.expose().to_owned() == "made-up-${expected[i].provider.name()}"
+            assert c.zone == (if expected[i].provider == .BrightData { "gateway_serp" } else { "" })
+            assert c.base_url == .None
+        }
+    }
+}
+
+test "defaults fill missing keys" {
+    provide { std.sys.Host } {
+        for text in ["", example(), "[daemon]\n[routing]\nsearch = []\n[cache]"] {
+            let s = parse_settings(text, all_keys())?
+            assert s.port == 43_127
+            assert s.workers == 16
+            assert s.call_timeout_ms == 45_000
+            assert s.attempt_timeout_ms == 15_000
+            assert s.search == [.Exa, .Octen, .Brave, .You, .Tavily, .Firecrawl, .SerpApi, .BrightData, .Jina]
+            assert s.fetch == [.Tavily, .Exa, .You, .Firecrawl, .Jina]
+            assert s.fetch_browser == [.Firecrawl]
+            assert s.crawl == [.Firecrawl, .Tavily]
+            assert s.max_attempts == 3
+            assert !s.allow_paid
+            assert s.cache_enabled
+            assert s.cache_max_bytes == 1_073_741_824
+            assert s.time_sensitive_ttl_ms == 600_000
+            assert s.search_ttl_ms == 3_600_000
+            assert s.page_ttl_ms == 21_600_000
+            assert s.warnings.is_empty()
+        }
+    }
+}
+
+test "given values replace the defaults" {
+    let s = parse_settings("""
+[daemon]
+port = 5000
+workers = 64
+call_timeout_ms = 9000
+[routing]
+search = ["jina", "brave"]
+max_attempts = 9
+allow_paid = true
+[cache]
+enabled = false
+max_bytes = 1048576
+search_ttl = "30d"
+""", all_keys())?
+    assert s.port == 5_000
+    assert s.workers == 64
+    assert s.attempt_timeout_ms == 9_000
+    assert s.search == [.Jina, .Brave]
+    assert s.max_attempts == 9
+    assert s.allow_paid
+    assert !s.cache_enabled
+    assert s.cache_max_bytes == 1_048_576
+    assert s.search_ttl_ms == 2_592_000_000
+    assert s.warnings.is_empty()
+}
+
+test "bad daemon value stops" {
+    let cases: Vec<(str, str)> = [
+        ("port = 80", "daemon.port"), ("port = 65536", "daemon.port"), ("port = \"x\"", "daemon.port"),
+        ("workers = 0", "daemon.workers"), ("workers = 65", "daemon.workers"), ("workers = 1.5", "daemon.workers"),
+        ("call_timeout_ms = 999", "daemon.call_timeout_ms"), ("call_timeout_ms = -1", "daemon.call_timeout_ms"),
+        ("attempt_timeout_ms = 45001", "daemon.attempt_timeout_ms"),
+        ("call_timeout_ms = 5000\nattempt_timeout_ms = 5001", "daemon.attempt_timeout_ms"),
+    ]
+    for c in cases {
+        assert refusal("[daemon]\n${c.0}").starts_with("gateway.toml: ${c.1} must be a whole number from ")
+    }
+    assert refusal("daemon = 5") == "gateway.toml: daemon must be a table"
+}
+
+test "broken toml stops" {
+    assert refusal("[daemon\nport = 1").contains("gateway.toml")
+    assert refusal("[cache]\nenabled = true\nenabled = false").starts_with("gateway.toml: ")
+    assert refusal("made-up-secret-text").contains("made-up") == false
+}
+
+test "bad routing value warns" {
+    let s = parse_settings("""
+[routing]
+search = ["brave", "made-up", "brave", "exa"]
+fetch = ["made-up"]
+crawl = "tavily"
+max_attempts = 10
+allow_paid = "yes"
+[cache]
+enabled = 1
+max_bytes = 5
+page_ttl = "0s"
+""", all_keys())?
+    assert s.search == [.Brave, .Exa]
+    assert s.fetch == [.Tavily, .Exa, .You, .Firecrawl, .Jina]
+    assert s.crawl == [.Firecrawl, .Tavily]
+    assert s.max_attempts == 3
+    assert !s.allow_paid
+    assert s.cache_enabled
+    assert s.cache_max_bytes == 1_073_741_824
+    assert s.page_ttl_ms == 21_600_000
+    assert s.warnings == [
+        "unknown provider left out: routing.search.1",
+        "repeated provider left out: routing.search.2",
+        "unknown provider left out: routing.fetch.0",
+        "no usable provider in routing.fetch; using the default",
+        "bad setting: routing.crawl; using the default",
+        "bad setting: routing.max_attempts; using the default",
+        "bad setting: routing.allow_paid; using the default",
+        "bad setting: cache.enabled; using the default",
+        "bad setting: cache.max_bytes; using the default",
+        "bad setting: cache.page_ttl; using the default",
+    ]
+}
+
+test "one broken provider block leaves the others on" {
+    let s = parse_settings("""
+[providers.exa]
+limits = [{ $CREDITS }, { unit = "usd", period = "month", cap = 0, usd_per_unit = 1.0 }]
+[providers.brave]
+limits = [{ $CREDITS }, { unit = "usd", period = "month", cap = 1, usd_per_unit = 1 }]
+""", all_keys())?
+    assert off_reason(s, .Exa) == "bad setting: providers.exa.limits.1.cap"
+    assert provider(s, .Exa).limits.is_empty()
+    assert off_reason(s, .Brave) == "on"
+    assert provider(s, .Brave).limits.len() == 2
+}
+
+test "bad limits name their key" {
+    let cases: Vec<(str, str)> = [
+        ("period = \"month\", cap = 10, usd_per_unit = 1", "unit"),
+        ("unit = \"euro\", period = \"month\", cap = 10, usd_per_unit = 1", "unit"),
+        ("unit = \"credit\", period = \"month\", usd_per_unit = 1", "cap"),
+        ("unit = \"credit\", period = \"month\", cap = -1, usd_per_unit = 1", "cap"),
+        ("unit = \"credit\", period = \"month\", cap = 1.5, usd_per_unit = 1", "cap"),
+        ("unit = \"credit\", period = \"month\", cap = nan, usd_per_unit = 1", "cap"),
+        ("unit = \"credit\", period = \"month\", cap = 1000000000001, usd_per_unit = 1", "cap"),
+        ("unit = \"usd\", period = \"month\", cap = 0.0000001, usd_per_unit = 1", "cap"),
+        ("unit = \"credit\", period = \"month\", cap = 10", "usd_per_unit"),
+        ("unit = \"credit\", period = \"month\", cap = 10, usd_per_unit = -0.1", "usd_per_unit"),
+        ("unit = \"usd\", period = \"month\", cap = 10, usd_per_unit = 2", "usd_per_unit"),
+        ("unit = \"credit\", cap = 10, usd_per_unit = 1", "period"),
+        ("unit = \"credit\", period = \"year\", cap = 10, usd_per_unit = 1", "period"),
+    ]
+    for c in cases {
+        assert off_reason(exa_with(c.0)?, .Exa) == "bad setting: providers.exa.limits.0.${c.1}"
+    }
+    let twice = parse_settings("[providers.exa]\nlimits = [{ $CREDITS }, { $CREDITS }]", all_keys())?
+    assert off_reason(twice, .Exa) == "bad setting: providers.exa.limits.1.unit"
+    let scalar = parse_settings("[providers.exa]\nlimits = 5", all_keys())?
+    assert off_reason(scalar, .Exa) == "bad setting: providers.exa.limits"
+    let list = parse_settings("[providers.exa]\nlimits = [{ $CREDITS }, 5]", all_keys())?
+    assert off_reason(list, .Exa) == "bad setting: providers.exa.limits.1"
+    assert off_reason(exa_with("unit = \"credit\", period = \"month\", cap = 10, usd_per_unit = 0")?, .Exa) == "on"
+}
+
+test "off reasons follow their order" {
+    let limit = "limits = [{ $CREDITS }]"
+    let bad = "limits = [{ unit = 1 }]"
+    let cases: Vec<(str, bool, str)> = [
+        ("enabled = false\n$bad", false, "turned off in gateway.toml"),
+        ("enabled = 5", false, "bad setting: providers.brightdata.enabled"),
+        (bad, false, "bad setting: providers.brightdata.limits.0.unit"),
+        ("enabled = true", false, "no limit set in gateway.toml"),
+        ("limits = []", false, "no limit set in gateway.toml"),
+        (limit.clone(), false, "no key in secrets.json"),
+        (limit.clone(), true, "no serp_zone set"),
+        ("$limit\nserp_zone = \"z\"", true, "on"),
+    ]
+    for c in cases {
+        let s = parse_settings("[providers.brightdata]\n${c.0}", if c.1 { all_keys() } else { Secrets.empty() })?
+        assert off_reason(s, .BrightData) == c.2
+        assert off_reason(s, .Exa) == "no limit set in gateway.toml"
+    }
+}
+
+test "limits stay when the key is missing" {
+    let s = parse_settings("[providers.exa]\nlimits = [{ $CREDITS }]", Secrets.empty())?
+    assert provider(s, .Exa).limits.len() == 1
+    assert provider(s, .Exa).config.is_none()
+    let off = parse_settings("[providers.exa]\nenabled = false\nlimits = [{ $CREDITS }]", all_keys())?
+    assert provider(off, .Exa).limits.len() == 1
+}
+
+test "zones belong to bright data" {
+    let s = parse_settings("""
+[providers.exa]
+serp_zone = "a"
+[providers.brightdata]
+serp_zone = "b"
+unlocker_zone = "c"
+""", all_keys())?
+    let .Some(exa) = provider(s, .Exa).config else { fail SetupError.Missing { path: "exa" } }
+    assert exa.zone == ""
+    assert s.warnings == ["unlocker_zone is not supported yet"]
+}
+
+test "decimals are exact" {
+    let cases: Vec<(str, i64, Option<Scaled>)> = [
+        ("10.0", 6, .Some(Scaled { value: 10_000_000, exact: true })),
+        ("9.99", 6, .Some(Scaled { value: 9_990_000, exact: true })),
+        ("0.0015", 9, .Some(Scaled { value: 1_500_000, exact: true })),
+        ("5e-8", 9, .Some(Scaled { value: 50, exact: true })),
+        ("1.5E+3", 0, .Some(Scaled { value: 1_500, exact: true })),
+        ("4500.0", 0, .Some(Scaled { value: 4_500, exact: true })),
+        ("1.5", 0, .Some(Scaled { value: 2, exact: false })),
+        ("1.01", 1, .Some(Scaled { value: 11, exact: false })),
+        ("1e-300", 9, .Some(Scaled { value: 1, exact: false })),
+        ("0.0", 9, .Some(Scaled { value: 0, exact: true })),
+        ("18446744073709551615", 0, .Some(Scaled { value: std.u64.MAX, exact: true })),
+        ("18446744073709551615", 1, .None),
+        ("123456789012345678901234567890", 0, .None),
+        ("1e300", 0, .None), ("-1", 0, .None), ("-0.0", 0, .None), ("nan", 0, .None), ("inf", 0, .None),
+        ("", 0, .None), (".", 0, .None), ("1.", 0, .None), (".5", 0, .None), ("1.2.3", 0, .None), ("1e", 0, .None),
+        ("1e99999999999", 0, .None), ("1 000", 0, .None),
+    ]
+    for c in cases {
+        assert scaled_decimal(c.0, c.1) == c.2
+    }
+}
+
+test "durations" {
+    let cases: Vec<(str, Option<i64>)> = [
+        ("1s", .Some(1_000)), ("10m", .Some(600_000)), ("1h", .Some(3_600_000)), ("6h", .Some(21_600_000)),
+        ("30d", .Some(2_592_000_000)), ("0s", .None), ("5", .None), ("1w", .None), ("31d", .None), ("", .None),
+        ("m", .None), ("-1m", .None), ("1.5h", .None), ("5é", .None), ("99999999999999999999s", .None),
+        ("18446744073709551615d", .None),
+    ]
+    for c in cases {
+        assert duration_ms(c.0) == c.1
+    }
+}
+
+test "reset rules" {
+    let base = "unit = \"credit\", cap = 1, usd_per_unit = 1"
+    let good: Vec<(str, core.Reset)> = [
+        ("period = \"month\"", .MonthStart),
+        ("period = \"month_day\", day = 31", .MonthDay { day: 31 }),
+        ("period = \"once\"", .Once { at_ms: 0 }),
+        ("period = \"once\", expires = \"2027-04-01\"", .Once { at_ms: 1_806_537_600_000 }),
+        ("period = \"once\", expires = \"2020-01-01\"", .Once { at_ms: 1_577_836_800_000 }),
+    ]
+    for c in good {
+        assert provider(exa_with("$base, ${c.0}")?, .Exa).limits[0].reset == c.1
+    }
+    let bad: Vec<(str, str)> = [
+        ("period = \"month_day\"", "day"),
+        ("period = \"month_day\", day = 0", "day"),
+        ("period = \"month_day\", day = 32", "day"),
+        ("period = \"month\", day = 5", "day"),
+        ("period = \"once\", expires = \"2027-02-30\"", "expires"),
+        ("period = \"once\", expires = \"1 Apr 2027\"", "expires"),
+        ("period = \"once\", expires = \"1970-01-01\"", "expires"),
+        ("period = \"month\", expires = \"2027-04-01\"", "expires"),
+    ]
+    for c in bad {
+        assert off_reason(exa_with("$base, ${c.0}")?, .Exa) == "bad setting: providers.exa.limits.0.${c.1}"
+    }
+}

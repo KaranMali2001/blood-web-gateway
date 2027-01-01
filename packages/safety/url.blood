@@ -1,0 +1,172 @@
+namespace safety
+
+priv const MAX_URL_BYTES: u64 = 8_192
+
+@derive(std.Eq, std.Show, Copy)
+pub enum UrlRule { TooLong, Invalid, Scheme, UserInfo, Port, Host, PrivateAddress, Sensitive }
+
+/// `message` is fit for the agent and never holds the URL.
+@derive(std.Eq, std.Show)
+pub struct UrlError { pub rule: UrlRule, pub message: str }
+
+priv fn refuse(rule: UrlRule) -> UrlError {
+    let message = match rule {
+        .TooLong => "address is too long",
+        .Invalid => "not a full web address",
+        .Scheme => "only http and https addresses are allowed",
+        .UserInfo => "the address holds a user name or password",
+        .Port => "port 0 is not valid",
+        .Host => "not a public host name",
+        .PrivateAddress => "private or reserved address",
+        .Sensitive => "the address looks signed or carries a token; set allow_sensitive_url to send it",
+    }
+    UrlError { rule: rule, message: message }
+}
+
+priv fn is_public_v4(ip: u32) -> bool {
+    let top = ip >> 24
+    let blocked = top == 0 || top == 10 || top == 127 || top >= 224
+        || ip >> 22 == 0x6440_0000 >> 22 // 100.64/10
+        || ip >> 16 == 0xa9fe // 169.254/16
+        || ip >> 20 == 0xac10_0000 >> 20 // 172.16/12
+        || ip >> 8 == 0xc0_0000 // 192.0.0/24
+        || ip >> 8 == 0xc0_0002 // 192.0.2/24
+        || ip >> 8 == 0xc0_5863 // 192.88.99/24
+        || ip >> 16 == 0xc0a8 // 192.168/16
+        || ip >> 17 == 0xc612_0000 >> 17 // 198.18/15
+        || ip >> 8 == 0xc6_3364 // 198.51.100/24
+        || ip >> 8 == 0xcb_0071 // 203.0.113/24
+    !blocked
+}
+
+priv fn is_public_v6(hi: u64) -> bool {
+    hi >> 61 == 1 // 2000::/3
+        && hi >> 41 != 0x2001_0000_0000_0000 >> 41 // 2001::/23
+        && hi >> 32 != 0x2001_0db8 // 2001:db8::/32
+        && hi >> 48 != 0x2002 // 2002::/16
+        && hi >> 44 != 0x3_fff0 // 3fff::/20
+}
+
+priv fn is_local_name(name: str) -> bool {
+    let local = [
+        "localhost", "local", "internal", "localdomain", "lan", "home", "corp", "intranet", "private", "home.arpa",
+        "test", "invalid", "onion",
+    ]
+    local.any { l => name == l || name.ends_with(".$l") }
+}
+
+priv fn broken_host_rule(raw: str) -> Option<UrlRule> {
+    let host = if raw.ends_with(".") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if host.starts_with("[") {
+        let parsed = try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])
+        return match parsed {
+            .Ok(ip) => if is_public_v6(ip.hi) { .None } else { .Some(.PrivateAddress) },
+            .Err(_) => .Some(.PrivateAddress),
+        }
+    }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) {
+        return if is_public_v4(ip.bits()) { .None } else { .Some(.PrivateAddress) }
+    }
+    if host.ends_with(".") || !host.contains(".") || is_local_name(host) { .Some(.Host) } else { .None }
+}
+
+/// Takes a lowercase name without `_` and `-`.
+priv fn is_secret_name(name: str) -> bool {
+    match name {
+        "xamzsignature" | "xamzcredential" | "awsaccesskeyid" => true,
+        "xgoogsignature" | "xgoogcredential" | "googleaccessid" => true,
+        "signature" | "sig" | "keypairid" | "auth" | "jwt" => true,
+        "apikey" | "xapikey" | "clientsecret" | "secret" | "password" | "passwd" | "pwd" => true,
+        "session" | "sessionid" | "sid" | "jsessionid" => true,
+        "pagetoken" | "nexttoken" | "nextpagetoken" | "continuationtoken" | "csrftoken" => false,
+        _ => name.ends_with("token"),
+    }
+}
+
+priv fn decoded(raw: str) -> str {
+    let out: str = ""
+    let result = try std.url.decode_component(raw, mut out)
+    if result.is_ok() { out } else { raw.clone() }
+}
+
+priv fn has_secret_pair(pairs: str, check_links: bool) -> bool {
+    for pair in std.text.split(pairs, "&") {
+        let parts = std.text.splitn(pair, "=", 2)
+        if parts.len() < 2 || parts[1].is_empty() {
+            continue
+        }
+        let value = decoded(parts[1])
+        let name = std.text.ascii_lower_str(decoded(parts[0])).replace("_", "").replace("-", "")
+        let is_jwt = value.starts_with("eyJ") && std.text.split(value, ".").len() == 3
+        if is_jwt || is_secret_name(name) || (check_links && is_sensitive_link(value)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_sensitive_link(value: str) -> bool {
+    let parsed = try std.url.parse(value)
+    let .Ok(u) = move parsed else { return false }
+    (u.scheme == "http" || u.scheme == "https") && looks_sensitive(u, false)
+}
+
+priv fn looks_sensitive(u: std.url.Url, check_links: bool) -> bool {
+    let fragment = u.fragment ?? ""
+    has_secret_pair(u.query ?? "", check_links) || has_secret_pair(fragment, check_links)
+        || std.text.split(fragment, "?").any { part => has_secret_pair(part, check_links) }
+        || std.text.ascii_lower_str(u.path).contains(";jsessionid=")
+}
+
+priv fn check(url: str, allow_sensitive_url: bool) -> str fails { UrlError } {
+    if url.len() > MAX_URL_BYTES {
+        fail refuse(.TooLong)
+    }
+    let parsed = try std.url.parse(url)
+    let .Ok(u) = move parsed else { fail refuse(.Invalid) }
+    if u.scheme != "http" && u.scheme != "https" {
+        fail refuse(.Scheme)
+    }
+    if !u.userinfo.is_empty() {
+        fail refuse(.UserInfo)
+    }
+    if u.port == .Some(0) {
+        fail refuse(.Port)
+    }
+    if broken_host_rule(u.host) is .Some(rule) {
+        fail refuse(rule)
+    }
+    if !allow_sensitive_url && looks_sensitive(u, true) {
+        fail refuse(.Sensitive)
+    }
+    u.text.clone()
+}
+
+/// Returns the address in its standard form. Send that form, not the input.
+pub fn check_url(url: str, allow_sensitive_url: bool) -> str fails { UrlError } {
+    check(url, allow_sensitive_url)?
+}
+
+/// The same rules without `Sensitive`, for the address a provider ended on.
+pub fn check_final_url(url: str) -> str fails { UrlError } {
+    check(url, true)?
+}
+
+/// True when the address looks signed or carries a token.
+pub fn is_sensitive_url(url: str) -> bool {
+    let parsed = try std.url.parse(url)
+    let .Ok(u) = move parsed else { return false }
+    looks_sensitive(u, true)
+}
+
+priv fn message_of(result: Result<str, UrlError>) -> Option<str> {
+    match result {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e.message.clone()),
+    }
+}
+
+pub layer core.UrlGuard.Live: core.UrlGuard {
+    fn input(url: str, allow_sensitive: bool) -> Option<str> { message_of(try check_url(url, allow_sensitive)) }
+    fn final_url(url: str) -> Option<str> { message_of(try check_final_url(url)) }
+}

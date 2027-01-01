@@ -1,0 +1,466 @@
+namespace core
+
+priv struct Row {
+    provider: ProviderId,
+    estimate: Vec<Usage>,
+    charged: Vec<Usage>,
+    open: bool,
+    at_ms: i64,
+    closed_at_ms: i64 = 0,
+    job_id: Option<str> = .None,
+    operation: Option<Operation> = .None,
+    fallback_reason: Option<str> = .None,
+    note: AttemptNote = AttemptNote {},
+    end: AttemptEnd = .Unknown,
+}
+
+pub struct MemoryState {
+    priv limits: Vec<Limit> = [],
+    priv rows: Vec<Row> = [],
+    priv official: Vec<(ProviderId, OfficialQuota, i64)> = [],
+    priv states: std.Map<(ProviderId, Operation), ProviderState> = std.Map.new(),
+    priv cache: std.Map<str, CacheEntry> = std.Map.new(),
+    priv jobs: Vec<Job> = [],
+    priv leases: std.Map<str, i64> = std.Map.new(),
+    priv steps: std.Map<str, Vec<JobStep>> = std.Map.new(),
+    priv idempotency: std.Map<str, str> = std.Map.new(),
+    priv imported: Vec<str> = [],
+    priv lookups: std.Map<(i64, Operation), (u64, u64)> = std.Map.new(),
+}
+
+/// Start of the current quota period.
+pub fn Reset.period_start_ms(r: Reset, now_ms: i64) -> i64 {
+    match r {
+        .Once { .. } => 0,
+        .MonthStart => month_day_ms(now_ms, 1),
+        .MonthDay { day } => month_day_ms(now_ms, day),
+    }
+}
+
+priv fn month_day_ms(now_ms: i64, day: u8) -> i64 {
+    let now = days_to_civil(floor_div(now_ms, 86_400_000))
+    let here = civil_to_days(now.0, now.1, std.num.min(day.to_i64(), month_len(now.0, now.1))) * 86_400_000
+    if here <= now_ms {
+        return here
+    }
+    let (y, m): (i64, i64) = if now.1 == 1 { (now.0 - 1, 12) } else { (now.0, now.1 - 1) }
+    civil_to_days(y, m, std.num.min(day.to_i64(), month_len(y, m))) * 86_400_000
+}
+
+priv fn month_len(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// When the current period ends, or `.None` for credit that does not renew.
+pub fn Reset.next_period_ms(r: Reset, now_ms: i64) -> Option<i64> {
+    if r is .Once { .. } { return .None }
+    // 32 days after a period starts is always inside the next one.
+    .Some(r.period_start_ms(r.period_start_ms(now_ms) + 32 * 86_400_000))
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    if a >= 0 { a / b } else { (a - b + 1) / b }
+}
+
+priv fn civil_to_days(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+priv fn days_to_civil(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    (y, m, doy - (153 * mp + 2) / 5 + 1)
+}
+
+priv fn amount_of(usage: Vec<Usage>, unit: Unit) -> u64 {
+    let sum: u64 = 0
+    for u in usage {
+        if u.unit == unit {
+            sum = sum.saturating_add(u.amount)
+        }
+    }
+    sum
+}
+
+priv fn guessed(estimate: Vec<Usage>) -> Vec<Usage> {
+    [Usage { exact: false, ..u } for u in estimate]
+}
+
+priv fn used_since(s: MemoryState, p: ProviderId, unit: Unit, since_ms: i64) -> u64 {
+    let sum: u64 = 0
+    for r in s.rows {
+        if r.provider == p && r.at_ms >= since_ms {
+            sum = sum.saturating_add(amount_of(if r.open { r.estimate } else { r.charged }, unit))
+        }
+    }
+    sum
+}
+
+/// Calls still open, or closed after the provider's number was read, which it may not include yet.
+priv fn used_after_reading(s: MemoryState, p: ProviderId, unit: Unit, read_at_ms: i64) -> u64 {
+    let sum: u64 = 0
+    for r in s.rows {
+        if r.provider == p && (r.open || r.closed_at_ms >= read_at_ms) {
+            sum = sum.saturating_add(amount_of(if r.open { r.estimate } else { r.charged }, unit))
+        }
+    }
+    sum
+}
+
+priv fn view_of(s: MemoryState, l: Limit, now_ms: i64) -> QuotaView {
+    let start = l.reset.period_start_ms(now_ms)
+    let used = used_since(s, l.provider, l.unit, start)
+    let available = l.cap.saturating_sub(used)
+    if l.reset is .Once { at_ms } {
+        if at_ms > 0 && at_ms <= now_ms {
+            available = 0
+        }
+    }
+    let out = QuotaView { provider: l.provider, unit: l.unit, cap: l.cap, used, available }
+    for o in s.official {
+        let current = o.2 >= start && (o.1.resets_at_ms ?? std.i64.MAX) > now_ms
+        if o.0 == l.provider && o.1.unit == l.unit && current {
+            let left = o.1.remaining.saturating_sub(used_after_reading(s, l.provider, l.unit, o.2))
+            out.available = std.num.min(available, left)
+            out.official_remaining = .Some(o.1.remaining)
+            out.official_read_at_ms = .Some(o.2)
+        }
+    }
+    out
+}
+
+priv fn job_index(s: MemoryState, id: str) -> u64 fails { StoreError } {
+    for i in 0..s.jobs.len() {
+        if s.jobs[i].id == id {
+            return i
+        }
+    }
+    fail .NotFound
+}
+
+priv fn owned_job(s: MemoryState, id: str, lease: u64, now_ms: i64) -> u64 fails { StoreError } {
+    let i = job_index(s, id)?
+    let until = s.leases.lookup(id) ?? 0
+    if s.jobs[i].status != .Running || s.jobs[i].lease != lease || until <= now_ms {
+        fail .LeaseLost
+    }
+    i
+}
+
+/// Same behaviour as the SQLite store, kept in memory. Used by tests of other packages.
+pub layer Store.Memory(state: std.sync.Shared<std.sync.Mutex<MemoryState>>): Store {
+    fn set_limits(limits: Vec<Limit>) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.limits = limits.clone() }
+    }
+    fn import_opening(source: str, provider: ProviderId, usage: Vec<Usage>, now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let id = "$source/${provider.name()}"
+            if !s.imported.contains(id) {
+                s.imported.push(id)
+                s.rows.push(Row { provider, estimate: [], charged: usage.clone(), open: false, at_ms: now_ms, closed_at_ms: now_ms })
+            }
+        }
+    }
+    fn repair_on_start(now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for i in 0..s.rows.len() {
+                if s.rows[i].open {
+                    s.rows[i].charged = guessed(s.rows[i].estimate)
+                    s.rows[i].open = false
+                    s.rows[i].closed_at_ms = now_ms
+                }
+            }
+            s.leases.clear()
+        }
+    }
+    fn reserve(r: Reservation, now_ms: i64) -> u64 fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let known = false
+            for l in s.limits {
+                if l.provider == r.provider {
+                    known = true
+                    if !r.estimate.is_empty() && !r.estimate.any({ u => u.unit == l.unit }) {
+                        fail StoreError.NoLimit { provider: r.provider }
+                    }
+                    if view_of(s, l, now_ms).available < amount_of(r.estimate, l.unit) {
+                        fail StoreError.LimitReached { provider: r.provider, unit: l.unit }
+                    }
+                }
+            }
+            if !known {
+                fail StoreError.NoLimit { provider: r.provider }
+            }
+            s.rows.push(Row { provider: r.provider, estimate: r.estimate.clone(), charged: [], open: true, at_ms: now_ms, job_id: r.job_id.clone(), operation: .Some(r.operation), fallback_reason: r.fallback_reason.clone() })
+            s.rows.len()
+        }
+    }
+    fn settle(attempt: u64, end: AttemptEnd, usage: Vec<Usage>, note: AttemptNote, now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if attempt == 0 || attempt > s.rows.len() || !s.rows[attempt - 1].open {
+                fail StoreError.NotFound
+            }
+            let i = attempt - 1
+            s.rows[i].open = false
+            s.rows[i].closed_at_ms = now_ms
+            s.rows[i].note = note.clone()
+            s.rows[i].end = end
+            s.rows[i].charged = match end {
+                .Released => [],
+                .SettledFree => usage.clone(),
+                .Settled => if usage.is_empty() { guessed(s.rows[i].estimate) } else { usage.clone() },
+                .Unknown => guessed(s.rows[i].estimate),
+            }
+        }
+    }
+    fn record_official(p: ProviderId, q: OfficialQuota, now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let kept: Vec<(ProviderId, OfficialQuota, i64)> = []
+            for o in s.official {
+                if !(o.0 == p && o.1.unit == q.unit) {
+                    kept.push(o)
+                }
+            }
+            kept.push((p, q, now_ms))
+            s.official = move kept
+        }
+    }
+    fn quota(now_ms: i64) -> Vec<QuotaView> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<QuotaView> = []
+            for l in s.limits {
+                out.push(view_of(s, l, now_ms))
+            }
+            out
+        }
+    }
+    fn provider_state(p: ProviderId, op: Operation) -> ProviderState fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.states.lookup((p, op)) ?? ProviderState {} }
+    }
+    fn set_provider_state(p: ProviderId, op: Operation, st: ProviderState) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.states.insert((p, op), st) }
+    }
+    fn cache_get(key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<CacheEntry> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let found = s.cache.lookup(key)
+            if found is .Some(e) {
+                let limit = max_age_s.map { move a => std.num.min(a, 4_000_000_000).to_i64() * 1_000 } ?? std.i64.MAX
+                if e.expires_at_ms <= now_ms || now_ms - e.stored_at_ms > limit {
+                    found = .None
+                }
+            }
+            found
+        }
+    }
+    fn cache_put(e: CacheEntry) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.cache.insert(e.key.clone(), e.clone()) }
+    }
+    fn cache_clear(filter: CacheFilter) -> u64 fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let kept: std.Map<str, CacheEntry> = std.Map.new()
+            let gone: u64 = 0
+            s.cache.for_each { k, e =>
+                let hit = match filter {
+                    .All => true,
+                    .Url { url } => e.url == url,
+                    .Domain { domain } => e.domain == domain,
+                    .Query { query } => e.query == query,
+                    .Provider { provider } => e.provider == provider || e.also.contains(provider),
+                }
+                if hit { gone += 1 } else { kept.insert(k.clone(), e.clone()) }
+            }
+            s.cache = move kept
+            gone
+        }
+    }
+    fn cache_count(op: Operation, hit: bool, day_ms: i64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let (hits, misses) = s.lookups.lookup((day_ms, op)) ?? (0, 0)
+            s.lookups.insert((day_ms, op), if hit { (hits + 1, misses) } else { (hits, misses + 1) })
+        }
+    }
+    fn job_create(id: str, kind: str, input_json: str, idempotency_key: Option<str>, now_ms: i64) -> Job fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if idempotency_key is .Some(k) {
+                if s.idempotency.lookup(k) is .Some(old) {
+                    return s.jobs[job_index(s, old)?].clone()
+                }
+                s.idempotency.insert(k.clone(), id.clone())
+            }
+            let job = Job {
+                id: id.clone(), kind: kind.clone(), status: .Queued, input_json: input_json.clone(),
+                created_at_ms: now_ms, updated_at_ms: now_ms,
+            }
+            s.jobs.push(job.clone())
+            job
+        }
+    }
+    fn job_claim(lease_ms: i64, now_ms: i64) -> Option<Job> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for i in 0..s.jobs.len() {
+                let id = s.jobs[i].id.clone()
+                let expired = s.jobs[i].status == .Running && (s.leases.lookup(id) ?? 0) <= now_ms
+                if expired && s.jobs[i].tries >= 3 {
+                    s.jobs[i].status = .Failed
+                    s.jobs[i].error = .Some("stopped twice before finishing")
+                    s.jobs[i].updated_at_ms = now_ms
+                } else if expired || s.jobs[i].status == .Queued {
+                    s.jobs[i].status = .Running
+                    s.jobs[i].lease += 1
+                    s.jobs[i].tries += 1
+                    s.jobs[i].updated_at_ms = now_ms
+                    s.leases.insert(move id, now_ms + lease_ms)
+                    return .Some(s.jobs[i].clone())
+                }
+            }
+            .None
+        }
+    }
+    fn job_renew(id: str, lease: u64, lease_ms: i64, now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let _ = owned_job(s, id, lease, now_ms)?
+            s.leases.insert(id.clone(), now_ms + lease_ms)
+        }
+    }
+    fn job_save_step(id: str, lease: u64, step: JobStep, now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let _ = owned_job(s, id, lease, now_ms)?
+            let all: Vec<JobStep> = []
+            for old in s.steps.lookup(id) ?? [] {
+                if old.name != step.name {
+                    all.push(old.clone())
+                }
+            }
+            all.push(step.clone())
+            s.steps.insert(id.clone(), move all)
+        }
+    }
+    fn job_steps(id: str) -> Vec<JobStep> fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.steps.lookup(id) ?? [] }
+    }
+    fn job_cost(id: str) -> JobCost fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let cost = JobCost {}
+            for r in s.rows {
+                if r.job_id == .Some(id.clone()) {
+                    for u in if r.open { guessed(r.estimate) } else { r.charged.clone() } {
+                        cost.add(s.limits, r.provider, u)
+                    }
+                }
+            }
+            cost
+        }
+    }
+    fn job_finish(id: str, lease: u64, status: JobStatus, result_json: Option<str>, error: Option<str>, now_ms: i64) fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i = owned_job(s, id, lease, now_ms)?
+            s.jobs[i].status = status
+            s.jobs[i].result_json = result_json.clone()
+            s.jobs[i].error = error.clone()
+            s.jobs[i].updated_at_ms = now_ms
+        }
+    }
+    fn job_cancel(id: str, now_ms: i64) -> Job fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let i = job_index(s, id)?
+            if s.jobs[i].status == .Queued {
+                s.jobs[i].status = .Cancelled
+            } else if s.jobs[i].status == .Running {
+                s.jobs[i].cancel_requested = true
+            }
+            s.jobs[i].updated_at_ms = now_ms
+            s.jobs[i].clone()
+        }
+    }
+    fn job_get(id: str) -> Job fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => s.jobs[job_index(s, id)?].clone() }
+    }
+    fn dashboard(q: DashboardQuery) -> Dashboard fails { StoreError } {
+        std.sync.Shared.with_mutex(state) { mut s => dashboard_of(s, q) }
+    }
+}
+
+priv fn Row.usage(r: Row) -> Vec<Usage> {
+    if r.open { guessed(r.estimate) } else { r.charged.clone() }
+}
+
+priv fn Row.result(r: Row) -> CallResult {
+    if r.open { return .Running }
+    if r.note.error is .Some(kind) { return .Failed { kind } }
+    if r.end == .Unknown { .CutOff } else { .Ok }
+}
+
+priv fn dashboard_of(s: MemoryState, q: DashboardQuery) -> Dashboard {
+    let d = Dashboard {}
+    for l in s.limits {
+        d.quota.push(view_of(s, l, q.now_ms))
+    }
+    s.states.for_each { key, state => d.states.push((key.0, key.1, state)) }
+    for n in 0..s.rows.len() {
+        let r = s.rows[s.rows.len() - 1 - n]
+        // A released call without an error was never sent.
+        if r.end == .Released && r.note.error is .None { continue }
+        let result = r.result()
+        if q.day_of(r.at_ms) is .Some(day) {
+            if r.operation is .Some(_) {
+                d.add_calls(q, day, r.provider, 1, if result is .Failed { .. } | .CutOff { 1 } else { 0 })
+            }
+            for u in r.usage() {
+                d.add_cost(q, s.limits, day, r.provider, r.operation is .None, u)
+            }
+        }
+        if r.operation is .Some(operation) && d.recent.len() < DASHBOARD_CALLS {
+            let cost = JobCost {}
+            for u in r.usage() { cost.add(s.limits, r.provider, u) }
+            d.recent.push(RecentCall {
+                at_ms: r.at_ms, provider: r.provider, operation, latency_ms: if r.open || result is .CutOff { .None } else { .Some(r.note.latency_ms) },
+                cost, result, fallback_reason: r.fallback_reason.clone(), in_job: r.job_id.is_some(),
+            })
+        }
+    }
+    for n in 0..s.jobs.len() {
+        let job = s.jobs[s.jobs.len() - 1 - n]
+        if job.status == .Running { d.jobs_running += 1 }
+        if job.status == .Queued { d.jobs_queued += 1 }
+        if n < DASHBOARD_JOBS {
+            let cost = JobCost {}
+            for r in s.rows {
+                if r.job_id == .Some(job.id.clone()) {
+                    for u in r.usage() { cost.add(s.limits, r.provider, u) }
+                }
+            }
+            d.jobs.push(RecentJob {
+                kind: job.kind.clone(), status: job.status, created_at_ms: job.created_at_ms, updated_at_ms: job.updated_at_ms, cost, error: job.error.clone(),
+            })
+        }
+    }
+    s.cache.for_each { _, e =>
+        d.cache.entries += 1
+        d.cache.bytes += e.body_json.len()
+    }
+    for op in [Operation.Search, .Fetch] {
+        let seen = CacheLookups { operation: op }
+        s.lookups.for_each { key, n =>
+            if d.cache.counted_since_ms.map({ move at => at > key.0 }) ?? true { d.cache.counted_since_ms = .Some(key.0) }
+            if key.1 == op && key.0 > q.lookups_after_ms() {
+                seen.hits += n.0
+                seen.misses += n.1
+            }
+        }
+        if seen.hits + seen.misses > 0 { d.cache.lookups.push(seen) }
+    }
+    d
+}

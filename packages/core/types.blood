@@ -1,0 +1,241 @@
+namespace core
+
+@derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
+pub enum ProviderId { Exa, Octen, Tavily, Brave, You, Jina, SerpApi, BrightData, Firecrawl }
+
+pub fn ProviderId.all() -> Vec<ProviderId> {
+    [.Exa, .Octen, .Tavily, .Brave, .You, .Jina, .SerpApi, .BrightData, .Firecrawl]
+}
+
+pub fn ProviderId.name(p: ProviderId) -> str {
+    match p {
+        .Exa => "exa",
+        .Octen => "octen",
+        .Tavily => "tavily",
+        .Brave => "brave",
+        .You => "you",
+        .Jina => "jina",
+        .SerpApi => "serpapi",
+        .BrightData => "brightdata",
+        .Firecrawl => "firecrawl",
+    }
+}
+
+pub fn ProviderId.parse(text: str) -> Option<ProviderId> {
+    for p in ProviderId.all() {
+        if p.name() == text {
+            return .Some(p)
+        }
+    }
+    .None
+}
+
+@derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
+pub enum Operation { Search, Fetch, Map, Crawl }
+
+@derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
+pub enum Unit { MicroUsd, Credit, Request, Token }
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct Usage {
+    pub unit: Unit,
+    pub amount: u64,
+    pub exact: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchRequest {
+    pub query: str,
+    pub num_results: u32 = 10,
+    pub freshness_days: Option<u32> = .None,
+    pub country: Option<str> = .None,
+    pub language: Option<str> = .None,
+    pub include_domains: Vec<str> = [],
+    pub exclude_domains: Vec<str> = [],
+    pub max_age_s: Option<u64> = .None,
+    pub force_refresh: bool = false,
+    pub timeout_ms: u64 = 15_000,
+    /// The caller named this provider, or a background job is waiting: slower options are allowed.
+    pub patient: bool = false,
+}
+
+/// Another provider that returned the same page, and where it ranked it.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct SeenBy {
+    pub provider: ProviderId,
+    pub rank: u32,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchHit {
+    pub title: str,
+    pub url: str,
+    pub snippet: str,
+    pub published_at: Option<str> = .None,
+    pub rank: u32,
+    pub provider: ProviderId,
+    pub also: Vec<SeenBy> = [],
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum PageFormat { Markdown, Text }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FetchRequest {
+    pub url: str,
+    pub format: PageFormat = .Markdown,
+    pub browser: bool = false,
+    pub max_age_s: Option<u64> = .None,
+    pub force_refresh: bool = false,
+    pub timeout_ms: u64 = 15_000,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FetchedPage {
+    pub title: Option<str> = .None,
+    pub text: str,
+    pub url: str,
+    pub final_url: Option<str> = .None,
+    pub content_type: Option<str> = .None,
+    pub published_at: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CrawlRequest {
+    pub url: str,
+    pub max_pages: u32,
+    pub max_depth: u32 = 2,
+    pub map_only: bool = false,
+    pub timeout_ms: u64 = 15_000,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CrawlHandle {
+    pub provider: ProviderId,
+    pub provider_job_id: str,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CrawlBatch {
+    pub pages: Vec<FetchedPage> = [],
+    pub done: bool,
+    pub cursor: Option<str> = .None,
+}
+
+/// What one provider call returned. `usage` is empty when the provider reported no cost.
+@derive(std.Eq, std.Show)
+pub struct Reply<T> {
+    pub value: T,
+    pub usage: Vec<Usage> = [],
+    pub request_id: Option<str> = .None,
+    /// Filters the adapter applied itself after the reply.
+    pub post_filtered: Vec<str> = [],
+    /// Hints the provider has no option for.
+    pub not_applied: Vec<str> = [],
+    pub dropped: u32 = 0,
+    pub maybe_provider_cached: bool = false,
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum ErrorKind {
+    Timeout,
+    RateLimited,
+    QuotaExhausted,
+    AuthInvalid,
+    Refused,
+    BadRequest,
+    ServerError,
+    ConnectFailed,
+    BadReply,
+    Unsupported,
+    Other,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProviderError {
+    pub kind: ErrorKind,
+    pub http_status: Option<u16> = .None,
+    pub retry_after_ms: Option<u64> = .None,
+    /// Never contains a key or a URL with a key in it.
+    pub message: str,
+    pub may_have_billed: bool = false,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct OpCaps {
+    pub supported: bool = false,
+    pub browser: bool = false,
+    pub include_domains: bool = false,
+    pub exclude_domains: bool = false,
+    pub freshness: bool = false,
+    pub country: bool = false,
+    pub language: bool = false,
+    pub max_results: u32 = 10,
+    pub max_parallel: u32 = 4,
+    pub per_minute: Option<u32> = .None,
+    /// The provider's crawl can be polled, resumed and cancelled.
+    pub resumable: bool = false,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Capabilities {
+    pub search: OpCaps = OpCaps {},
+    pub fetch: OpCaps = OpCaps {},
+    pub map: OpCaps = OpCaps {},
+    pub crawl: OpCaps = OpCaps {},
+}
+
+pub fn Capabilities.of(c: Capabilities, op: Operation) -> OpCaps {
+    match op {
+        .Search => c.search,
+        .Fetch => c.fetch,
+        .Map => c.map,
+        .Crawl => c.crawl,
+    }
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum Reset {
+    /// The first day of each month, UTC.
+    MonthStart,
+    /// Every month on this day, UTC. Days past the end of a month mean its last day.
+    MonthDay { day: u8 },
+    /// Credit given once. `at_ms` is when it expires, or 0 for never.
+    Once { at_ms: i64 },
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct Limit {
+    pub provider: ProviderId,
+    pub unit: Unit,
+    pub cap: u64,
+    pub reset: Reset,
+    /// 1 USD is 1,000,000,000, because one token can cost less than a micro-dollar.
+    pub nano_usd_per_unit: u64,
+}
+
+/// Rounded up, and capped instead of overflowing.
+pub fn cost_micro_usd(amount: u64, nano_usd_per_unit: u64) -> u64 {
+    let whole = nano_usd_per_unit / 1_000
+    let part = nano_usd_per_unit % 1_000
+    amount.saturating_mul(whole)
+        .saturating_add(amount / 1_000 * part)
+        .saturating_add((amount % 1_000 * part + 999) / 1_000)
+}
+
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub struct OfficialQuota {
+    pub unit: Unit,
+    pub remaining: u64,
+    pub used: Option<u64> = .None,
+    pub resets_at_ms: Option<i64> = .None,
+}
+
+/// Everything an adapter needs besides the request.
+pub struct ProviderConfig {
+    pub key: std.Redacted<str>,
+    /// Tests only: replaces `https://host` so calls go to a fake server on loopback.
+    pub base_url: Option<str> = .None,
+    /// Bright Data SERP zone; unused elsewhere.
+    pub zone: str = "",
+}
