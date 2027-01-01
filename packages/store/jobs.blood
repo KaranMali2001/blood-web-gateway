@@ -1,0 +1,128 @@
+namespace store
+
+@derive(sql.Row)
+priv struct JobRow {
+    id: str,
+    kind: str,
+    status: str,
+    input_json: str,
+    result_json: Option<str>,
+    error: Option<str>,
+    lease: u64,
+    lease_until_ms: i64,
+    tries: u32,
+    cancel_requested: bool,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+priv fn job_columns() -> sql.Query {
+    sql.frag("id, kind, status, input_json, result_json, error, lease, lease_until_ms, tries, cancel_requested, created_at_ms, updated_at_ms")
+}
+
+priv fn JobRow.job(row: JobRow) -> core.Job fails { sql.Error } {
+    let .Some(status) = parse_status(row.status) else { fail sql.Error.Decode }
+    core.Job {
+        id: row.id.clone(), kind: row.kind.clone(), status, input_json: row.input_json.clone(),
+        result_json: row.result_json.clone(), error: row.error.clone(), lease: row.lease, tries: row.tries,
+        cancel_requested: row.cancel_requested, created_at_ms: row.created_at_ms, updated_at_ms: row.updated_at_ms,
+    }
+}
+
+priv fn find_job(tx: sql.Tx, id: str) -> Result<core.Job, core.StoreError> needs { sql.Db } fails { sql.Error } {
+    let columns = job_columns()
+    let found = tx.query_opt<JobRow>(sql"SELECT $columns FROM jobs WHERE id = $id")?
+    if found is .Some(row) { .Ok(row.job()?) } else { .Err(.NotFound) }
+}
+
+@derive(sql.Row)
+priv struct LeaseRow {
+    status: str,
+    lease: u64,
+    lease_until_ms: i64,
+}
+
+/// Why this lease may not write, or `.None` when it may.
+priv fn refusal(tx: sql.Tx, id: str, lease: u64, now_ms: i64) -> Option<core.StoreError> needs { sql.Db } fails { sql.Error } {
+    let found = tx.query_opt<LeaseRow>(sql"SELECT status, lease, lease_until_ms FROM jobs WHERE id = $id")?
+    let .Some(row) = found else { return .Some(.NotFound) }
+    if row.status != "running" || row.lease != lease || row.lease_until_ms <= now_ms { .Some(.LeaseLost) } else { .None }
+}
+
+priv fn db_job_create(id: str, kind: str, input_json: str, idempotency_key: Option<str>, now_ms: i64) -> core.Job needs { sql.Db } fails { sql.Error } {
+    let columns = job_columns()
+    sql.tx_write({ mut tx =>
+        if idempotency_key is .Some(k) {
+            let old = tx.query_opt<JobRow>(sql"SELECT $columns FROM jobs WHERE idempotency_key = $k")?
+            if old is .Some(row) { return row.job()? }
+        }
+        tx.returning_one<JobRow>(sql"INSERT INTO jobs(id, kind, status, input_json, idempotency_key, created_at_ms, updated_at_ms) VALUES($id, $kind, 'queued', $input_json, $idempotency_key, $now_ms, $now_ms) RETURNING $columns")?.job()?
+    })?
+}
+
+priv fn db_job_claim(lease_ms: i64, now_ms: i64) -> Option<core.Job> needs { sql.Db } fails { sql.Error } {
+    let columns = job_columns()
+    let until = now_ms.saturating_add(lease_ms)
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"UPDATE jobs SET status = 'failed', error = 'stopped twice before finishing', updated_at_ms = $now_ms WHERE status = 'running' AND lease_until_ms <= $now_ms AND tries >= 3")?
+        let claimed = tx.returning_opt<JobRow>(sql"UPDATE jobs SET status = 'running', lease = lease + 1, tries = tries + 1, lease_until_ms = $until, updated_at_ms = $now_ms WHERE seq = (SELECT seq FROM jobs WHERE status = 'queued' OR (status = 'running' AND lease_until_ms <= $now_ms AND tries < 3) ORDER BY seq LIMIT 1) RETURNING $columns")?
+        if claimed is .Some(row) { .Some(row.job()?) } else { .None }
+    })?
+}
+
+priv fn db_job_unclaim(id: str, lease: u64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE jobs SET status = 'queued', tries = tries - 1, lease_until_ms = 0 WHERE id = $id AND lease = $lease AND status = 'running'".exec()?
+}
+
+priv fn db_job_renew(id: str, lease: u64, lease_ms: i64, now_ms: i64) -> Result<(), core.StoreError> needs { sql.Db } fails { sql.Error } {
+    let until = now_ms.saturating_add(lease_ms)
+    sql.tx_write({ mut tx =>
+        if refusal(tx, id, lease, now_ms)? is .Some(why) { return .Err(why) }
+        let _ = tx.exec(sql"UPDATE jobs SET lease_until_ms = $until WHERE id = $id")?
+        .Ok(())
+    })?
+}
+
+priv fn db_job_save_step(id: str, lease: u64, step: core.JobStep, now_ms: i64) -> Result<(), core.StoreError> needs { sql.Db } fails { sql.Error } {
+    let name = step.name.clone()
+    let output = step.output_json.clone()
+    sql.tx_write({ mut tx =>
+        if refusal(tx, id, lease, now_ms)? is .Some(why) { return .Err(why) }
+        let _ = tx.exec(sql"INSERT INTO job_steps(job_id, name, position, output_json, saved_at_ms) VALUES($id, $name, (SELECT COALESCE(MAX(position), 0) + 1 FROM job_steps WHERE job_id = $id), $output, $now_ms) ON CONFLICT(job_id, name) DO UPDATE SET position = excluded.position, output_json = excluded.output_json, saved_at_ms = excluded.saved_at_ms")?
+        .Ok(())
+    })?
+}
+
+@derive(sql.Row)
+priv struct StepRow {
+    name: str,
+    output_json: str,
+}
+
+priv fn db_job_steps(id: str) -> Vec<core.JobStep> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<core.JobStep> = []
+    for row in sql"SELECT name, output_json FROM job_steps WHERE job_id = $id ORDER BY position".query_as<StepRow>()? {
+        out.push(core.JobStep { name: row.name.clone(), output_json: row.output_json.clone() })
+    }
+    out
+}
+
+priv fn db_job_finish(id: str, lease: u64, status: core.JobStatus, result_json: Option<str>, error: Option<str>, now_ms: i64) -> Result<(), core.StoreError> needs { sql.Db } fails { sql.Error } {
+    let text = status_name(status)
+    sql.tx_write({ mut tx =>
+        if refusal(tx, id, lease, now_ms)? is .Some(why) { return .Err(why) }
+        let _ = tx.exec(sql"UPDATE jobs SET status = $text, result_json = $result_json, error = $error, lease_until_ms = 0, updated_at_ms = $now_ms WHERE id = $id")?
+        .Ok(())
+    })?
+}
+
+priv fn db_job_cancel(id: str, now_ms: i64) -> Result<core.Job, core.StoreError> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"UPDATE jobs SET cancel_requested = CASE WHEN status = 'running' THEN 1 ELSE cancel_requested END, status = CASE WHEN status = 'queued' THEN 'cancelled' ELSE status END, updated_at_ms = $now_ms WHERE id = $id")?
+        find_job(tx, id)?
+    })?
+}
+
+priv fn db_job_get(id: str) -> Result<core.Job, core.StoreError> needs { sql.Db } fails { sql.Error } {
+    sql.tx({ mut tx => find_job(tx, id)? })?
+}

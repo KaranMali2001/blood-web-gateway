@@ -1,0 +1,226 @@
+namespace store
+
+@derive(Copy, sql.Row)
+priv struct DayCallsRow {
+    day: u64,
+    calls: u64,
+    failed: u64,
+}
+
+@derive(sql.Row)
+priv struct DayUsageRow {
+    day: u64,
+    imported: bool,
+    unit: str,
+    amount: u64,
+    exact: bool,
+}
+
+@derive(sql.Row)
+priv struct CallRow {
+    id: u64,
+    provider: str,
+    operation: str,
+    job_id: Option<str>,
+    fallback_reason: Option<str>,
+    latency_ms: Option<u64>,
+    error: Option<str>,
+    status: str,
+    created_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct CallUsageRow {
+    attempt_id: u64,
+    unit: str,
+    amount: u64,
+    exact: bool,
+}
+
+@derive(sql.Row)
+priv struct JobLineRow {
+    id: str,
+    kind: str,
+    status: str,
+    error: Option<str>,
+    created_at_ms: i64,
+    updated_at_ms: i64,
+}
+
+@derive(sql.Row)
+priv struct JobCostRow {
+    job_id: str,
+    unit: str,
+    amount: u64,
+    exact: bool,
+}
+
+@derive(Copy, sql.Row)
+priv struct OpenJobsRow {
+    running: u64,
+    queued: u64,
+}
+
+@derive(sql.Row)
+priv struct StateLineRow {
+    provider: str,
+    operation: str,
+    failures: u32,
+    off_until_ms: i64,
+    reason: Option<str>,
+}
+
+@derive(Copy, sql.Row)
+priv struct CacheSizeRow {
+    entries: u64,
+    bytes: u64,
+}
+
+@derive(sql.Row)
+priv struct LookupRow {
+    operation: str,
+    hits: u64,
+    misses: u64,
+}
+
+priv fn charged_now() -> sql.Query {
+    sql.frag("CASE WHEN a.status = 'reserved' THEN u.estimated ELSE u.charged END")
+}
+
+/// 1 when no part of the sum is a guess. An amount of 0 is never a guess.
+priv fn all_exact() -> sql.Query {
+    sql.frag("MIN(CASE WHEN a.status = 'reserved' THEN u.estimated = 0 ELSE u.exact = 1 OR u.charged = 0 END)")
+}
+
+/// A released call without an error was never sent.
+priv fn was_sent() -> sql.Query {
+    sql.frag("a.status <> 'opening' AND (a.status <> 'released' OR a.error IS NOT NULL)")
+}
+
+priv fn day_number(starts: Vec<i64>) -> sql.Query {
+    let parts: Vec<sql.Query> = [sql.frag("CASE")]
+    for n in 0..starts.len() {
+        let i = starts.len() - 1 - n
+        let start = starts[i]
+        parts.push(sql"WHEN a.created_at_ms >= $start THEN $i")
+    }
+    parts.push(sql.frag("END"))
+    sql.join_queries(parts, " ")
+}
+
+priv fn read_usage(tx: sql.Tx, q: core.DashboardQuery, limits: Vec<core.Limit>, mut d: core.Dashboard) needs { sql.Db } fails { sql.Error } {
+    let day = day_number(q.day_starts)
+    let first = q.day_starts[0]
+    let (amount, exact, sent) = (charged_now(), all_exact(), was_sent())
+    for provider in core.ProviderId.all() {
+        let p = provider.name()
+        for row in tx.query_as<DayCallsRow>(sql"SELECT $day AS day, COUNT(*) AS calls, SUM(a.error IS NOT NULL OR a.status = 'unknown') AS failed FROM attempts a WHERE a.provider = $p AND a.created_at_ms >= $first AND $sent GROUP BY day")? {
+            d.add_calls(q, row.day, provider, row.calls, row.failed)
+        }
+        for row in tx.query_as<DayUsageRow>(sql"SELECT $day AS day, a.status = 'opening' AS imported, u.unit AS unit, SUM($amount) AS amount, $exact AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND a.created_at_ms >= $first AND (a.status = 'opening' OR $sent) GROUP BY day, imported, unit")? {
+            let .Some(unit) = parse_unit(row.unit) else { continue }
+            d.add_cost(q, limits, row.day, provider, row.imported, core.Usage { unit, amount: row.amount, exact: row.exact })
+        }
+    }
+}
+
+priv fn call_result(row: CallRow) -> core.CallResult {
+    if row.status == "reserved" { return .Running }
+    if row.error is .Some(text) { return .Failed { kind: parse_error(text) ?? core.ErrorKind.Other } }
+    if row.status == "unknown" { .CutOff } else { .Ok }
+}
+
+priv fn read_recent(tx: sql.Tx, limits: Vec<core.Limit>, mut d: core.Dashboard) needs { sql.Db } fails { sql.Error } {
+    let sent = was_sent()
+    let amount = charged_now()
+    let most = core.DASHBOARD_CALLS
+    let ids: Vec<u64> = []
+    for row in tx.query_as<CallRow>(sql"SELECT a.id, a.provider, a.operation, a.job_id, a.fallback_reason, a.latency_ms, a.error, a.status, a.created_at_ms FROM attempts a WHERE $sent ORDER BY a.id DESC LIMIT $most")? {
+        let .Some(provider) = core.ProviderId.parse(row.provider) else { continue }
+        let .Some(operation) = parse_operation(row.operation) else { continue }
+        ids.push(row.id)
+        d.recent.push(core.RecentCall {
+            at_ms: row.created_at_ms, provider, operation, latency_ms: row.latency_ms, result: call_result(row),
+            fallback_reason: row.fallback_reason.clone(), in_job: row.job_id.is_some(),
+        })
+    }
+    if ids.is_empty() { return }
+    let list = sql.list(ids)
+    for row in tx.query_as<CallUsageRow>(sql"SELECT u.attempt_id, u.unit, $amount AS amount, a.status <> 'reserved' AND u.exact = 1 AS exact FROM attempt_usage u JOIN attempts a ON a.id = u.attempt_id WHERE u.attempt_id IN $list")? {
+        let .Some(unit) = parse_unit(row.unit) else { continue }
+        for i in 0..ids.len() {
+            if ids[i] == row.attempt_id {
+                let provider = d.recent[i].provider
+                d.recent[i].cost.add(limits, provider, core.Usage { unit, amount: row.amount, exact: row.exact })
+            }
+        }
+    }
+}
+
+priv fn read_jobs(tx: sql.Tx, limits: Vec<core.Limit>, mut d: core.Dashboard) needs { sql.Db } fails { sql.Error } {
+    let most = core.DASHBOARD_JOBS
+    let ids: Vec<str> = []
+    let oldest = std.i64.MAX
+    for row in tx.query_as<JobLineRow>(sql"SELECT id, kind, status, error, created_at_ms, updated_at_ms FROM jobs ORDER BY seq DESC LIMIT $most")? {
+        let .Some(status) = parse_status(row.status) else { continue }
+        ids.push(row.id.clone())
+        oldest = std.num.min(oldest, row.created_at_ms)
+        d.jobs.push(core.RecentJob { kind: row.kind.clone(), status, created_at_ms: row.created_at_ms, updated_at_ms: row.updated_at_ms, error: row.error.clone() })
+    }
+    let open = tx.query_one<OpenJobsRow>(sql"SELECT COALESCE(SUM(status = 'running'), 0) AS running, COALESCE(SUM(status = 'queued'), 0) AS queued FROM jobs WHERE status IN ('queued','running')")?
+    d.jobs_running = open.running
+    d.jobs_queued = open.queued
+    if ids.is_empty() { return }
+    let list = sql.list(ids)
+    let (amount, exact) = (charged_now(), all_exact())
+    // There is no index on job_id, so the search goes by provider and starts at the oldest job.
+    for provider in core.ProviderId.all() {
+        let p = provider.name()
+        for row in tx.query_as<JobCostRow>(sql"SELECT a.job_id AS job_id, u.unit AS unit, SUM($amount) AS amount, $exact AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND a.created_at_ms >= $oldest AND a.job_id IN $list GROUP BY a.job_id, u.unit")? {
+            let .Some(unit) = parse_unit(row.unit) else { continue }
+            for i in 0..ids.len() {
+                if ids[i] == row.job_id {
+                    d.jobs[i].cost.add(limits, provider, core.Usage { unit, amount: row.amount, exact: row.exact })
+                }
+            }
+        }
+    }
+}
+
+priv fn read_cache(tx: sql.Tx, q: core.DashboardQuery, max_bytes: u64, mut d: core.Dashboard) needs { sql.Db } fails { sql.Error } {
+    let size = tx.query_one<CacheSizeRow>(sql"SELECT COUNT(*) AS entries, COALESCE(SUM(size_bytes), 0) AS bytes FROM cache")?
+    d.cache.entries = size.entries
+    d.cache.bytes = size.bytes
+    d.cache.max_bytes = .Some(max_bytes)
+    d.cache.counted_since_ms = tx.scalar<Option<i64>>(sql"SELECT MIN(day_ms) FROM cache_lookups")?
+    let after = q.lookups_after_ms()
+    for row in tx.query_as<LookupRow>(sql"SELECT operation, SUM(hits) AS hits, SUM(misses) AS misses FROM cache_lookups WHERE day_ms > $after GROUP BY operation ORDER BY operation DESC")? {
+        let .Some(operation) = parse_operation(row.operation) else { continue }
+        d.cache.lookups.push(core.CacheLookups { operation, hits: row.hits, misses: row.misses })
+    }
+}
+
+priv fn db_dashboard(q: core.DashboardQuery, max_cache_bytes: u64) -> core.Dashboard needs { sql.Db } fails { sql.Error } {
+    sql.tx({ mut tx =>
+        let limits = load_limits(tx)?
+        let d = core.Dashboard { quota: quota_views(tx, limits, q.now_ms)? }
+        for row in tx.query_as<StateLineRow>(sql"SELECT provider, operation, failures, off_until_ms, reason FROM provider_state")? {
+            let .Some(provider) = core.ProviderId.parse(row.provider) else { continue }
+            let .Some(operation) = parse_operation(row.operation) else { continue }
+            let reason: Option<core.ErrorKind> = if row.reason is .Some(text) { parse_error(text) } else { .None }
+            d.states.push((provider, operation, core.ProviderState { failures: row.failures, off_until_ms: row.off_until_ms, reason }))
+        }
+        read_usage(tx, q, limits, mut d)?
+        read_recent(tx, limits, mut d)?
+        read_jobs(tx, limits, mut d)?
+        read_cache(tx, q, max_cache_bytes, mut d)?
+        d
+    })?
+}
+
+priv fn db_cache_count(op: core.Operation, hit: bool, day_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let operation = operation_name(op)
+    let hits: u64 = if hit { 1 } else { 0 }
+    let misses = 1 - hits
+    let _ = sql"INSERT INTO cache_lookups(day_ms, operation, hits, misses) VALUES($day_ms, $operation, $hits, $misses) ON CONFLICT(day_ms, operation) DO UPDATE SET hits = hits + excluded.hits, misses = misses + excluded.misses".exec()?
+}

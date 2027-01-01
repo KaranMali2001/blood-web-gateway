@@ -1,0 +1,142 @@
+namespace store
+
+test "sqlite store follows the contract" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            assert std.text.join(core.store_contract()?, "; ") == ""
+        } }?
+    }? }
+}
+
+test "sqlite dashboard follows the contract" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            assert std.text.join(core.dashboard_contract()?, "; ") == ""
+        } }?
+    }? }
+}
+
+test "a version 1 database keeps its ledger and gets the lookup table" {
+    provide { Machine } { with_folder() { dir =>
+        let path = prepare_dir(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            let _ = sql.migrate([sql.Migration { version: 1, name: "initial", up: INITIAL }])?
+            for q in [
+                sql.frag("INSERT INTO limits(provider, unit, cap, reset_kind, nano_usd_per_unit, position) VALUES('exa', 'request', 10, 'month_start', 1000, 0)"),
+                sql.frag("INSERT INTO attempts(provider, operation, status, created_at_ms, closed_at_ms) VALUES('exa', 'search', 'settled', 1798761600000, 1798761600001)"),
+                sql.frag("INSERT INTO attempt_usage(attempt_id, unit, estimated, charged, exact) VALUES(1, 'request', 5, 3, 1)"),
+            ] { let _ = q.exec()? }
+        }
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            assert first_view(T0)?.used == 3
+            core.Store.cache_count(.Search, true, T0)
+        } }?
+        assert look<u64>(dir, sql"SELECT hits FROM cache_lookups")? == 1
+
+        // What a program from before version 2 does when it opens the newer file.
+        provide { sql.sqlite.Open(path, .{}) } {
+            assert sql.migrate([sql.Migration { version: 1, name: "initial", up: INITIAL }])? == 0
+        }
+    }? }
+}
+
+test "stopped store says stopped" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 1, .MonthStart)])?
+            store_stop(ch)
+            assert hold(.Exa, 1, T0) == .Err(core.StoreError.Stopped)
+        } }?
+    }? }
+}
+
+test "a request the owner never answers ends as stopped" {
+    provide { Machine } {
+        let ch = store_queue()
+        defer store_release(move ch)
+        scope {
+            let worker = fork { provide { core.Store.Queue(ch) } { hold(.Exa, 1, T0) } }
+            let queued = try ch.recv()
+            if move queued is .Ok(req) { StoreReq.refuse(move req) }
+            assert worker.join_ok() == .Err(core.StoreError.Stopped)
+        }
+    }
+}
+
+test "queued requests are answered before the owner ends" {
+    provide { Machine } { with_folder() { dir =>
+        let path = prepare_dir(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare_db()?
+            let ch = store_queue()
+            defer store_release(move ch)
+            let replies = std.sync.Channel.new<Result<core.Job, core.StoreError>>(2)
+            defer std.sync.Channel.release(move replies)
+            for id in ["a", "b"] {
+                let sent = ch.send(StoreReq.JobCreate { id: id.clone(), kind: "crawl", input_json: "{}", idempotency_key: .None, now_ms: T0, reply: replies.sink() })
+                match move sent {
+                    .Ok(_) => {},
+                    .Err(.Closed { item }) => StoreReq.refuse(move item),
+                    .Err(.Full { item }) => StoreReq.refuse(move item),
+                }
+            }
+            store_stop(ch)
+            store_owner(ch, plain(dir))
+            for id in ["a", "b"] {
+                let got = replies.recv()?
+                assert got?.id == id
+            }
+        }
+    }? }
+}
+
+test "database error is answered and the owner goes on" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("j1", "crawl", "{}", .None, T0)?
+            let again = try core.Store.job_create("j1", "crawl", "secret input", .None, T0)
+            assert again == .Err(core.StoreError.Failed { message: "job_create: database error (UniqueViolation)" })
+            assert core.Store.job_get("j1")?.input_json == "{}"
+        } }?
+    }? }
+}
+
+test "migrations run once" {
+    provide { Machine } { with_folder() { dir =>
+        for _ in 0..2 {
+            with_store(plain(dir)) { _ => {} }?
+        }
+        assert look<u64>(dir, sql"SELECT COUNT(*) FROM schema_migrations")? == 2
+        change(dir, sql"UPDATE schema_migrations SET checksum = 'other'")?
+        let refused = try {
+            with_store(plain(dir)) { _ => {} }?
+            "opened"
+        } catch {
+            core.StoreError.Failed { message } => message,
+            _ => ?,
+        }
+        assert refused == "prepare_db: database error (MigrationMismatch 1)"
+    }? }
+}
+
+test "the owner keeps full sync on" {
+    provide { Machine } { with_folder() { dir =>
+        let path = prepare_dir(dir)?
+        provide { sql.sqlite.Open(path, .{}) } {
+            prepare_db()?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+            sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+            let ch = store_queue()
+            defer store_release(move ch)
+            scope {
+                let owner = fork { store_owner(ch, plain(dir)) }
+                let got = try ask_quota(ch, T0)
+                store_stop(ch)
+                owner.join_ok()
+                assert got is .Ok(_)
+            }
+            assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+        }
+    }? }
+}

@@ -1,0 +1,286 @@
+namespace store
+
+/// Keeps sums inside SQLite's signed 64 bits.
+priv const MAX_AMOUNT: u64 = 1_000_000_000_000
+
+priv fn clamped(amount: u64) -> u64 {
+    std.num.min(amount, MAX_AMOUNT)
+}
+
+/// Row IDs and lease numbers above this cannot exist, and would fail to bind.
+priv fn fits_i64(n: u64) -> bool {
+    n <= std.i64.MAX.to_u64()
+}
+
+priv fn merged(usage: Vec<core.Usage>) -> Vec<core.Usage> {
+    let out: Vec<core.Usage> = []
+    for u in usage {
+        let at: Option<u64> = .None
+        for i in 0..out.len() {
+            if out[i].unit == u.unit { at = .Some(i) }
+        }
+        if at is .Some(i) {
+            out[i].amount = out[i].amount.saturating_add(u.amount)
+            out[i].exact = out[i].exact && u.exact
+        } else {
+            out.push(u)
+        }
+    }
+    out
+}
+
+priv fn db_set_limits(limits: Vec<core.Limit>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"DELETE FROM limits")?
+        for i in 0..limits.len() {
+            let l = limits[i]
+            let (kind, day, at): (str, i64, i64) = match l.reset {
+                .MonthStart => ("month_start", 1, 0),
+                .MonthDay { day } => ("month_day", day.to_i64(), 0),
+                .Once { at_ms } => ("once", 1, at_ms),
+            }
+            let provider = l.provider.name()
+            let unit = unit_name(l.unit)
+            let cap = clamped(l.cap)
+            let price = clamped(l.nano_usd_per_unit)
+            let _ = tx.exec(sql"INSERT INTO limits(provider, unit, cap, reset_kind, reset_day, expires_at_ms, nano_usd_per_unit, position) VALUES($provider, $unit, $cap, $kind, $day, $at, $price, $i)")?
+        }
+    })?
+}
+
+@derive(sql.Row)
+priv struct LimitRow {
+    provider: str,
+    unit: str,
+    cap: u64,
+    reset_kind: str,
+    reset_day: u8,
+    expires_at_ms: i64,
+    nano_usd_per_unit: u64,
+}
+
+priv fn LimitRow.limit(row: LimitRow) -> Option<core.Limit> {
+    let .Some(provider) = core.ProviderId.parse(row.provider) else { return .None }
+    let .Some(unit) = parse_unit(row.unit) else { return .None }
+    let reset: core.Reset = match row.reset_kind {
+        "month_start" => .MonthStart,
+        "month_day" => .MonthDay { day: row.reset_day },
+        _ => .Once { at_ms: row.expires_at_ms },
+    }
+    .Some(core.Limit { provider, unit, cap: row.cap, reset, nano_usd_per_unit: row.nano_usd_per_unit })
+}
+
+priv fn load_limits(tx: sql.Tx) -> Vec<core.Limit> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<core.Limit> = []
+    for row in tx.query_as<LimitRow>(sql"SELECT provider, unit, cap, reset_kind, reset_day, expires_at_ms, nano_usd_per_unit FROM limits ORDER BY position")? {
+        if row.limit() is .Some(l) { out.push(l) }
+    }
+    out
+}
+
+@derive(Copy, sql.Row)
+priv struct ReadingRow {
+    remaining: u64,
+    resets_at_ms: Option<i64>,
+    read_at_ms: i64,
+}
+
+priv fn view_of(tx: sql.Tx, l: core.Limit, now_ms: i64) -> core.QuotaView needs { sql.Db } fails { sql.Error } {
+    let p = l.provider.name()
+    let unit = unit_name(l.unit)
+    let start = l.reset.period_start_ms(now_ms)
+    let used = tx.scalar<u64>(sql"SELECT COALESCE(SUM(CASE WHEN a.status = 'reserved' THEN u.estimated ELSE u.charged END), 0) FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND u.unit = $unit AND a.created_at_ms >= $start")?
+    let available = l.cap.saturating_sub(used)
+    if l.reset is .Once { at_ms } {
+        if at_ms > 0 && at_ms <= now_ms { available = 0 }
+    }
+    let out = core.QuotaView { provider: l.provider, unit: l.unit, cap: l.cap, used, available }
+    let reading = tx.query_opt<ReadingRow>(sql"SELECT remaining, resets_at_ms, read_at_ms FROM official_readings WHERE provider = $p AND unit = $unit")?
+    if reading is .Some(r) {
+        if r.read_at_ms >= start && (r.resets_at_ms ?? std.i64.MAX) > now_ms {
+            let read_at = r.read_at_ms
+            let after = tx.scalar<u64>(sql"SELECT COALESCE(SUM(CASE WHEN a.status = 'reserved' THEN u.estimated ELSE u.charged END), 0) FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND u.unit = $unit AND (a.status = 'reserved' OR a.closed_at_ms >= $read_at)")?
+            out.available = std.num.min(available, r.remaining.saturating_sub(after))
+            out.official_remaining = .Some(r.remaining)
+            out.official_read_at_ms = .Some(read_at)
+        }
+    }
+    out
+}
+
+priv fn counts_estimates(tx: sql.Tx, l: core.Limit, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let p = l.provider.name()
+    let unit = unit_name(l.unit)
+    let start = l.reset.period_start_ms(now_ms)
+    tx.scalar<bool>(sql"SELECT EXISTS(SELECT 1 FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND u.unit = $unit AND a.created_at_ms >= $start AND (a.status = 'reserved' OR u.exact = 0) AND (CASE WHEN a.status = 'reserved' THEN u.estimated ELSE u.charged END) > 0)")?
+}
+
+priv fn db_reserve(r: core.Reservation, now_ms: i64) -> Result<u64, core.StoreError> needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let estimate = merged(r.estimate)
+        let known = false
+        for l in load_limits(tx)? {
+            if l.provider == r.provider {
+                known = true
+                if !estimate.is_empty() && !estimate.any({ u => u.unit == l.unit }) {
+                    return .Err(.NoLimit { provider: r.provider })
+                }
+                let wanted: u64 = 0
+                for u in estimate {
+                    if u.unit == l.unit { wanted = u.amount }
+                }
+                if view_of(tx, l, now_ms)?.available < wanted {
+                    return .Err(.LimitReached { provider: r.provider, unit: l.unit })
+                }
+            }
+        }
+        if !known {
+            return .Err(.NoLimit { provider: r.provider })
+        }
+        let provider = r.provider.name()
+        let operation = operation_name(r.operation)
+        let job_id = r.job_id.clone()
+        let reason = r.fallback_reason.clone()
+        let id = tx.returning_one<IdRow>(sql"INSERT INTO attempts(provider, operation, job_id, fallback_reason, status, created_at_ms) VALUES($provider, $operation, $job_id, $reason, 'reserved', $now_ms) RETURNING id")?.id
+        for u in estimate {
+            let unit = unit_name(u.unit)
+            let amount = clamped(u.amount)
+            let _ = tx.exec(sql"INSERT INTO attempt_usage(attempt_id, unit, estimated) VALUES($id, $unit, $amount)")?
+        }
+        .Ok(id)
+    })?
+}
+
+@derive(Copy, sql.Row)
+priv struct IdRow { id: u64 }
+
+priv fn db_settle(attempt: u64, end: core.AttemptEnd, usage: Vec<core.Usage>, note: core.AttemptNote, now_ms: i64) -> Result<(), core.StoreError> needs { sql.Db } fails { sql.Error } {
+    if !fits_i64(attempt) { return .Err(.NotFound) }
+    let status = match end {
+        .Settled | .SettledFree => "settled",
+        .Released => "released",
+        .Unknown => "unknown",
+    }
+    let request_id = note.request_id.clone()
+    let latency = clamped(note.latency_ms)
+    let error = note.error.map { move kind => error_name(kind) }
+    let http_status = note.http_status
+    sql.tx_write({ mut tx =>
+        let closed = tx.exec(sql"UPDATE attempts SET status = $status, closed_at_ms = $now_ms, request_id = $request_id, latency_ms = $latency, error = $error, http_status = $http_status WHERE id = $attempt AND status = 'reserved'")?
+        if closed == 0 { return .Err(.NotFound) }
+        let keep_estimate = end == .Unknown || (end == .Settled && usage.is_empty())
+        if keep_estimate {
+            let _ = tx.exec(sql"UPDATE attempt_usage SET charged = estimated, exact = 0 WHERE attempt_id = $attempt")?
+        } else if end != .Released {
+            let _ = tx.exec(sql"UPDATE attempt_usage SET charged = 0 WHERE attempt_id = $attempt")?
+            for u in merged(usage) {
+                charge(tx, attempt, u)?
+            }
+        }
+        .Ok(())
+    })?
+}
+
+priv fn charge(tx: sql.Tx, attempt: u64, u: core.Usage) needs { sql.Db } fails { sql.Error } {
+    let unit = unit_name(u.unit)
+    let amount = clamped(u.amount)
+    let exact = u.exact
+    let _ = tx.exec(sql"INSERT INTO attempt_usage(attempt_id, unit, charged, exact) VALUES($attempt, $unit, $amount, $exact) ON CONFLICT(attempt_id, unit) DO UPDATE SET charged = excluded.charged, exact = excluded.exact")?
+}
+
+priv fn db_repair(now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"UPDATE attempt_usage SET charged = estimated, exact = 0 WHERE attempt_id IN (SELECT id FROM attempts WHERE status = 'reserved')")?
+        let _ = tx.exec(sql"UPDATE attempts SET status = 'unknown', closed_at_ms = $now_ms WHERE status = 'reserved'")?
+        let _ = tx.exec(sql"UPDATE jobs SET lease_until_ms = 0 WHERE status = 'running'")?
+    })?
+}
+
+priv fn db_import_opening(source: str, provider: core.ProviderId, usage: Vec<core.Usage>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let name = provider.name()
+    sql.tx_write({ mut tx =>
+        let added = tx.returning_opt<IdRow>(sql"INSERT INTO attempts(provider, status, opening_source, created_at_ms, closed_at_ms) VALUES($name, 'opening', $source, $now_ms, $now_ms) ON CONFLICT DO NOTHING RETURNING id")?
+        if added is .Some(row) {
+            for u in merged(usage) {
+                charge(tx, row.id, u)?
+            }
+        }
+    })?
+}
+
+priv fn db_record_official(p: core.ProviderId, q: core.OfficialQuota, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let provider = p.name()
+    let unit = unit_name(q.unit)
+    let remaining = clamped(q.remaining)
+    let used = q.used.map { move n => clamped(n) }
+    let resets = q.resets_at_ms
+    let _ = sql"INSERT INTO official_readings(provider, unit, remaining, used, resets_at_ms, read_at_ms) VALUES($provider, $unit, $remaining, $used, $resets, $now_ms) ON CONFLICT(provider, unit) DO UPDATE SET remaining = excluded.remaining, used = excluded.used, resets_at_ms = excluded.resets_at_ms, read_at_ms = excluded.read_at_ms".exec()?
+}
+
+priv fn quota_views(tx: sql.Tx, limits: Vec<core.Limit>, now_ms: i64) -> Vec<core.QuotaView> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<core.QuotaView> = []
+    for l in limits {
+        let view = view_of(tx, l, now_ms)?
+        view.estimated = counts_estimates(tx, l, now_ms)?
+        out.push(view)
+    }
+    out
+}
+
+priv fn db_quota(now_ms: i64) -> Vec<core.QuotaView> needs { sql.Db } fails { sql.Error } {
+    sql.tx({ mut tx =>
+        let limits = load_limits(tx)?
+        quota_views(tx, limits, now_ms)?
+    })?
+}
+
+@derive(sql.Row)
+priv struct JobUsageRow {
+    provider: str,
+    unit: str,
+    amount: u64,
+    exact: bool,
+}
+
+priv fn db_job_cost(id: str) -> core.JobCost needs { sql.Db } fails { sql.Error } {
+    sql.tx({ mut tx =>
+        let limits = load_limits(tx)?
+        let cost = core.JobCost {}
+        for row in tx.query_as<JobUsageRow>(sql"SELECT a.provider, u.unit, CASE WHEN a.status = 'reserved' THEN u.estimated ELSE u.charged END AS amount, CASE WHEN a.status = 'reserved' THEN 0 ELSE u.exact END AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.job_id = $id")? {
+            let .Some(provider) = core.ProviderId.parse(row.provider) else { continue }
+            let .Some(unit) = parse_unit(row.unit) else { continue }
+            cost.add(limits, provider, core.Usage { unit, amount: row.amount, exact: row.exact })
+        }
+        cost
+    })?
+}
+
+@derive(sql.Row)
+priv struct StateRow {
+    failures: u32,
+    off_until_ms: i64,
+    reason: Option<str>,
+}
+
+priv fn db_provider_state(p: core.ProviderId, op: core.Operation) -> core.ProviderState needs { sql.Db } fails { sql.Error } {
+    let provider = p.name()
+    let operation = operation_name(op)
+    let row = sql"SELECT failures, off_until_ms, reason FROM provider_state WHERE provider = $provider AND operation = $operation".query_opt<StateRow>()?
+    match row {
+        .None => core.ProviderState {},
+        .Some(r) => core.ProviderState {
+            failures: r.failures,
+            off_until_ms: r.off_until_ms,
+            reason: if r.reason is .Some(text) { parse_error(text) } else { .None },
+        },
+    }
+}
+
+priv fn db_set_provider_state(p: core.ProviderId, op: core.Operation, s: core.ProviderState) needs { sql.Db } fails { sql.Error } {
+    let provider = p.name()
+    let operation = operation_name(op)
+    let failures = s.failures
+    let off_until = s.off_until_ms
+    let reason = s.reason.map { move kind => error_name(kind) }
+    let _ = sql"INSERT INTO provider_state(provider, operation, failures, off_until_ms, reason) VALUES($provider, $operation, $failures, $off_until, $reason) ON CONFLICT(provider, operation) DO UPDATE SET failures = excluded.failures, off_until_ms = excluded.off_until_ms, reason = excluded.reason".exec()?
+}

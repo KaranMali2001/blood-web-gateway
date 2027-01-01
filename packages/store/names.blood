@@ -1,0 +1,94 @@
+namespace store
+
+priv fn unit_name(unit: core.Unit) -> str {
+    match unit {
+        .MicroUsd => "micro_usd",
+        .Credit => "credit",
+        .Request => "request",
+        .Token => "token",
+    }
+}
+
+priv fn parse_unit(text: str) -> Option<core.Unit> {
+    match text {
+        "micro_usd" => .Some(.MicroUsd),
+        "credit" => .Some(.Credit),
+        "request" => .Some(.Request),
+        "token" => .Some(.Token),
+        _ => .None,
+    }
+}
+
+priv fn operation_name(op: core.Operation) -> str {
+    match op {
+        .Search => "search",
+        .Fetch => "fetch",
+        .Map => "map",
+        .Crawl => "crawl",
+    }
+}
+
+priv fn parse_operation(text: str) -> Option<core.Operation> {
+    match text {
+        "search" => .Some(.Search),
+        "fetch" => .Some(.Fetch),
+        "map" => .Some(.Map),
+        "crawl" => .Some(.Crawl),
+        _ => .None,
+    }
+}
+
+priv fn status_name(status: core.JobStatus) -> str {
+    match status {
+        .Queued => "queued",
+        .Running => "running",
+        .Completed => "completed",
+        .Partial => "partial",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+priv fn parse_status(text: str) -> Option<core.JobStatus> {
+    match text {
+        "queued" => .Some(.Queued),
+        "running" => .Some(.Running),
+        "completed" => .Some(.Completed),
+        "partial" => .Some(.Partial),
+        "failed" => .Some(.Failed),
+        "cancelled" => .Some(.Cancelled),
+        _ => .None,
+    }
+}
+
+priv const ERROR_KINDS: [(core.ErrorKind, str); 11] = [
+    (.Timeout, "timeout"),
+    (.RateLimited, "rate_limited"),
+    (.QuotaExhausted, "quota_exhausted"),
+    (.AuthInvalid, "auth_invalid"),
+    (.Refused, "refused"),
+    (.BadRequest, "bad_request"),
+    (.ServerError, "server_error"),
+    (.ConnectFailed, "connect_failed"),
+    (.BadReply, "bad_reply"),
+    (.Unsupported, "unsupported"),
+    (.Other, "other"),
+]
+
+priv fn error_name(kind: core.ErrorKind) -> str {
+    for pair in ERROR_KINDS {
+        if pair.0 == kind {
+            return pair.1.clone()
+        }
+    }
+    "other"
+}
+
+priv fn parse_error(text: str) -> Option<core.ErrorKind> {
+    for pair in ERROR_KINDS {
+        if pair.1 == text {
+            return .Some(pair.0)
+        }
+    }
+    .None
+}

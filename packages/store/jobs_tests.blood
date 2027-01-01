@@ -1,0 +1,125 @@
+namespace store
+
+test "caller that left gives its job back" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let replies = std.sync.Channel.new<Result<Option<core.Job>, core.StoreError>>(1)
+            let reply = replies.sink()
+            std.sync.Channel.release(move replies)
+            must_queue(ch.send(StoreReq.JobClaim { lease_ms: 1_000, now_ms: T0, reply: move reply }))
+            let back = core.Store.job_get("j")?
+            assert back.status == .Queued
+            assert back.tries == 0
+            let .Some(job) = core.Store.job_claim(1_000, T0)? else { fail core.StoreError.NotFound }
+            assert job.tries == 1
+            assert job.lease == 2
+        } }?
+    }? }
+}
+
+test "old lease cannot write" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let .Some(old) = core.Store.job_claim(1_000, T0)? else { fail core.StoreError.NotFound }
+            let .Some(new) = core.Store.job_claim(1_000, T0 + 1_000)? else { fail core.StoreError.NotFound }
+            let lost: Result<(), core.StoreError> = .Err(core.StoreError.LeaseLost)
+            let step = core.JobStep { name: "s", output_json: "1" }
+            assert (try core.Store.job_renew("j", old.lease, 1_000, T0 + 1_001)) == lost
+            assert (try core.Store.job_save_step("j", old.lease, step, T0 + 1_001)) == lost
+            assert (try core.Store.job_finish("j", old.lease, .Completed, .None, .None, T0 + 1_001)) == lost
+            assert (try core.Store.job_renew("none", 1, 1_000, T0)) == .Err(core.StoreError.NotFound)
+            core.Store.job_finish("j", new.lease, .Partial, .Some("[1]"), .Some("two pages failed"), T0 + 1_001)?
+            let done = core.Store.job_get("j")?
+            assert done.status == .Partial
+            assert done.result_json == .Some("[1]")
+            assert done.error == .Some("two pages failed")
+            assert (try core.Store.job_renew("j", new.lease, 1_000, T0 + 1_002)) == lost
+            assert core.Store.job_steps("j")?.is_empty()
+        } }?
+    }? }
+}
+
+test "expired lease cannot write" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let .Some(job) = core.Store.job_claim(1_000, T0)? else { fail core.StoreError.NotFound }
+            core.Store.job_renew("j", job.lease, 1_000, T0 + 500)?
+            let step = core.JobStep { name: "s", output_json: "1" }
+            core.Store.job_save_step("j", job.lease, step, T0 + 1_499)?
+            assert (try core.Store.job_save_step("j", job.lease, step, T0 + 1_500)) == .Err(core.StoreError.LeaseLost)
+        } }?
+    }? }
+}
+
+test "job fails when it is lost again while closing" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let _ = core.Store.job_create("next", "crawl", "{}", .None, T0)?
+            let _ = core.Store.job_claim(10, T0)?
+            let .Some(again) = core.Store.job_claim(10, T0 + 10)? else { fail core.StoreError.NotFound }
+            assert again.id == "j"
+            assert again.tries == 2
+            let .Some(closing) = core.Store.job_claim(10, T0 + 20)? else { fail core.StoreError.NotFound }
+            assert closing.id == "j"
+            assert closing.tries == 3
+            let .Some(other) = core.Store.job_claim(10, T0 + 30)? else { fail core.StoreError.NotFound }
+            assert other.id == "next"
+            let lost = core.Store.job_get("j")?
+            assert lost.status == .Failed
+            assert lost.error == .Some("stopped twice before finishing")
+        } }?
+    }? }
+}
+
+test "same idempotency key returns the first job" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let first = core.Store.job_create("a", "crawl", "{}", .Some("k"), T0)?
+            assert core.Store.job_create("b", "crawl", "[]", .Some("k"), T0 + 1)? == first
+            assert (try core.Store.job_get("b")) == .Err(core.StoreError.NotFound)
+            assert core.Store.job_create("c", "crawl", "{}", .None, T0)?.id == "c"
+            assert core.Store.job_create("d", "crawl", "{}", .None, T0)?.id == "d"
+        } }?
+    }? }
+}
+
+test "cancel depends on the state" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("a", "crawl", "{}", .None, T0)?
+            let _ = core.Store.job_create("b", "crawl", "{}", .None, T0)?
+            let .Some(job) = core.Store.job_claim(1_000, T0)? else { fail core.StoreError.NotFound }
+            let running = core.Store.job_cancel("a", T0 + 1)?
+            assert running.status == .Running
+            assert running.cancel_requested
+            assert core.Store.job_cancel("b", T0 + 1)?.status == .Cancelled
+            core.Store.job_finish("a", job.lease, .Completed, .None, .None, T0 + 2)?
+            let done = core.Store.job_cancel("a", T0 + 3)?
+            assert done.status == .Completed
+            assert done.updated_at_ms == T0 + 3
+            assert (try core.Store.job_cancel("none", T0)) == .Err(core.StoreError.NotFound)
+            assert core.Store.job_claim(1_000, T0 + 5_000)? is .None
+        } }?
+    }? }
+}
+
+test "steps survive reopening in order" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let .Some(job) = core.Store.job_claim(1_000, T0)? else { fail core.StoreError.NotFound }
+            for (name, text) in [("one", "1"), ("two", "2"), ("one", "3")] {
+                core.Store.job_save_step("j", job.lease, core.JobStep { name: name.clone(), output_json: text.clone() }, T0)?
+            }
+        } }?
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let steps = core.Store.job_steps("j")?
+            assert steps == [core.JobStep { name: "two", output_json: "2" }, core.JobStep { name: "one", output_json: "3" }]
+            assert core.Store.job_steps("none")?.is_empty()
+        } }?
+    }? }
+}

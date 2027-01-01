@@ -1,0 +1,139 @@
+namespace store
+
+priv fn sql_kind(e: sql.Error) -> str {
+    match e {
+        .Connection => "Connection",
+        .Busy => "Busy",
+        .Timeout => "Timeout",
+        .UniqueViolation => "UniqueViolation",
+        .ForeignKeyViolation => "ForeignKeyViolation",
+        .Constraint => "Constraint",
+        .Syntax { .. } => "Syntax",
+        .NotFound => "NotFound",
+        .Decode => "Decode",
+        .Transaction => "Transaction",
+        .MigrationMismatch { version } => "MigrationMismatch $version",
+        .Usage => "Usage",
+        .Internal => "Internal",
+    }
+}
+
+/// Names the operation and the kind of error only: SQL, values and paths never leave the store.
+priv fn db_failed(op: str, e: sql.Error) -> core.StoreError {
+    core.StoreError.Failed { message: "$op: database error (${sql_kind(e)})" }
+}
+
+priv fn checked<T>(op: str, move result: Result<T, sql.Error>) -> Result<T, core.StoreError> {
+    match move result {
+        .Ok(value) => .Ok(move value),
+        .Err(e) => .Err(db_failed(op, e)),
+    }
+}
+
+/// For functions that can also refuse: a refusal changes nothing, so its transaction may commit.
+priv fn ruled<T>(op: str, move result: Result<Result<T, core.StoreError>, sql.Error>) -> Result<T, core.StoreError> {
+    match move result {
+        .Ok(inner) => move inner,
+        .Err(e) => .Err(db_failed(op, e)),
+    }
+}
+
+priv fn deliver<T: std.Portable>(move reply: std.sync.Sink<Result<T, core.StoreError>>, move result: Result<T, core.StoreError>) -> bool {
+    let sent = reply.try_send(move result)
+    let taken = sent is .Ok(_)
+    std.sync.Sink.release(move reply)
+    taken
+}
+
+/// Serves requests until the queue is closed and empty.
+pub fn store_owner(ch: std.sync.Channel<StoreReq>, opts: StoreOptions) needs { sql.Db, std.sys.Fs } {
+    defer store_stop(ch)
+    remove_orphans(opts.dir)
+    let cached: Option<u64> = .None
+    loop {
+        let got = try ch.recv()
+        match move got {
+            .Err(_) => return,
+            .Ok(req) => {
+                // sql.sqlite goes back to NORMAL when it replaces a broken connection.
+                let _ = try sql.exec_script("PRAGMA synchronous = FULL")
+                answer(move req, opts, mut cached)
+            },
+        }
+    }
+}
+
+/// The cache size, summed once: adding up every row on each write is slow.
+priv fn cached_bytes(mut cached: Option<u64>) -> u64 needs { sql.Db } fails { sql.Error } {
+    if cached is .Some(total) { return total }
+    let total = cache_bytes()?
+    cached = .Some(total)
+    total
+}
+
+priv fn serve_cache_get(opts: StoreOptions, mut cached: Option<u64>, key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<core.CacheEntry> needs { sql.Db, std.sys.Fs } fails { core.StoreError } {
+    try {
+        let total = cached_bytes(mut cached)?
+        defer { cached = .Some(total) }
+        db_cache_get(opts.dir, mut total, key, max_age_s, now_ms)?
+    } catch { e => fail db_failed("cache_get", e) }
+}
+
+priv fn serve_cache_put(opts: StoreOptions, mut cached: Option<u64>, e: core.CacheEntry) needs { sql.Db, std.sys.Fs } fails { core.StoreError } {
+    try {
+        let total = cached_bytes(mut cached)?
+        defer { cached = .Some(total) }
+        db_cache_put(opts, mut total, e)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail core.StoreError.Failed { message: "cache_put: file error (${io_kind(kind)})" },
+        cause => fail db_failed("cache_put", cause),
+    }
+}
+
+priv fn serve_cache_clear(opts: StoreOptions, mut cached: Option<u64>, filter: core.CacheFilter) -> u64 needs { sql.Db, std.sys.Fs } fails { core.StoreError } {
+    try {
+        let total = cached_bytes(mut cached)?
+        defer { cached = .Some(total) }
+        db_cache_clear(opts.dir, mut total, filter)?
+    } catch { e => fail db_failed("cache_clear", e) }
+}
+
+priv fn answer(move req: StoreReq, opts: StoreOptions, mut cached: Option<u64>) needs { sql.Db, std.sys.Fs } {
+    match move req {
+        .SetLimits { limits, reply } => { let _ = deliver(move reply, checked("set_limits", try db_set_limits(limits))) },
+        .ImportOpening { source, provider, usage, now_ms, reply } => { let _ = deliver(move reply, checked("import_opening", try db_import_opening(source, provider, usage, now_ms))) },
+        .RepairOnStart { now_ms, reply } => { let _ = deliver(move reply, checked("repair_on_start", try db_repair(now_ms))) },
+        .Reserve { r, now_ms, reply } => {
+            let result = ruled("reserve", try db_reserve(r, now_ms))
+            let made: Option<u64> = if result is .Ok(id) { .Some(id) } else { .None }
+            if !deliver(move reply, move result) && made is .Some(id) {
+                let _ = try db_settle(id, .Released, [], core.AttemptNote {}, now_ms)
+            }
+        },
+        .Settle { attempt, end, usage, note, now_ms, reply } => { let _ = deliver(move reply, ruled("settle", try db_settle(attempt, end, usage, note, now_ms))) },
+        .RecordOfficial { p, q, now_ms, reply } => { let _ = deliver(move reply, checked("record_official", try db_record_official(p, q, now_ms))) },
+        .Quota { now_ms, reply } => { let _ = deliver(move reply, checked("quota", try db_quota(now_ms))) },
+        .ProviderState { p, op, reply } => { let _ = deliver(move reply, checked("provider_state", try db_provider_state(p, op))) },
+        .SetProviderState { p, op, s, reply } => { let _ = deliver(move reply, checked("set_provider_state", try db_set_provider_state(p, op, s))) },
+        .CacheGet { key, max_age_s, now_ms, reply } => { let _ = deliver(move reply, try serve_cache_get(opts, mut cached, key, max_age_s, now_ms)) },
+        .CachePut { e, reply } => { let _ = deliver(move reply, try serve_cache_put(opts, mut cached, e)) },
+        .CacheClear { filter, reply } => { let _ = deliver(move reply, try serve_cache_clear(opts, mut cached, filter)) },
+        .JobCreate { id, kind, input_json, idempotency_key, now_ms, reply } => { let _ = deliver(move reply, checked("job_create", try db_job_create(id, kind, input_json, idempotency_key, now_ms))) },
+        .JobClaim { lease_ms, now_ms, reply } => {
+            let result = checked("job_claim", try db_job_claim(lease_ms, now_ms))
+            let held: Option<(str, u64)> = if result is .Ok(.Some(job)) { .Some((job.id.clone(), job.lease)) } else { .None }
+            if !deliver(move reply, move result) && held is .Some((id, lease)) {
+                let _ = try db_job_unclaim(id, lease)
+            }
+        },
+        .JobRenew { id, lease, lease_ms, now_ms, reply } => { let _ = deliver(move reply, ruled("job_renew", try db_job_renew(id, lease, lease_ms, now_ms))) },
+        .JobSaveStep { id, lease, step, now_ms, reply } => { let _ = deliver(move reply, ruled("job_save_step", try db_job_save_step(id, lease, step, now_ms))) },
+        .JobSteps { id, reply } => { let _ = deliver(move reply, checked("job_steps", try db_job_steps(id))) },
+        .JobCost { id, reply } => { let _ = deliver(move reply, checked("job_cost", try db_job_cost(id))) },
+        .JobFinish { id, lease, status, result_json, error, now_ms, reply } => { let _ = deliver(move reply, ruled("job_finish", try db_job_finish(id, lease, status, result_json, error, now_ms))) },
+        .JobCancel { id, now_ms, reply } => { let _ = deliver(move reply, ruled("job_cancel", try db_job_cancel(id, now_ms))) },
+        .JobGet { id, reply } => { let _ = deliver(move reply, ruled("job_get", try db_job_get(id))) },
+        .Dashboard { q, reply } => { let _ = deliver(move reply, checked("dashboard", try db_dashboard(q, opts.max_cache_bytes))) },
+        .CacheCount { op, hit, day_ms } => { let _ = try db_cache_count(op, hit, day_ms) },
+    }
+}

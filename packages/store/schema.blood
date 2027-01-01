@@ -1,0 +1,50 @@
+namespace store
+
+priv const INITIAL: str = r#"CREATE TABLE limits(provider TEXT NOT NULL, unit TEXT NOT NULL, cap INTEGER NOT NULL CHECK(cap >= 0),
+  reset_kind TEXT NOT NULL CHECK(reset_kind IN ('month_start','month_day','once')), reset_day INTEGER NOT NULL DEFAULT 1 CHECK(reset_day BETWEEN 1 AND 31),
+  expires_at_ms INTEGER NOT NULL DEFAULT 0 CHECK(expires_at_ms >= 0), nano_usd_per_unit INTEGER NOT NULL CHECK(nano_usd_per_unit >= 0), position INTEGER NOT NULL,
+  PRIMARY KEY(provider, unit)) STRICT, WITHOUT ROWID;
+CREATE TABLE attempts(id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, account_id TEXT NOT NULL DEFAULT 'default', operation TEXT, job_id TEXT, fallback_reason TEXT,
+  request_id TEXT, latency_ms INTEGER, error TEXT, http_status INTEGER,
+  status TEXT NOT NULL CHECK(status IN ('reserved','settled','released','unknown','opening')), opening_source TEXT, created_at_ms INTEGER NOT NULL,
+  closed_at_ms INTEGER, CHECK((status = 'reserved') = (closed_at_ms IS NULL)), CHECK((status = 'opening') = (opening_source IS NOT NULL))) STRICT;
+CREATE INDEX attempts_by_provider_time ON attempts(provider, created_at_ms);
+CREATE INDEX attempts_by_provider_closed ON attempts(provider, closed_at_ms);
+CREATE INDEX attempts_open ON attempts(id) WHERE status = 'reserved';
+CREATE UNIQUE INDEX attempts_opening ON attempts(opening_source, provider) WHERE opening_source IS NOT NULL;
+CREATE TABLE attempt_usage(attempt_id INTEGER NOT NULL REFERENCES attempts(id) ON DELETE CASCADE, unit TEXT NOT NULL,
+  estimated INTEGER NOT NULL DEFAULT 0 CHECK(estimated >= 0), charged INTEGER NOT NULL DEFAULT 0 CHECK(charged >= 0),
+  exact INTEGER NOT NULL DEFAULT 0 CHECK(exact IN (0,1)), PRIMARY KEY(attempt_id, unit)) STRICT, WITHOUT ROWID;
+CREATE TABLE cache(key TEXT PRIMARY KEY, operation TEXT NOT NULL, provider TEXT NOT NULL, also TEXT NOT NULL, url TEXT NOT NULL, domain TEXT NOT NULL, query TEXT NOT NULL, body TEXT,
+  body_file TEXT, body_sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0), stored_at_ms INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL,
+  CHECK((body IS NULL) <> (body_file IS NULL))) STRICT, WITHOUT ROWID;
+CREATE INDEX cache_by_age ON cache(stored_at_ms, size_bytes);
+CREATE INDEX cache_by_expiry ON cache(expires_at_ms);
+CREATE TABLE jobs(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('queued','running','completed','partial','failed','cancelled')), input_json TEXT NOT NULL, result_json TEXT, error TEXT,
+  idempotency_key TEXT, lease INTEGER NOT NULL DEFAULT 0, lease_until_ms INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
+  cancel_requested INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL) STRICT;
+CREATE UNIQUE INDEX jobs_by_idempotency ON jobs(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX jobs_open ON jobs(seq) WHERE status IN ('queued','running');
+CREATE TABLE job_steps(job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, name TEXT NOT NULL, position INTEGER NOT NULL, output_json TEXT NOT NULL,
+  saved_at_ms INTEGER NOT NULL, PRIMARY KEY(job_id, name)) STRICT;
+CREATE TABLE official_readings(provider TEXT NOT NULL, unit TEXT NOT NULL, remaining INTEGER NOT NULL CHECK(remaining >= 0), used INTEGER, resets_at_ms INTEGER,
+  read_at_ms INTEGER NOT NULL, PRIMARY KEY(provider, unit)) STRICT, WITHOUT ROWID;
+CREATE TABLE provider_state(provider TEXT NOT NULL, operation TEXT NOT NULL, failures INTEGER NOT NULL CHECK(failures >= 0), off_until_ms INTEGER NOT NULL,
+  reason TEXT, PRIMARY KEY(provider, operation)) STRICT, WITHOUT ROWID"#
+
+priv const CACHE_LOOKUPS: str = r#"CREATE TABLE cache_lookups(day_ms INTEGER NOT NULL, operation TEXT NOT NULL, hits INTEGER NOT NULL CHECK(hits >= 0),
+  misses INTEGER NOT NULL CHECK(misses >= 0), PRIMARY KEY(day_ms, operation)) STRICT, WITHOUT ROWID"#
+
+/// Full sync, then migrations. Run once, before the owner starts.
+pub fn prepare_db() needs { sql.Db, sql.sqlite.Sqlite } fails { core.StoreError } {
+    try {
+        sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+        let _ = sql.migrate([
+            sql.Migration { version: 1, name: "initial", up: INITIAL },
+            sql.Migration { version: 2, name: "cache_lookups", up: CACHE_LOOKUPS },
+        ])?
+    } catch {
+        e => fail db_failed("prepare_db", e),
+    }
+}

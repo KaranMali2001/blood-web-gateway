@@ -1,0 +1,71 @@
+namespace store
+
+pub struct UsageLoad { pub loaded: u64, pub skipped_lines: Vec<u64> }
+
+@derive(std.Json)
+priv struct UsageLine {
+    time: str,
+    provider: str,
+    unit: str,
+    amount: f64,
+}
+
+@derive(Copy)
+priv struct OpeningUsage {
+    provider: core.ProviderId,
+    usage: core.Usage,
+    at_ms: i64,
+}
+
+/// Same rounding as `provider_kit.micro_usd`.
+priv fn micro_usd(usd: f64) -> u64 {
+    if !(usd > 0.0) || usd > 1_000_000.0 {
+        return 0
+    }
+    let scaled = usd * 1_000_000.0
+    let whole = (scaled + 0.000001).to_u64()
+    if scaled - whole.to_f64() > 0.000001 { whole + 1 } else { whole }
+}
+
+priv fn parse_usage(text: str) -> Option<OpeningUsage> {
+    let .Ok(line) = try std.json.decode<UsageLine>(text) else { return .None }
+    let .Some(provider) = core.ProviderId.parse(line.provider) else { return .None }
+    let .Ok(at) = try std.time.parse_rfc3339(line.time) else { return .None }
+    if !(line.amount >= 0.0) || line.amount > 1_000_000_000_000.0 { return .None }
+    let (unit, amount): (core.Unit, u64) = match line.unit {
+        "usd" => (.MicroUsd, micro_usd(line.amount)),
+        "credit" | "credits" => (.Credit, line.amount.to_u64()),
+        "request" => (.Request, line.amount.to_u64()),
+        "token" => (.Token, line.amount.to_u64()),
+        _ => return .None,
+    }
+    let readable = if unit == .MicroUsd { line.amount <= 1_000_000.0 } else { amount.to_f64() == line.amount }
+    if !readable { return .None }
+    .Some(OpeningUsage { provider, usage: core.Usage { unit, amount, exact: true }, at_ms: at.ns / 1_000_000 })
+}
+
+/// Loads evals/usage.jsonl through import_opening. Safe to run at every start.
+pub fn load_usage_file(path: str) -> UsageLoad needs { core.Store, std.sys.Fs } fails { core.StoreError } {
+    let out = UsageLoad { loaded: 0, skipped_lines: [] }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return out }
+            fail core.StoreError.Failed { message: "load_usage_file: file error (${io_kind(kind)})" }
+        },
+        std.Malformed { .. } => fail core.StoreError.Failed { message: "load_usage_file: the file is not UTF-8 text" },
+    }
+    let number: u64 = 0
+    for line in text.lines() {
+        number += 1
+        if !line.trim().is_empty() {
+            match parse_usage(line) {
+                .Some(o) => {
+                    core.Store.import_opening("usage.jsonl#$number", o.provider, [o.usage], o.at_ms)?
+                    out.loaded += 1
+                },
+                .None => out.skipped_lines.push(number),
+            }
+        }
+    }
+    out
+}

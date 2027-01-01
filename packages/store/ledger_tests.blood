@@ -1,0 +1,296 @@
+namespace store
+
+test "eight workers racing for the last credit get one" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 1, .MonthStart)])?
+            let (a, b, c, d, e, f, g, h) = all {
+                hold(.Exa, 1, T0), hold(.Exa, 1, T0), hold(.Exa, 1, T0), hold(.Exa, 1, T0),
+                hold(.Exa, 1, T0), hold(.Exa, 1, T0), hold(.Exa, 1, T0), hold(.Exa, 1, T0),
+            }
+            let granted: u64 = 0
+            let refused: u64 = 0
+            for r in [a, b, c, d, e, f, g, h] {
+                if r is .Ok(_) { granted += 1 }
+                if r == .Err(core.StoreError.LimitReached { provider: .Exa, unit: .Request }) { refused += 1 }
+            }
+            assert granted == 1
+            assert refused == 7
+        } }?
+    }? }
+}
+
+priv fn take_125() -> u64 needs { core.Store } {
+    let granted: u64 = 0
+    for _ in 0..125 {
+        if hold(.Exa, 1, T0) is .Ok(_) { granted += 1 }
+    }
+    granted
+}
+
+test "eight workers never pass the cap" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 600, .MonthStart)])?
+            let (a, b, c, d, e, f, g, h) = all {
+                take_125(), take_125(), take_125(), take_125(), take_125(), take_125(), take_125(), take_125(),
+            }
+            assert a + b + c + d + e + f + g + h == 600
+            assert first_view(T0)?.used == 600
+        } }?
+        assert look<u64>(dir, sql"SELECT COUNT(*) FROM attempts")? == 600
+    }? }
+}
+
+test "settle keeps the request id, latency, error and status" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
+            let id = hold(.Exa, 1, T0)?
+            let note = core.AttemptNote { request_id: .Some("req-7"), latency_ms: 812, error: .Some(.RateLimited), http_status: .Some(429u16) }
+            core.Store.settle(id, .SettledFree, [], note, T0 + 5)?
+            let bare = hold(.Exa, 1, T0)?
+            core.Store.settle(bare, .Settled, [], core.AttemptNote {}, T0 + 5)?
+        } }?
+        let saved = look<str>(dir, sql"SELECT request_id || ' ' || latency_ms || ' ' || error || ' ' || http_status || ' ' || operation FROM attempts WHERE id = 1")?
+        assert saved == "req-7 812 rate_limited 429 search"
+        assert look<bool>(dir, sql"SELECT request_id IS NULL AND error IS NULL AND http_status IS NULL FROM attempts WHERE id = 2")?
+    }? }
+}
+
+test "reserve keeps the fallback reason" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
+            let _ = core.Store.reserve(core.Reservation {
+                provider: .Exa, operation: .Fetch, estimate: requests(1), job_id: .Some("j9"), fallback_reason: .Some("octen: timeout"),
+            }, T0)?
+        } }?
+        assert look<str>(dir, sql"SELECT operation || ' ' || job_id || ' ' || fallback_reason FROM attempts")? == "fetch j9 octen: timeout"
+    }? }
+}
+
+test "settle charges by end" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 1_000, .MonthStart)])?
+            for end in [core.AttemptEnd.Settled, .Settled, .SettledFree, .SettledFree, .Released, .Unknown] {
+                let _ = hold(.Exa, 10, T0)?
+                let _ = end
+            }
+            core.Store.settle(1, .Settled, requests(3), core.AttemptNote {}, T0)?
+            core.Store.settle(2, .Settled, [], core.AttemptNote {}, T0)?
+            core.Store.settle(3, .SettledFree, [], core.AttemptNote {}, T0)?
+            core.Store.settle(4, .SettledFree, requests(2), core.AttemptNote {}, T0)?
+            core.Store.settle(5, .Released, requests(3), core.AttemptNote {}, T0)?
+            core.Store.settle(6, .Unknown, requests(3), core.AttemptNote {}, T0)?
+            assert (try core.Store.settle(1, .Settled, requests(3), core.AttemptNote {}, T0)) == .Err(core.StoreError.NotFound)
+            assert (try core.Store.settle(99, .Settled, [], core.AttemptNote {}, T0)) == .Err(core.StoreError.NotFound)
+        } }?
+        let rows = look<str>(dir, sql"SELECT group_concat(line, ';') FROM (SELECT a.status || ' ' || u.charged || ' ' || u.exact AS line FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id ORDER BY a.id)")?
+        assert rows == "settled 3 1;settled 10 0;settled 0 0;settled 2 1;released 0 0;unknown 10 0"
+    }? }
+}
+
+test "units are added up and a new unit is charged" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
+            let twice: Vec<core.Usage> = [core.Usage { unit: .Request, amount: 4, exact: true }, core.Usage { unit: .Request, amount: 3, exact: false }]
+            let id = core.Store.reserve(core.Reservation { provider: .Exa, operation: .Search, estimate: twice }, T0)?
+            assert first_view(T0)?.available == 3
+            core.Store.settle(id, .Settled, [core.Usage { unit: .Token, amount: 50, exact: true }], core.AttemptNote {}, T0)?
+            assert first_view(T0)?.available == 10
+        } }?
+        assert look<u64>(dir, sql"SELECT charged FROM attempt_usage WHERE unit = 'token'")? == 50
+    }? }
+}
+
+test "cost above the estimate is kept" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
+            let id = hold(.Exa, 1, T0)?
+            core.Store.settle(id, .Settled, requests(25), core.AttemptNote {}, T0)?
+            let view = first_view(T0)?
+            assert view.used == 25
+            assert view.available == 0
+            assert hold(.Exa, 1, T0) == .Err(core.StoreError.LimitReached { provider: .Exa, unit: .Request })
+        } }?
+    }? }
+}
+
+test "huge amounts do not trap" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let most = std.u64.MAX
+            core.Store.set_limits([limit_of(.Exa, most, .MonthStart), limit_of(.Jina, 5, .Once { at_ms: 0 })])?
+            assert hold(.Exa, most, T0) == .Err(core.StoreError.LimitReached { provider: .Exa, unit: .Request })
+            let id = hold(.Exa, 1, T0)?
+            core.Store.settle(id, .Settled, [requests(most)[0], requests(most)[0]], core.AttemptNote { latency_ms: most }, T0)?
+            assert first_view(T0)?.available == 0
+            core.Store.record_official(.Jina, core.OfficialQuota { unit: .Request, remaining: most, used: .Some(most) }, T0)?
+            assert core.Store.quota(T0)?[1].available == 5
+            core.Store.import_opening("huge", .Jina, requests(most), T0)?
+            assert core.Store.quota(T0)?[1].available == 0
+            assert (try core.Store.settle(most, .Settled, [], core.AttemptNote {}, T0)) == .Err(core.StoreError.NotFound)
+            assert core.Store.cache_get("none", .Some(most), T0)? is .None
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let _ = core.Store.job_claim(std.i64.MAX, T0)?
+            assert (try core.Store.job_renew("j", most, std.i64.MAX, T0)) == .Err(core.StoreError.LeaseLost)
+        } }?
+    }? }
+}
+
+test "repair charges open rows and ends leases" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
+            let _ = hold(.Exa, 4, T0)?
+            let _ = core.Store.job_create("j", "crawl", "{}", .None, T0)?
+            let _ = core.Store.job_claim(60_000, T0)?
+            core.Store.repair_on_start(T0 + 1)?
+            assert first_view(T0 + 1)?.available == 6
+            assert core.Store.job_claim(60_000, T0 + 1)? is .Some(_)
+        } }?
+        assert look<str>(dir, sql"SELECT a.status || ' ' || u.charged || ' ' || (a.closed_at_ms - a.created_at_ms) FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id")? == "unknown 4 1"
+    }? }
+}
+
+test "official reading from before the period is ignored" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 10, .MonthStart)])?
+            core.Store.record_official(.Exa, core.OfficialQuota { unit: .Request, remaining: 0 }, T0 + 1)?
+            let now = first_view(T0 + 2)?
+            assert now.available == 0
+            assert now.official_read_at_ms == .Some(T0 + 1)
+            let next = first_view(T0 + 31 * DAY)?
+            assert next.available == 10
+            assert next.official_remaining == .None
+        } }?
+    }? }
+}
+
+test "official reading past its reset date is ignored" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Firecrawl, 10, .Once { at_ms: 0 })])?
+            core.Store.record_official(.Firecrawl, core.OfficialQuota { unit: .Request, remaining: 2, resets_at_ms: .Some(T0 + 20) }, T0)?
+            assert first_view(T0 + 19)?.available == 2
+            assert first_view(T0 + 20)?.available == 10
+        } }?
+    }? }
+}
+
+test "calls running during a reading are subtracted" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Jina, 100, .Once { at_ms: 0 })])?
+            let before = hold(.Jina, 9, T0)?
+            core.Store.settle(before, .Settled, [], core.AttemptNote {}, T0 + 1)?
+            let running = hold(.Jina, 3, T0 + 2)?
+            core.Store.record_official(.Jina, core.OfficialQuota { unit: .Request, remaining: 20 }, T0 + 5)?
+            assert first_view(T0 + 6)?.available == 17
+            core.Store.settle(running, .Settled, requests(1), core.AttemptNote {}, T0 + 7)?
+            assert first_view(T0 + 8)?.available == 19
+        } }?
+    }? }
+}
+
+test "month day limits reset on the right day" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.SerpApi, 10, .MonthDay { day: 31 })])?
+            let feb_28 = T0 + 58 * DAY
+            let _ = hold(.SerpApi, 4, feb_28 - 1)?
+            assert first_view(feb_28 - 1)?.available == 6
+            assert first_view(feb_28)?.available == 10
+            let _ = hold(.SerpApi, 3, feb_28)?
+            assert first_view(feb_28 + 30 * DAY)?.available == 7
+            assert first_view(feb_28 + 31 * DAY)?.available == 10
+        } }?
+    }? }
+}
+
+test "expired one-time credit has nothing left" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Octen, 10, .Once { at_ms: T0 + DAY })])?
+            assert first_view(T0 + DAY - 1)?.available == 10
+            assert first_view(T0 + DAY)?.available == 0
+            assert hold(.Octen, 1, T0 + DAY) is .Err(.LimitReached { .. })
+        } }?
+    }? }
+}
+
+test "quota says estimated until every amount is exact" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 100, .MonthStart)])?
+            assert !first_view(T0)?.estimated
+            let id = hold(.Exa, 2, T0)?
+            assert first_view(T0)?.estimated
+            core.Store.settle(id, .Settled, requests(2), core.AttemptNote {}, T0)?
+            assert !first_view(T0)?.estimated
+            let lost = hold(.Exa, 2, T0)?
+            core.Store.settle(lost, .Released, [], core.AttemptNote {}, T0)?
+            assert !first_view(T0)?.estimated
+            let guess = hold(.Exa, 2, T0)?
+            core.Store.settle(guess, .Unknown, [], core.AttemptNote {}, T0)?
+            assert first_view(T0)?.estimated
+        } }?
+    }? }
+}
+
+test "limits keep their order, and a repeated one changes nothing" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.You, 3, .MonthStart), limit_of(.Exa, 2, .MonthStart)])?
+            assert (try core.Store.set_limits([limit_of(.Exa, 9, .MonthStart), limit_of(.Exa, 8, .MonthStart)])) is .Err(.Failed { .. })
+            let views = core.Store.quota(T0)?
+            assert views.len() == 2
+            assert views[0].provider == .You
+            assert views[1].cap == 2
+            core.Store.set_limits([limit_of(.You, 3, .MonthStart)])?
+            assert hold(.Exa, 1, T0) == .Err(core.StoreError.NoLimit { provider: .Exa })
+        } }?
+    }? }
+}
+
+test "provider state survives reopening" {
+    provide { Machine } { with_folder() { dir =>
+        let off = core.ProviderState { failures: 3, off_until_ms: std.i64.MAX, reason: .Some(.AuthInvalid) }
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_provider_state(.Brave, .Search, core.ProviderState { failures: 1 })?
+            core.Store.set_provider_state(.Brave, .Search, off)?
+        } }?
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            assert core.Store.provider_state(.Brave, .Search)? == off
+            assert core.Store.provider_state(.Brave, .Fetch)? == core.ProviderState {}
+        } }?
+    }? }
+}
+
+test "caller that left gives its reservation back" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 1, .MonthStart)])?
+            let replies = std.sync.Channel.new<Result<u64, core.StoreError>>(1)
+            let reply = replies.sink()
+            std.sync.Channel.release(move replies)
+            let r = core.Reservation { provider: .Exa, operation: .Search, estimate: requests(1) }
+            must_queue(ch.send(StoreReq.Reserve { r: move r, now_ms: T0, reply: move reply }))
+            assert first_view(T0)?.available == 1
+        } }?
+        assert look<str>(dir, sql"SELECT status FROM attempts")? == "released"
+    }? }
+}
+
+priv fn must_queue(move sent: Result<(), std.sync.SendError<StoreReq>>) {
+    match move sent {
+        .Ok(_) => {},
+        .Err(.Closed { item }) => StoreReq.refuse(move item),
+        .Err(.Full { item }) => StoreReq.refuse(move item),
+    }
+}

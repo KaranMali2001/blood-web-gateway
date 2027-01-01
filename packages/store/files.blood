@@ -1,0 +1,123 @@
+namespace store
+
+priv fn io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied | .NotPermitted => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a folder",
+        .IsDir => "is a folder",
+        .Invalid => "invalid",
+        .Other { code } => "code $code",
+        .NotEmpty => "not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "ended early",
+        .WouldBlock => "busy",
+    }
+}
+
+priv fn setup_failed(path: str, e: std.sys.IoError) -> core.StoreError {
+    core.StoreError.Failed { message: "$path: file error (${io_kind(e.kind)})" }
+}
+
+priv fn check_private(path: str, want: std.sys.FileKind, fix: str) needs { std.sys.Fs } fails { core.StoreError } {
+    let st = std.sys.Fs.lstat(path) catch { e => fail setup_failed(path, e) }
+    if st.kind != want {
+        let what = if want == .Dir { "a real folder" } else { "a regular file" }
+        fail core.StoreError.Failed { message: "$path must be $what, not a link or anything else" }
+    }
+    if st.mode & 0o077u16 != 0u16 {
+        fail core.StoreError.Failed { message: "$path is open to other users; run: $fix '$path'" }
+    }
+}
+
+priv fn private_dir(path: str) needs { std.sys.Fs } fails { core.StoreError } {
+    match try std.sys.Fs.create_dir_mode(path, 0o700u32) {
+        .Ok(_) => {},
+        .Err(e) => if e.kind != .Exists { fail setup_failed(path, e) },
+    }
+    check_private(path, .Dir, "chmod 700")?
+}
+
+priv fn create_empty(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)?
+    std.sys.Fs.close(move fd)?
+}
+
+/// Creates and checks the folders and the empty database file. Returns the database path.
+pub fn prepare_dir(dir: str) -> str needs { std.sys.Fs } fails { core.StoreError } {
+    if !dir.starts_with("/") {
+        fail core.StoreError.Failed { message: "store folder must be a full path" }
+    }
+    let root = std.path.normalize(dir)
+    let parent = std.path.parent(root) ?? "/"
+    std.sys.Fs.make_dir_all(parent) catch { e => fail setup_failed(parent, e) }
+    private_dir(root)?
+    private_dir(pages_dir(root))?
+    let path = std.path.join(root, "gateway.sqlite")
+    match try create_empty(path) {
+        .Ok(_) => {},
+        .Err(e) => if e.kind != .Exists { fail setup_failed(path, e) },
+    }
+    check_private(path, .File, "chmod 600")?
+    path
+}
+
+priv fn pages_dir(dir: str) -> str {
+    std.path.join(dir, "pages")
+}
+
+priv fn page_path(dir: str, name: str) -> str {
+    std.path.join(pages_dir(dir), name)
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+priv fn page_name(key: str, body_sha256: str) -> str {
+    "${sha256_hex(key)}-${body_sha256[0..16]}.json"
+}
+
+priv fn write_page(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = page_path(dir, name)
+    let tmp = "$path.tmp"
+    remove_quiet(tmp)
+    errdefer remove_quiet(tmp)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 0o600u32)?
+    let wrote = try {
+        std.sys.Fs.write_all(fd, body)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    std.sys.Fs.close(move fd)?
+    wrote?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// `.None` when the file is missing, cut or changed.
+priv fn read_page(dir: str, name: str, max_bytes: u64, body_sha256: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(page_path(dir, name), max_bytes) else { return .None }
+    let .Ok(text) = try bytes.to_str() else { return .None }
+    if sha256_hex(text) == body_sha256 { .Some(text) } else { .None }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Deletes half-written pages and pages no row names. Anything else in the folder stays.
+priv fn remove_orphans(dir: str) needs { sql.Db, std.sys.Fs } {
+    let named: std.Set<str> = std.Set.new()
+    let .Ok(names) = try sql.column<str>(sql"SELECT body_file FROM cache WHERE body_file IS NOT NULL") else { return }
+    for name in names {
+        let _ = named.insert(name.clone())
+    }
+    let .Ok(entries) = try std.sys.Fs.list(pages_dir(dir)) else { return }
+    for entry in entries {
+        let stale = entry.name.ends_with(".tmp") || (entry.name.ends_with(".json") && !named.contains(entry.name))
+        if entry.kind == .File && stale {
+            remove_quiet(page_path(dir, entry.name))
+        }
+    }
+}

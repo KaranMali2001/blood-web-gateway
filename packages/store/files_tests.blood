@@ -1,0 +1,62 @@
+namespace store
+
+test "store files are private" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits([limit_of(.Exa, 1, .MonthStart)])?
+            assert mode_of(dir)? == 0o700u16
+            assert mode_of("$dir/pages")? == 0o700u16
+            for name in ["gateway.sqlite", "gateway.sqlite-wal", "gateway.sqlite-shm"] {
+                assert mode_of("$dir/$name")? == 0o600u16
+            }
+        } }?
+        assert prepare_dir(dir)? == "$dir/gateway.sqlite"
+    }? }
+}
+
+priv fn refusal_of(dir: str) -> str needs { std.sys.Fs } {
+    match try prepare_dir(dir) {
+        .Ok(path) => "accepted $path",
+        .Err(.Failed { message }) => message,
+        .Err(other) => "$other",
+    }
+}
+
+test "open folder is refused" {
+    provide { Machine } { with_folder() { dir =>
+        std.sys.Fs.create_dir_mode(dir, 0o755u32)?
+        assert refusal_of(dir) == "$dir is open to other users; run: chmod 700 '$dir'"
+        assert mode_of(dir)? == 0o755u16
+    }? }
+}
+
+test "open database file is refused" {
+    provide { Machine } { with_folder() { dir =>
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        let path = "$dir/gateway.sqlite"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o644u32)?
+        std.sys.Fs.close(move fd)?
+        assert refusal_of(dir) == "$path is open to other users; run: chmod 600 '$path'"
+    }? }
+}
+
+test "link, file and short path are refused as the folder" {
+    provide { Machine } { with_folder() { dir =>
+        std.sys.Fs.create_dir_mode("$dir-real", 0o700u32)?
+        std.sys.Fs.symlink("$dir-real", dir)?
+        let want = "$dir must be a real folder, not a link or anything else"
+        assert refusal_of(dir) == want
+        assert refusal_of("$dir/") == want
+        std.sys.Fs.remove(dir)?
+        std.sys.write_text(dir, "x")?
+        assert refusal_of(dir) == want
+        assert refusal_of("data") == "store folder must be a full path"
+    }? }
+}
+
+test "missing parents are created" {
+    provide { Machine } { with_folder() { dir =>
+        let deep = "$dir/a/b"
+        assert prepare_dir(deep)? == "$deep/gateway.sqlite"
+    }? }
+}
