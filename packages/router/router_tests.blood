@@ -1,0 +1,462 @@
+namespace router
+
+priv const JAN_1_2027_MS: i64 = 1_798_761_600_000
+
+/// Scripted providers that take a moment to answer, for calls that overlap.
+pub layer core.Providers.Slow: core.Providers needs { core.Providers, std.sys.Clock } {
+    fn search(p: core.ProviderId, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        std.sys.Clock.sleep(std.time.millis(200))
+        core.Providers.search(p, req)?
+    }
+    ..
+}
+
+/// Writes down how long each search may take, and whether it is patient.
+pub layer core.Providers.Timed(log: std.sync.Shared<std.sync.Mutex<Vec<(bool, u64)>>>): core.Providers needs { core.Providers } {
+    fn search(p: core.ProviderId, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        std.sync.Shared.with_mutex(log) { mut l => l.push((req.patient, req.timeout_ms)) }
+        core.Providers.search(p, req)?
+    }
+    ..
+}
+
+/// A ledger that never answers.
+pub layer core.Store.Stuck: core.Store needs { core.Store } {
+    fn reserve(_r: core.Reservation, _now_ms: i64) -> u64 fails { core.StoreError } {
+        fail core.StoreError.Timeout
+    }
+    ..
+}
+
+pub layer core.UrlGuard.NoEvil: core.UrlGuard {
+    fn input(_url: str, _allow_sensitive: bool) -> Option<str> { .None }
+    fn final_url(url: str) -> Option<str> {
+        if url.contains("evil") { .Some("private address") } else { .None }
+    }
+}
+
+priv linear struct Rig {
+    cfg: Config,
+    fake: std.sync.Shared<std.sync.Mutex<core.FakeProviders>>,
+    mem: std.sync.Shared<std.sync.Mutex<core.MemoryState>>,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    searches: std.sync.SingleFlight<str, core.Answer<Vec<core.SearchHit>>, core.GatewayError>,
+    fetches: std.sync.SingleFlight<str, core.Answer<core.FetchedPage>, core.GatewayError>,
+}
+
+priv fn rig() -> Rig {
+    let prices: Vec<Price> = []
+    for p in core.ProviderId.all() {
+        prices.push(Price { provider: p, unit: .Request, nano_usd_per_unit: 5_000_000 })
+    }
+    Rig {
+        cfg: Config { prices },
+        fake: std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {}),
+        mem: std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new()),
+        state: std.sync.Shared.new_mutex<State>(State.new()),
+        searches: std.sync.SingleFlight.new<str, core.Answer<Vec<core.SearchHit>>, core.GatewayError>(),
+        fetches: std.sync.SingleFlight.new<str, core.Answer<core.FetchedPage>, core.GatewayError>(),
+    }
+}
+
+priv fn drop_rig(move r: Rig) {
+    let Rig { cfg, fake, mem, state, searches, fetches } = move r
+    let _ = cfg
+    std.sync.Shared.release_mutex(move fake)
+    std.sync.Shared.release_mutex(move mem)
+    std.sync.Shared.release_mutex(move state)
+    std.sync.SingleFlight.release(move searches)
+    std.sync.SingleFlight.release(move fetches)
+}
+
+priv fn set_cap(cap: u64) needs { core.Store } fails { core.StoreError } {
+    let limits: Vec<core.Limit> = []
+    for p in core.ProviderId.all() {
+        limits.push(core.Limit { provider: p, unit: .Request, cap, reset: .MonthStart, nano_usd_per_unit: 5_000_000 })
+    }
+    core.Store.set_limits(limits)?
+}
+
+priv fn begin() needs { core.Store, std.sys.Clock.TestControl } fails { core.StoreError } {
+    std.sys.Clock.Test.advance(std.time.millis(JAN_1_2027_MS))
+    set_cap(1_000)?
+}
+
+/// Requests charged to this provider so far.
+priv fn charged(p: core.ProviderId) -> u64 needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    for q in core.Store.quota(std.sys.Clock.wall().ns / 1_000_000)? {
+        if q.provider == p {
+            return q.used
+        }
+    }
+    0
+}
+
+priv fn hit(p: core.ProviderId) -> std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError> {
+    .Ok(core.Reply { value: [core.fake_hit(p, "https://${p.name()}.com/1", 1)] })
+}
+
+priv fn no<T: std.Storable>(e: core.ProviderError) -> std.Result<core.Reply<T>, core.ProviderError> {
+    .Err(e.clone())
+}
+
+priv fn page(text: str, final_url: str) -> std.Result<core.Reply<core.FetchedPage>, core.ProviderError> {
+    .Ok(core.Reply { value: core.FetchedPage { text: text.clone(), url: "https://a.com", final_url: .Some(final_url.clone()) } })
+}
+
+priv fn on_search(r: Rig, p: core.ProviderId, answers: Vec<std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError>>) {
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.search.insert(p, answers.clone()) }
+}
+
+priv fn on_fetch(r: Rig, p: core.ProviderId, answers: Vec<std.Result<core.Reply<core.FetchedPage>, core.ProviderError>>) {
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.fetch.insert(p, answers.clone()) }
+}
+
+/// Every provider call so far, in order.
+priv fn calls(r: Rig) -> str {
+    std.sync.Shared.with_mutex(r.fake) { mut f => std.text.join(f.calls, ", ") }
+}
+
+priv fn ask(query: str) -> core.SearchRequest {
+    core.SearchRequest { query: query.clone() }
+}
+
+priv fn only(p: core.ProviderId) -> core.Choice {
+    core.Choice { mode: .Only, provider: .Some(p), policy: .None }
+}
+
+test "a_preferred_provider_that_works_is_the_only_one_called" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Brave, [hit(.Brave)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("q"), core.Choice { mode: .Prefer, provider: .Some(.Brave) })?
+        assert a.provider == .Brave
+        assert !a.fallback_used
+        assert calls(r) == "search brave"
+    }
+}
+
+test "a_rate_limited_provider_is_replaced_rested_and_the_reason_shown" {
+    let r = rig()
+    defer drop_rig(move r)
+    let busy = core.ProviderError { kind: .RateLimited, http_status: .Some(429), retry_after_ms: .Some(30_000), message: "slow down" }
+    on_search(r, .Exa, [.Err(busy), hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen), hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("one"), core.Choice {})?
+        assert a.provider == .Octen
+        assert a.fallback_used
+        assert a.attempts[0].error == .Some(.RateLimited)
+        assert core.Router.search(ask("two"), core.Choice {})?.skipped.len() == 1
+        assert charged(.Exa)? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        assert core.Router.search(ask("three"), core.Choice {})?.provider == .Exa
+    }
+}
+
+test "a_rejected_key_turns_the_provider_off_for_every_operation" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.AuthInvalid))])
+    on_search(r, .Octen, [hit(.Octen)])
+    on_fetch(r, .Exa, [page("text", "https://a.com")])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("q"), core.Choice {})?.provider == .Octen
+        std.sys.Clock.Test.advance(std.time.seconds(90 * 86_400))
+        assert (try core.Router.fetch(core.FetchRequest { url: "https://a.com" }, only(.Exa))) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa, search octen"
+    }
+}
+
+test "a_timeout_is_charged_and_never_sent_to_the_same_provider_again" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.ProviderError { kind: .Timeout, message: "timed out", may_have_billed: true })])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("q"), core.Choice {})?
+        assert calls(r) == "search exa, search octen"
+        assert charged(.Exa)? == 1
+        assert a.attempts[0].cost_micro_usd == 5_000
+    }
+}
+
+test "only_never_falls_back" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.ServerError))])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice { fallback: [.Octen], ..only(.Exa) })) is .Err(.Invalid { .. })
+        assert calls(r) == ""
+        assert (try core.Router.search(ask("q"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa"
+    }
+}
+
+test "a_provider_without_quota_or_without_a_limit_is_passed_over" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Octen, [hit(.Octen), hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        core.Store.set_limits([
+            core.Limit { provider: .Exa, unit: .Request, cap: 0, reset: .MonthStart, nano_usd_per_unit: 0 },
+            core.Limit { provider: .Octen, unit: .Request, cap: 1, reset: .MonthStart, nano_usd_per_unit: 0 },
+        ])?
+        assert core.Router.search(ask("one"), core.Choice {})?.provider == .Octen
+        assert (try core.Router.search(ask("two"), core.Choice {})) is .Err(.AllFailed { .. })
+        assert calls(r) == "search octen"
+    }
+}
+
+test "no_fetch_quota_leaves_search_on" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_fetch(r, .Octen, [.Err(core.ProviderError { kind: .QuotaExhausted, http_status: .Some(403), message: "payment required" })])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let wanted = core.FetchRequest { url: "https://a.com" }
+        assert (try core.Router.fetch(wanted, only(.Octen))) is .Err(.AllFailed { .. })
+        assert (try core.Router.fetch(wanted, only(.Octen))) is .Err(.AllFailed { .. })
+        assert core.Router.search(ask("q"), only(.Octen))?.provider == .Octen
+        assert calls(r) == "fetch octen, search octen"
+    }
+}
+
+test "a_provider_that_cannot_filter_by_domain_is_skipped_with_a_reason" {
+    let r = rig()
+    defer drop_rig(move r)
+    let caps = core.FakeProviders {}.caps
+    caps.search.include_domains = false
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.caps_for.insert(.Exa, caps.clone()) }
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(core.SearchRequest { include_domains: ["a.com"], ..ask("q") }, core.Choice {})?
+        assert a.provider == .Octen
+        assert a.skipped.len() == 1
+        assert a.attempts.len() == 1
+        assert calls(r) == "search octen"
+    }
+}
+
+test "a_saved_answer_is_used_only_for_the_same_request_until_it_expires" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa), hit(.Exa)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let choice = core.Choice { policy: .None }
+        assert !core.Router.search(ask("q"), choice)?.from_cache
+        let again = core.Router.search(ask("q"), choice)?
+        assert again.from_cache
+        assert again.attempts.is_empty()
+        assert !core.Router.search(core.SearchRequest { country: .Some("IN"), ..ask("q") }, choice)?.from_cache
+        assert !core.Router.search(core.SearchRequest { force_refresh: true, ..ask("q") }, choice)?.from_cache
+        assert charged(.Exa)? == 3
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert (try core.Router.search(ask("q"), choice)) is .Err(.AllFailed { .. })
+    }
+}
+
+test "a_saved_fallback_answer_is_not_used_for_only" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.Refused)), hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("q"), core.Choice { mode: .Prefer, provider: .Some(.Exa) })?.provider == .Octen
+        assert core.Router.search(ask("q"), only(.Exa))?.provider == .Exa
+    }
+}
+
+test "a_private_final_url_drops_the_page_and_stops_the_call" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_fetch(r, .Tavily, [page("secret", "http://evil.internal/token")])
+    on_fetch(r, .Exa, [page("text", "https://a.com")])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.NoEvil, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let result = try core.Router.fetch(core.FetchRequest { url: "https://a.com" }, core.Choice {})
+        assert result is .Err(.AllFailed { .. })
+        assert !"$result".contains("evil")
+        assert calls(r) == "fetch tavily"
+        assert charged(.Tavily)? == 1
+    }
+}
+
+test "a_crawl_is_charged_its_total_once_it_is_done_or_its_estimate_when_cancelled" {
+    let r = rig()
+    defer drop_rig(move r)
+    std.sync.Shared.with_mutex(r.fake) { mut f =>
+        f.batches = [
+            .Ok(core.Reply { value: core.CrawlBatch { done: false } }),
+            .Err(core.fail_with(.ServerError)),
+            .Ok(core.Reply { value: core.CrawlBatch { done: true }, usage: [core.Usage { unit: .Request, amount: 3, exact: true }] }),
+        ]
+    }
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let wanted = core.CrawlRequest { url: "https://a.com", max_pages: 10 }
+        let .Running { handle } = core.Router.crawl_start(wanted, core.Choice {})?.value else { fail core.GatewayError.Busy }
+        assert !core.Router.crawl_poll(handle, .None)?.done
+        assert (try core.Router.crawl_poll(handle, .None)) is .Err(.AllFailed { .. })
+        assert charged(.Firecrawl)? == 10
+        assert core.Router.crawl_poll(handle, .None)?.done
+        assert core.Router.crawl_poll(handle, .None)?.done
+        assert charged(.Firecrawl)? == 3
+        let _ = core.Router.crawl_start(wanted, core.Choice {})?
+        core.Router.crawl_cancel(handle)?
+        assert core.Router.crawl_poll(handle, .None)?.done
+        assert charged(.Firecrawl)? == 13
+    }
+}
+
+test "a_stopping_router_sends_and_reserves_nothing_new_but_still_cancels_a_crawl" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        begin_stop(r.state)
+        let refused = try core.Router.search(ask("q"), core.Choice {})
+        assert refused == .Err(core.GatewayError.AllFailed { attempts: [], skipped: ["exa: the gateway is stopping"] })
+        assert charged(.Exa)? == 0
+        core.Router.crawl_cancel(core.CrawlHandle { provider: .Firecrawl, provider_job_id: "fake-job" })?
+        assert calls(r) == "cancel_crawl firecrawl"
+    }
+}
+
+test "max_cost_counts_earlier_attempts_of_the_same_call" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.ServerError))])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice { max_cost_micro_usd: .Some(9_999) })) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa"
+    }
+}
+
+test "nothing_is_sent_when_the_ledger_does_not_answer" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Store.Stuck, core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice {})) is .Err(.Internal { .. })
+        assert calls(r) == ""
+    }
+}
+
+test "always_compare_merges_two_providers_and_keeps_where_each_ranked_a_page" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com/x", 1), core.fake_hit(.Exa, "https://b.com", 2)] })])
+    on_search(r, .Octen, [.Ok(core.Reply { value: [core.fake_hit(.Octen, "https://c.com", 1), core.fake_hit(.Octen, "https://a.com/x?utm_source=o#top", 2)] })])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let found = core.Router.search(ask("q"), core.Choice { policy: .AlwaysCompare })?.value
+        assert found.len() == 3
+        assert found[0].url == "https://a.com/x"
+        assert found[0].also == [core.SeenBy { provider: .Octen, rank: 2 }]
+        assert found[1].provider == .Octen
+        assert found[2].provider == .Exa
+        assert core.Store.cache_clear(.Provider { provider: .Octen })? == 1
+    }
+}
+
+test "five_dead_pages_do_not_rest_a_provider_or_cost_anything" {
+    let r = rig()
+    defer drop_rig(move r)
+    let dead = core.ProviderError { kind: .Other, http_status: .Some(200), message: "could not read the page" }
+    on_fetch(r, .Tavily, [no(dead), no(dead), no(dead), no(dead), no(dead), page("text", "https://a.com")])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for i in 1..=5 {
+            assert (try core.Router.fetch(core.FetchRequest { url: "https://a.com/$i" }, only(.Tavily))) is .Err(.AllFailed { .. })
+        }
+        assert charged(.Tavily)? == 0
+        assert core.Router.fetch(core.FetchRequest { url: "https://a.com/6" }, only(.Tavily))?.value.text == "text"
+    }
+}
+
+test "five_failures_rest_a_provider_for_a_minute_then_one_call_tests_it" {
+    let r = rig()
+    defer drop_rig(move r)
+    let down = core.fail_with(.ServerError)
+    on_search(r, .Exa, [no(down), no(down), no(down), no(down), no(down), no(down), hit(.Exa)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for i in 1..=8 {
+            assert (try core.Router.search(ask("$i"), only(.Exa))) is .Err(.AllFailed { .. })
+        }
+        assert charged(.Exa)? == 5
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert (try core.Router.search(ask("test fails"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert (try core.Router.search(ask("resting again"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert charged(.Exa)? == 6
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert core.Router.search(ask("back"), only(.Exa))?.provider == .Exa
+    }
+}
+
+test "a_connect_failure_is_retried_once_and_a_call_stops_after_three_attempts" {
+    let r = rig()
+    defer drop_rig(move r)
+    let unreachable = core.fail_with(.ConnectFailed)
+    on_search(r, .Exa, [no(unreachable), no(unreachable), hit(.Exa)])
+    on_search(r, .Octen, [no(unreachable), hit(.Octen)])
+    on_search(r, .Brave, [hit(.Brave)])
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice {})) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa, search exa, search octen"
+        assert charged(.Exa)? == 0
+    }
+}
+
+test "identical_calls_at_the_same_moment_share_one_provider_call_and_one_cost" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa)])
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Slow, core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        set_cap(1_000)?
+        scope {
+            let one = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            let two = fork { try core.Router.search(ask("q"), core.Choice {}) }
+            let first = one.join_ok()
+            let second = two.join_ok()
+            let (a, b) = (first?, second?)
+            assert a.attempts[0].cost_micro_usd + b.attempts[0].cost_micro_usd == 5_000
+        }
+        assert calls(r) == "search exa"
+    }
+}
+
+test "bright_data_gets_its_45_seconds_when_named_or_in_a_job_even_though_time_passes_first" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.search = [.BrightData]
+    on_search(r, .BrightData, [hit(.BrightData), hit(.BrightData), hit(.BrightData)])
+    let log = std.sync.Shared.new_mutex<Vec<(bool, u64)>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Timed(log), core.UrlGuard.AllowAll, core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        let _ = core.Router.search(ask("named"), only(.BrightData))?
+        let _ = core.Router.search(ask("job"), core.Choice { job_id: .Some("j") })?
+        let _ = core.Router.search(ask("automatic"), core.Choice {})?
+        assert std.sync.Shared.with_mutex(log) { mut l => l.clone() } == [(true, 45_000), (true, 45_000), (false, 15_000)]
+    }
+}

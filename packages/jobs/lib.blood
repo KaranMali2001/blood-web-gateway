@@ -1,0 +1,96 @@
+namespace jobs
+
+@derive(std.Eq, std.Show, Copy)
+pub struct Config {
+    pub job_limit_ms: u64 = 300_000,
+    pub lease_ms: i64 = 60_000,
+    pub renew_ms: u64 = 20_000,
+    /// Between looks for a new job, and between looks while waiting for one.
+    pub idle_ms: u64 = 250,
+    /// Between crawl polls that bring no new pages.
+    pub poll_ms: u64 = 2_000,
+    pub max_wait_ms: u64 = 40_000,
+}
+
+/// Jobs this process is running now: id to lease number.
+pub struct Running { pub leases: std.Map<str, u64> = std.Map.new() }
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CrawlInput {
+    pub req: core.CrawlRequest,
+    pub choice: core.Choice,
+}
+
+priv fn is_finished(status: core.JobStatus) -> bool {
+    match status {
+        .Queued | .Running => false,
+        .Completed | .Partial | .Failed | .Cancelled => true,
+    }
+}
+
+priv fn store_problem(e: core.StoreError, id: str) -> core.GatewayError {
+    match e {
+        .NotFound => .NotFound { what: "job $id" },
+        _ => .Internal { message: "the job store is not available" },
+    }
+}
+
+priv fn create_and_wait(cfg: Config, kind: str, input_json: str, idempotency_key: Option<str>, wait_ms: u64) -> core.Job
+    needs { core.Store, std.sys.Clock, std.sys.Random } fails { core.GatewayError }
+{
+    let made = try std.Uuid.v7()
+    let .Ok(uuid) = made else { fail core.GatewayError.Internal { message: "could not make a job id" } }
+    let id = "job_${uuid.text()}"
+    let key: Option<str> = .None
+    if idempotency_key is .Some(k) {
+        if !k.trim().is_empty() {
+            key = .Some(k.trim())
+        }
+    }
+    let job = match try core.Store.job_create(id, kind, input_json, key, now_ms()) {
+        .Ok(j) => j,
+        .Err(e) => fail store_problem(e, id),
+    }
+    let started = std.sys.Clock.now()
+    let limit_ms = std.num.min(wait_ms, cfg.max_wait_ms)
+    while !is_finished(job.status) {
+        let waited_ms = std.sys.Clock.now().saturating_sub(started) / 1_000_000
+        if waited_ms >= limit_ms {
+            break
+        }
+        let pause = std.num.min(std.num.max(cfg.idle_ms, 1), limit_ms - waited_ms)
+        std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
+        // The job exists and may already cost money, so a failed look must not hide its id.
+        let .Ok(seen) = try core.Store.job_get(job.id) else { break }
+        job = seen
+    }
+    job
+}
+
+pub layer core.Jobs.Live(cfg: Config): core.Jobs needs { core.Store, std.sys.Clock, std.sys.Random } {
+    fn research(req: core.ResearchRequest, idempotency_key: Option<str>, wait_ms: u64) -> core.Job fails { core.GatewayError } {
+        if req.question.trim().is_empty() {
+            fail core.GatewayError.Invalid { field: "question", message: "must not be empty" }
+        }
+        create_and_wait(cfg, "research", std.json.encode(req), idempotency_key, wait_ms)?
+    }
+    fn crawl(req: core.CrawlRequest, choice: core.Choice, idempotency_key: Option<str>, wait_ms: u64) -> core.Job fails { core.GatewayError } {
+        if req.max_pages < 1 || req.max_pages > 100 {
+            fail core.GatewayError.Invalid { field: "max_pages", message: "must be 1 to 100" }
+        }
+        let input = CrawlInput { req: req.clone(), choice: choice.clone() }
+        create_and_wait(cfg, if req.map_only { "map" } else { "crawl" }, std.json.encode(input), idempotency_key, wait_ms)?
+    }
+    fn get(id: str) -> core.Job fails { core.GatewayError } {
+        match try core.Store.job_get(id) {
+            .Ok(job) => job,
+            .Err(e) => fail store_problem(e, id),
+        }
+    }
+    fn cancel(id: str) -> core.Job fails { core.GatewayError } {
+        match try core.Store.job_cancel(id, now_ms()) {
+            .Ok(job) => job,
+            .Err(e) => fail store_problem(e, id),
+        }
+    }
+}

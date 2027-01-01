@@ -1,0 +1,82 @@
+namespace router
+
+/// One provider's usable part of an answer.
+priv struct Found {
+    provider: core.ProviderId,
+    hits: Vec<core.SearchHit>,
+    flags: Flags,
+}
+
+/// What a reply says about how well it matches the request.
+@derive(std.Eq, std.Show)
+priv struct Flags {
+    post_filtered: Vec<str> = [],
+    not_applied: Vec<str> = [],
+    dropped: u32 = 0,
+    maybe_provider_cached: bool = false,
+}
+
+priv fn is_usable(h: core.SearchHit) -> bool {
+    core.clean_url(h.url).starts_with("http") && !(h.title.trim().is_empty() && h.snippet.trim().is_empty())
+}
+
+priv fn enough_hits(num_results: u32) -> u64 {
+    std.num.clamp(num_results.to_u64(), 1, 3)
+}
+
+priv fn merge_hits(sources: Vec<Found>, num_results: u32) -> Vec<core.SearchHit> {
+    let all: Vec<core.SearchHit> = []
+    for s in sources {
+        for h in s.hits {
+            all.push(h.clone())
+        }
+    }
+    if sources.len() > 1 {
+        all.sort_by_key { h => h.rank }
+        all = join_same_page(all)
+    }
+    all.truncate(num_results.to_u64())
+    all
+}
+
+priv fn join_same_page(all: Vec<core.SearchHit>) -> Vec<core.SearchHit> {
+    let at: std.Map<str, u64> = std.Map.new()
+    let out: Vec<core.SearchHit> = []
+    for h in all {
+        let key = core.clean_url(h.url)
+        match at.lookup(key) {
+            .None => {
+                at.insert(key, out.len())
+                out.push(h.clone())
+            },
+            .Some(i) => {
+                out[i].also.push(core.SeenBy { provider: h.provider, rank: h.rank })
+                if out[i].snippet.trim().is_empty() {
+                    out[i].snippet = h.snippet.clone()
+                }
+                if out[i].published_at.is_none() {
+                    out[i].published_at = h.published_at.clone()
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn merge_flags(sources: Vec<Found>) -> Flags {
+    let out = Flags {}
+    let many = sources.len() > 1
+    for s in sources {
+        add_names(mut out.post_filtered, s.flags.post_filtered, s.provider, many)
+        add_names(mut out.not_applied, s.flags.not_applied, s.provider, many)
+        out.dropped = out.dropped.saturating_add(s.flags.dropped)
+        out.maybe_provider_cached = out.maybe_provider_cached || s.flags.maybe_provider_cached
+    }
+    out
+}
+
+priv fn add_names(mut out: Vec<str>, names: Vec<str>, p: core.ProviderId, many: bool) {
+    for n in names {
+        out.push(if many { "${p.name()}: $n" } else { n.clone() })
+    }
+}

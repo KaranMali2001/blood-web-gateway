@@ -1,0 +1,250 @@
+namespace jobs
+
+priv const NAP_MS: u64 = 250
+priv const STOPPED_TWICE: str = "stopped twice before finishing"
+
+/// Leave the job as it is: the daemon stops, another worker owns the job, or the store failed.
+@derive(std.Eq, std.Show, Copy)
+priv struct Left {}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum Limit { Time, Cost, Pages, Cancelled, StoppedTwice }
+
+/// The result's `limit_reached`. A job that stopped twice says so in its error instead.
+priv fn limit_name(limit: Option<Limit>) -> Option<str> {
+    match limit {
+        .Some(.Time) => .Some("time"),
+        .Some(.Cost) => .Some("cost"),
+        .Some(.Pages) => .Some("pages"),
+        .Some(.Cancelled) => .Some("cancelled"),
+        .Some(.StoppedTwice) | .None => .None,
+    }
+}
+
+priv struct Outcome {
+    status: core.JobStatus,
+    result: Option<str> = .None,
+    error: Option<str> = .None,
+}
+
+priv fn failed(error: str) -> Outcome {
+    Outcome { status: .Failed, error: .Some(error.clone()) }
+}
+
+priv struct Ctx {
+    cfg: Config,
+    id: str,
+    lease: u64,
+    steps: Vec<core.JobStep>,
+    started_ns: u64,
+    /// Starts at what the ledger holds for this job, so a call that was cut off counts and a saved step is not added again.
+    spent: u64,
+    spent_exact: bool,
+    /// The ledger charged something before this claim.
+    charged_before: bool,
+    max_cost: Option<u64> = .None,
+    /// The job already stopped twice: only saved work may be used.
+    closing: bool,
+    running: view std.sync.Shared<std.sync.Mutex<Running>>,
+    stop: view std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn is_set(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(stop, { s => s.load(std.sync.Ordering.SeqCst) })
+}
+
+/// Sleeps in short pieces. False when `stop` was set meanwhile.
+priv fn nap(stop: std.sync.Shared<std.sync.Atomic<bool>>, ms: u64) -> bool needs { std.sys.Clock } {
+    let left = ms
+    while left > 0 && !is_set(stop) {
+        let piece = std.num.min(left, NAP_MS)
+        std.sys.Clock.sleep(std.time.millis(piece.to_i64()))
+        left -= piece
+    }
+    !is_set(stop)
+}
+
+priv fn lease_of(running: std.sync.Shared<std.sync.Mutex<Running>>, id: str) -> Option<u64> {
+    std.sync.Shared.with_mutex(running) { mut r => r.leases.lookup(id) }
+}
+
+priv fn forget(running: std.sync.Shared<std.sync.Mutex<Running>>, id: str, lease: u64) {
+    std.sync.Shared.with_mutex(running) { mut r =>
+        if r.leases.lookup(id) == .Some(lease) {
+            let _ = r.leases.remove(id)
+        }
+    }
+}
+
+/// Runs before every router call and every wait. `paid` adds the money check.
+priv fn check(ctx: Ctx, paid: bool) -> Option<Limit> needs { core.Store, std.sys.Clock } fails { Left } {
+    if is_set(ctx.stop) || lease_of(ctx.running, ctx.id) != .Some(ctx.lease) {
+        fail Left {}
+    }
+    if cancel_wanted(ctx)? {
+        return .Some(.Cancelled)
+    }
+    if ctx.closing {
+        return .Some(.StoppedTwice)
+    }
+    if std.sys.Clock.now().saturating_sub(ctx.started_ns) >= ctx.cfg.job_limit_ms.saturating_mul(1_000_000) {
+        return .Some(.Time)
+    }
+    if paid && left_to_spend(ctx) == .Some(0) {
+        return .Some(.Cost)
+    }
+    .None
+}
+
+priv fn cancel_wanted(ctx: Ctx) -> bool needs { core.Store } fails { Left } {
+    match try core.Store.job_get(ctx.id) {
+        .Ok(job) => job.cancel_requested,
+        .Err(_) => fail Left {},
+    }
+}
+
+/// Shutdown cuts off running calls. Their errors say nothing about the provider, so they are not kept.
+priv fn leave_if_stopped(ctx: Ctx) fails { Left } {
+    if is_set(ctx.stop) {
+        fail Left {}
+    }
+}
+
+priv fn left_to_spend(ctx: Ctx) -> Option<u64> {
+    if ctx.max_cost is .Some(max) { .Some(max.saturating_sub(ctx.spent)) } else { .None }
+}
+
+priv fn choice_for(ctx: Ctx, base: core.Choice) -> core.Choice {
+    core.Choice { max_cost_micro_usd: left_to_spend(ctx), job_id: .Some(ctx.id.clone()), ..base.clone() }
+}
+
+priv fn saved<T: std.Json>(ctx: Ctx, name: str) -> Option<T> {
+    for s in ctx.steps {
+        if s.name == name {
+            return (try std.json.decode<T>(s.output_json)).ok()
+        }
+    }
+    .None
+}
+
+priv fn save(ctx: Ctx, name: str, output_json: str) needs { core.Store, std.sys.Clock } fails { Left } {
+    let step = core.JobStep { name: name.clone(), output_json: output_json.clone() }
+    let done = try core.Store.job_save_step(ctx.id, ctx.lease, step, now_ms())
+    if done is .Err(.Timeout) {
+        done = try core.Store.job_save_step(ctx.id, ctx.lease, step, now_ms())
+    }
+    if done.is_err() {
+        fail Left {}
+    }
+}
+
+@derive(std.Json)
+priv struct FailedResult {
+    kind: str,
+    cost_usd: f64,
+    cost_exact: bool,
+}
+
+/// A failed job without a result still says what it cost.
+priv fn with_cost(ctx: Ctx, kind: str, out: Outcome) -> Outcome needs { core.Store } {
+    if out.status == .Failed && out.result.is_none() {
+        if (try core.Store.job_cost(ctx.id)) is .Ok(cost) {
+            if cost.micro_usd > 0 {
+                let result = FailedResult { kind: kind.clone(), cost_usd: usd(cost.micro_usd), cost_exact: cost.exact }
+                return Outcome { result: .Some(std.json.encode(result)), ..out.clone() }
+            }
+        }
+    }
+    out.clone()
+}
+
+priv fn finish(ctx: Ctx, out: Outcome) needs { core.Store, std.sys.Clock } {
+    let done = try core.Store.job_finish(ctx.id, ctx.lease, out.status, out.result, out.error, now_ms())
+    if done is .Err(.Timeout) {
+        let _ = try core.Store.job_finish(ctx.id, ctx.lease, out.status, out.result, out.error, now_ms())
+    }
+}
+
+priv fn run_job(mut ctx: Ctx, job: core.Job) -> Outcome
+    needs { core.Router, core.Store, core.UrlGuard, std.sys.Clock } fails { Left }
+{
+    match job.kind {
+        "research" => match try std.json.decode<core.ResearchRequest>(job.input_json) {
+            .Ok(req) => research(mut ctx, req)?,
+            .Err(_) => failed("the saved input cannot be read"),
+        },
+        "crawl" | "map" => match try std.json.decode<CrawlInput>(job.input_json) {
+            .Ok(input) => if job.kind == "map" { map_site(mut ctx, input)? } else { crawl(mut ctx, input)? },
+            .Err(_) => failed("the saved input cannot be read"),
+        },
+        _ => failed("unknown job kind"),
+    }
+}
+
+/// Claims and runs one job to its end. False when there was nothing to claim.
+pub fn run_next(
+    cfg: Config,
+    running: std.sync.Shared<std.sync.Mutex<Running>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { core.Router, core.Store, core.UrlGuard, std.sys.Clock } fails { core.StoreError } {
+    let .Some(job) = core.Store.job_claim(cfg.lease_ms, now_ms())? else { return false }
+    std.sync.Shared.with_mutex(running) { mut r => r.leases.insert(job.id.clone(), job.lease) }
+    defer forget(running, job.id, job.lease)
+    let before = core.Store.job_cost(job.id)?
+    let ctx = Ctx {
+        cfg,
+        id: job.id.clone(),
+        lease: job.lease,
+        steps: core.Store.job_steps(job.id)?,
+        started_ns: std.sys.Clock.now(),
+        spent: before.micro_usd,
+        spent_exact: before.exact,
+        charged_before: before.used,
+        closing: job.tries > 2,
+        running,
+        stop,
+    }
+    match try run_job(mut ctx, job) {
+        .Ok(out) => finish(ctx, with_cost(ctx, job.kind, out)),
+        .Err(_) => {},
+    }
+    true
+}
+
+/// Calls `run_next` until `stop` is set.
+pub fn run_worker(
+    cfg: Config,
+    running: std.sync.Shared<std.sync.Mutex<Running>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { core.Router, core.Store, core.UrlGuard, std.sys.Clock } {
+    while !is_set(stop) {
+        if !((try run_next(cfg, running, stop)) is .Ok(true)) {
+            let _ = nap(stop, cfg.idle_ms)
+        }
+    }
+}
+
+/// Renews every lease in `running` each `renew_ms` until `stop` is set.
+pub fn run_renewer(
+    cfg: Config,
+    running: std.sync.Shared<std.sync.Mutex<Running>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { core.Store, std.sys.Clock } {
+    while nap(stop, cfg.renew_ms) {
+        renew_all(cfg, running)
+    }
+}
+
+pub fn renew_all(cfg: Config, running: std.sync.Shared<std.sync.Mutex<Running>>) needs { core.Store, std.sys.Clock } {
+    let held = std.sync.Shared.with_mutex(running) { mut r => r.leases.entries() }
+    for (id, lease) in held {
+        match try core.Store.job_renew(id, lease, cfg.lease_ms, now_ms()) {
+            .Err(.LeaseLost) | .Err(.NotFound) => forget(running, id, lease),
+            _ => {},
+        }
+    }
+}

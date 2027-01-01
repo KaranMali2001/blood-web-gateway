@@ -1,0 +1,440 @@
+namespace router
+
+@derive(Copy)
+pub struct Price {
+    pub provider: core.ProviderId,
+    pub unit: core.Unit,
+    pub nano_usd_per_unit: u64,
+}
+
+pub struct Config {
+    pub search: Vec<core.ProviderId> = [.Exa, .Octen, .Brave, .You, .Tavily, .Firecrawl, .SerpApi, .BrightData, .Jina],
+    pub fetch: Vec<core.ProviderId> = [.Tavily, .Exa, .You, .Firecrawl, .Jina],
+    pub fetch_browser: Vec<core.ProviderId> = [.Firecrawl],
+    /// Also used for map.
+    pub crawl: Vec<core.ProviderId> = [.Firecrawl, .Tavily],
+    /// Provider and reason, such as "no key".
+    pub off: Vec<(core.ProviderId, str)> = [],
+    /// Used only for reset dates and reasons. The caps are enforced by the store.
+    pub limits: Vec<core.Limit> = [],
+    pub prices: Vec<Price> = [],
+    pub max_attempts: u32 = 3,
+    pub attempt_timeout_ms: u64 = 15_000,
+    pub call_timeout_ms: u64 = 45_000,
+    pub crawl_once_timeout_ms: u64 = 150_000,
+    pub patient_ms: Vec<(core.ProviderId, u64)> = slow_by_nature(),
+    pub max_parallel: u32 = 4,
+    pub cache_enabled: bool = true,
+    pub time_sensitive_ttl_ms: i64 = 600_000,
+    pub search_ttl_ms: i64 = 3_600_000,
+    pub page_ttl_ms: i64 = 21_600_000,
+    /// Raise when an adapter's output changes.
+    pub cache_version: str = "1",
+}
+
+priv fn slow_by_nature() -> Vec<(core.ProviderId, u64)> {
+    [(.BrightData, 45_000)]
+}
+
+pub layer core.Router.Live(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    searches: std.sync.SingleFlight<str, core.Answer<Vec<core.SearchHit>>, core.GatewayError>,
+    fetches: std.sync.SingleFlight<str, core.Answer<core.FetchedPage>, core.GatewayError>,
+): core.Router needs { core.Providers, core.Store, core.UrlGuard, std.sys.Clock } {
+    /// Held around each read and write of a provider state, so two workers don't lose a failure.
+    let states: std.sync.Shared<std.sync.Mutex<()>> = std.sync.Shared.new_mutex<()>(())
+
+    fn search(raw: core.SearchRequest, choice: core.Choice) -> core.Answer<Vec<core.SearchHit>> fails { core.GatewayError } {
+        check_choice(.Search, choice)?
+        let req = core.SearchRequest { query: clean_query(raw.query), patient: false, ..raw.clone() }
+        if req.query.is_empty() {
+            fail invalid("query", "must not be empty")
+        }
+        let key = search_key(cfg, req, choice)
+        if cfg.cache_enabled && !req.force_refresh {
+            if cached<Vec<core.SearchHit>>(key, req.max_age_s, choice) is .Some(a) {
+                return a.clone()
+            }
+        }
+        let mine = false
+        let flown = try {
+            searches.run_cloned(flight_key(.Search, std.json.encode(req), choice)) {
+                mine = true
+                try do_search(cfg, state, states, req, choice, key)
+            }?
+        } catch { _ => fail stopped() }
+        landed<Vec<core.SearchHit>>(move flown, mine)?
+    }
+
+    fn fetch(req: core.FetchRequest, choice: core.Choice) -> core.Answer<core.FetchedPage> fails { core.GatewayError } {
+        check_choice(.Fetch, choice)?
+        let key = page_key(cfg, req, choice)
+        if cfg.cache_enabled && !req.force_refresh {
+            if cached<core.FetchedPage>(key, req.max_age_s, choice) is .Some(a) {
+                return a.clone()
+            }
+        }
+        let mine = false
+        let flown = try {
+            fetches.run_cloned(flight_key(.Fetch, std.json.encode(req), choice)) {
+                mine = true
+                try do_fetch(cfg, state, states, req, choice, key)
+            }?
+        } catch { _ => fail stopped() }
+        landed<core.FetchedPage>(move flown, mine)?
+    }
+
+    fn map(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<Vec<str>> fails { core.GatewayError } {
+        check_choice(.Map, choice)?
+        do_map(cfg, state, states, req, choice)?
+    }
+
+    fn crawl_start(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<core.CrawlStart> fails { core.GatewayError } {
+        check_choice(.Crawl, choice)?
+        do_crawl_start(cfg, state, states, req, choice)?
+    }
+
+    fn crawl_poll(handle: core.CrawlHandle, cursor: Option<str>) -> core.CrawlBatch fails { core.GatewayError } {
+        let before = std.sys.Clock.now()
+        match try core.Providers.poll_crawl(handle, cursor) {
+            .Ok(reply) => {
+                if reply.value.done {
+                    if take_crawl(state, handle) is .Some(open) {
+                        settle(open.row, .Settled, reply.usage, core.AttemptNote { request_id: open.request_id.clone(), latency_ms: open.latency_ms })
+                    }
+                }
+                allowed_pages(reply.value)
+            },
+            .Err(e) => fail crawl_failed(handle, e, ms_since(before)),
+        }
+    }
+
+    fn crawl_cancel(handle: core.CrawlHandle) fails { core.GatewayError } {
+        let before = std.sys.Clock.now()
+        let result = try core.Providers.cancel_crawl(handle)
+        let elapsed_ms = ms_since(before)
+        if take_crawl(state, handle) is .Some(open) {
+            let note = core.AttemptNote { request_id: open.request_id.clone(), latency_ms: open.latency_ms }
+            if result is .Err(e) {
+                note.error = .Some(e.kind)
+                note.http_status = e.http_status
+            }
+            settle(open.row, .Unknown, [], note)
+        }
+        if result is .Err(e) {
+            fail crawl_failed(handle, e, elapsed_ms)
+        }
+    }
+}
+
+priv fn stopped() -> core.GatewayError {
+    core.GatewayError.Internal { message: "stopped" }
+}
+
+priv fn crawl_failed(handle: core.CrawlHandle, e: core.ProviderError, elapsed_ms: u64) -> core.GatewayError {
+    core.GatewayError.AllFailed {
+        attempts: [core.Attempt { provider: handle.provider, error: .Some(e.kind), message: e.message.clone(), elapsed_ms, cost_exact: true }],
+        skipped: [],
+    }
+}
+
+/// Only the caller that did the work sees what it cost, so a shared call is not counted twice.
+priv fn landed<T: std.Storable>(move flown: std.Result<core.Answer<T>, core.GatewayError>, mine: bool) -> core.Answer<T> fails { core.GatewayError } {
+    match move flown {
+        .Ok(a) => {
+            let out = move a
+            if !mine {
+                out.attempts = without_cost(out.attempts)
+            }
+            out
+        },
+        .Err(.AllFailed { attempts, skipped }) => {
+            fail core.GatewayError.AllFailed { attempts: if mine { attempts } else { without_cost(attempts) }, skipped }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn without_cost(attempts: Vec<core.Attempt>) -> Vec<core.Attempt> {
+    let out: Vec<core.Attempt> = []
+    for a in attempts {
+        out.push(core.Attempt { cost_micro_usd: 0, ..a.clone() })
+    }
+    out
+}
+
+priv fn new_walk(cfg: Config, op: core.Operation, choice: core.Choice, wants: Wants) -> Walk needs { std.sys.Clock } {
+    let list = provider_order(cfg, op, wants.browser, choice)
+    let limit_ms = cfg.call_timeout_ms
+    for x in cfg.patient_ms {
+        if list.contains(x.0) && may_wait(choice, x.0) {
+            limit_ms = std.num.max(limit_ms, x.1.saturating_add(PATIENT_SPARE_MS))
+        }
+    }
+    Walk {
+        op, wants, list,
+        choice: choice.clone(),
+        deadline_ns: std.sys.Clock.now().saturating_add(limit_ms.saturating_mul(MS)),
+    }
+}
+
+priv fn answer<T: std.Storable>(w: Walk, p: core.ProviderId, move value: T, flags: Flags) -> core.Answer<T> needs { std.sys.Clock } {
+    core.Answer {
+        value: move value,
+        provider: p,
+        fallback_used: w.list.get_cloned(0) != .Some(p),
+        attempts: w.attempts.clone(),
+        skipped: w.skipped.clone(),
+        fetched_at_ms: wall_ms(),
+        maybe_provider_cached: flags.maybe_provider_cached,
+        post_filtered: flags.post_filtered.clone(),
+        not_applied: flags.not_applied.clone(),
+        dropped: flags.dropped,
+    }
+}
+
+priv fn flags_of<T: std.Storable>(r: core.Reply<T>) -> Flags {
+    Flags {
+        post_filtered: r.post_filtered.clone(), not_applied: r.not_applied.clone(),
+        dropped: r.dropped, maybe_provider_cached: r.maybe_provider_cached,
+    }
+}
+
+/// Tries the providers in order. `decide` gets each good reply and says why to go on, or `.None` when it is done.
+priv fn walk<T: std.Storable>(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    mut w: Walk,
+    estimate: |core.ProviderId, Terms| -> Vec<core.Usage>,
+    call: |core.ProviderId, Terms| -> std.Result<core.Reply<T>, core.ProviderError>,
+    review: |T| -> Review,
+    decide: |core.ProviderId, move core.Reply<T>| -> Option<str>,
+) needs { core.Providers, core.Store, std.sys.Clock } fails { core.GatewayError } {
+    let max = cfg.max_attempts.to_u64()
+    for p in w.list.clone() {
+        let again = true
+        while again {
+            again = false
+            if w.attempts.len() >= max {
+                return
+            }
+            if is_stopping(state) {
+                skip(mut w, p, STOPPING)
+                return
+            }
+            if left_ms(w) < MIN_LEFT_MS {
+                skip(mut w, p, "no time left")
+                return
+            }
+            match move attempt<T>(cfg, state, states, mut w, p, estimate, call, review)? {
+                .Skipped { why } => skip(mut w, p, why),
+                .Blocked => fail all_failed(w),
+                .Failed { kind } => {
+                    tell(mut w, p, error_words(kind))
+                    if kind == .ConnectFailed && !w.retried && w.attempts.len() < max {
+                        w.retried = true
+                        again = true
+                        std.sys.Clock.sleep(std.time.millis(500))
+                    }
+                },
+                .Answered { reply } => {
+                    let .Some(why) = decide(p, move reply) else { return }
+                    tell(mut w, p, why)
+                },
+            }
+        }
+        if w.choice.policy == .None && !w.attempts.is_empty() {
+            return
+        }
+    }
+}
+
+priv fn do_search(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    req: core.SearchRequest,
+    choice: core.Choice,
+    key: str,
+) -> core.Answer<Vec<core.SearchHit>> needs { core.Providers, core.Store, std.sys.Clock } fails { core.GatewayError } {
+    let w = new_walk(cfg, .Search, choice, Wants {
+        include_domains: !req.include_domains.is_empty(),
+        exclude_domains: !req.exclude_domains.is_empty(),
+        freshness: req.freshness_days.is_some(),
+    })
+    let enough = enough_hits(req.num_results)
+    let kept: Vec<Found> = []
+    let empty: Option<Found> = .None
+    walk<Vec<core.SearchHit>>(cfg, state, states, mut w,
+        { p, t => core.Providers.estimate_search(p, search_terms(req, t)) },
+        { p, t => try core.Providers.search(p, search_terms(req, t)) },
+        { _hits => Review.Fine },
+        { p, move reply =>
+            let flags = flags_of(reply)
+            let total = reply.value.len()
+            let hits = reply.value.filter { h => is_usable(h) }
+            let count = hits.len()
+            flags.dropped = flags.dropped.saturating_add((total - count).to_u32())
+            let found = Found { provider: p, hits, flags }
+            if count == 0 {
+                if empty is .None {
+                    empty = .Some(found)
+                }
+                .Some("no results")
+            } else {
+                kept.push(found)
+                let done = match choice.policy {
+                    .None | .OnError => true,
+                    .OnLowQuality => count >= enough || merge_hits(kept, req.num_results).len() >= enough,
+                    .AlwaysCompare => kept.len() >= 2,
+                }
+                if done { .None } else if choice.policy == .AlwaysCompare { .Some("compared") } else { .Some("too few results") }
+            }
+        })?
+    if kept.is_empty() {
+        let .Some(none) = move empty else { fail all_failed(w) }
+        return answer<Vec<core.SearchHit>>(w, none.provider, [], none.flags)
+    }
+    let out = answer<Vec<core.SearchHit>>(w, kept[0].provider, merge_hits(kept, req.num_results), merge_flags(kept))
+    save_search(cfg, key, req, choice.policy, out)
+    out
+}
+
+priv fn search_terms(req: core.SearchRequest, t: Terms) -> core.SearchRequest {
+    core.SearchRequest {
+        num_results: std.num.min(req.num_results, t.caps.max_results), timeout_ms: t.timeout_ms, patient: t.patient, ..req.clone()
+    }
+}
+
+priv fn do_fetch(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    req: core.FetchRequest,
+    choice: core.Choice,
+    key: str,
+) -> core.Answer<core.FetchedPage> needs { core.Providers, core.Store, core.UrlGuard, std.sys.Clock } fails { core.GatewayError } {
+    let w = new_walk(cfg, .Fetch, choice, Wants { browser: req.browser })
+    let best: Option<(core.ProviderId, core.FetchedPage, Flags)> = .None
+    let best_len: u64 = 0
+    walk<core.FetchedPage>(cfg, state, states, mut w,
+        { p, t => core.Providers.estimate_fetch(p, core.FetchRequest { timeout_ms: t.timeout_ms, ..req.clone() }) },
+        { p, t => try core.Providers.fetch(p, core.FetchRequest { timeout_ms: t.timeout_ms, ..req.clone() }) },
+        { page => if url_problem(page) is .Some(problem) { Review.Blocked { problem: problem.clone() } } else { Review.Fine } },
+        { p, move reply =>
+            let blank = is_blank(reply.value.text)
+            let short = is_short(reply.value.text)
+            let len = if blank { 0 } else { std.text.char_count(reply.value.text) }
+            if best is .None || len > best_len {
+                best_len = len
+                best = .Some((p, reply.value.clone(), flags_of(reply)))
+            }
+            if blank { .Some("no results") } else if short && choice.policy == .OnLowQuality { .Some("too few results") } else { .None }
+        })?
+    let .Some(found) = move best else { fail all_failed(w) }
+    let out = answer<core.FetchedPage>(w, found.0, found.1, found.2)
+    save_page(cfg, key, req.url, choice.policy, out)
+    out
+}
+
+priv fn url_problem(page: core.FetchedPage) -> Option<str> needs { core.UrlGuard } {
+    let .Some(url) = page.final_url else { return .None }
+    core.UrlGuard.final_url(url)
+}
+
+priv fn allowed_pages(batch: core.CrawlBatch) -> core.CrawlBatch needs { core.UrlGuard } {
+    let pages: Vec<core.FetchedPage> = []
+    for p in batch.pages {
+        if url_problem(p).is_none() {
+            pages.push(p.clone())
+        }
+    }
+    core.CrawlBatch { pages, done: batch.done, cursor: batch.cursor.clone() }
+}
+
+priv fn do_map(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    req: core.CrawlRequest,
+    choice: core.Choice,
+) -> core.Answer<Vec<str>> needs { core.Providers, core.Store, std.sys.Clock } fails { core.GatewayError } {
+    let w = new_walk(cfg, .Map, choice, Wants {})
+    let best: Option<(core.ProviderId, Vec<str>, Flags)> = .None
+    walk<Vec<str>>(cfg, state, states, mut w,
+        { p, t => core.Providers.estimate_crawl(p, .Map, core.CrawlRequest { timeout_ms: t.timeout_ms, ..req.clone() }) },
+        { p, t => try core.Providers.map(p, core.CrawlRequest { timeout_ms: t.timeout_ms, ..req.clone() }) },
+        { _urls => Review.Fine },
+        { p, move reply =>
+            let any = !reply.value.is_empty()
+            if any || best is .None {
+                let urls = reply.value.clone()
+                urls.truncate(req.max_pages.to_u64())
+                best = .Some((p, urls, flags_of(reply)))
+            }
+            if any { .None } else { .Some("no results") }
+        })?
+    let .Some(found) = move best else { fail all_failed(w) }
+    answer<Vec<str>>(w, found.0, found.1, found.2)
+}
+
+priv fn do_crawl_start(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    req: core.CrawlRequest,
+    choice: core.Choice,
+) -> core.Answer<core.CrawlStart> needs { core.Providers, core.Store, core.UrlGuard, std.sys.Clock } fails { core.GatewayError } {
+    let w = new_walk(cfg, .Crawl, choice, Wants {})
+    let best: Option<(core.ProviderId, core.CrawlStart, Flags)> = .None
+    walk<core.CrawlStart>(cfg, state, states, mut w,
+        { p, t => core.Providers.estimate_crawl(p, .Crawl, core.CrawlRequest { timeout_ms: t.timeout_ms, ..req.clone() }) },
+        { p, t => start_or_finish(p, core.CrawlRequest { timeout_ms: t.timeout_ms, ..req.clone() }, t.caps.resumable) },
+        { start => match start {
+            .Running { handle } => Review.Open { key: crawl_key(handle) },
+            .Finished { .. } => Review.Fine,
+        } },
+        { p, move reply =>
+            let flags = flags_of(reply)
+            let any = true
+            let start: core.CrawlStart = match reply.value {
+                .Running { handle } => .Running { handle: handle.clone() },
+                .Finished { batch } => {
+                    any = !batch.pages.is_empty()
+                    let kept = allowed_pages(batch)
+                    flags.dropped = flags.dropped.saturating_add((batch.pages.len() - kept.pages.len()).to_u32())
+                    .Finished { batch: kept }
+                },
+            }
+            if any || best is .None {
+                best = .Some((p, start, flags))
+            }
+            if any { .None } else { .Some("no results") }
+        })?
+    let .Some(found) = move best else { fail all_failed(w) }
+    answer<core.CrawlStart>(w, found.0, found.1, found.2)
+}
+
+priv fn start_or_finish(p: core.ProviderId, req: core.CrawlRequest, resumable: bool) -> std.Result<core.Reply<core.CrawlStart>, core.ProviderError> needs { core.Providers } {
+    if resumable {
+        try {
+            let r = core.Providers.start_crawl(p, req)?
+            with_value<core.CrawlHandle, core.CrawlStart>(r, .Running { handle: r.value.clone() })
+        }
+    } else {
+        try {
+            let r = core.Providers.crawl_once(p, req)?
+            with_value<core.CrawlBatch, core.CrawlStart>(r, .Finished { batch: r.value.clone() })
+        }
+    }
+}
+
+priv fn with_value<A: std.Storable, B: std.Storable>(r: core.Reply<A>, move value: B) -> core.Reply<B> {
+    core.Reply {
+        value: move value, usage: r.usage.clone(), request_id: r.request_id.clone(),
+        post_filtered: r.post_filtered.clone(), not_applied: r.not_applied.clone(),
+        dropped: r.dropped, maybe_provider_cached: r.maybe_provider_cached,
+    }
+}

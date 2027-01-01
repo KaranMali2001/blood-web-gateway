@@ -1,0 +1,170 @@
+namespace router
+
+@derive(std.Json)
+priv struct Body<T> {
+    value: T,
+    post_filtered: Vec<str>,
+    not_applied: Vec<str>,
+    dropped: u32,
+    maybe_provider_cached: bool,
+    fallback_used: bool,
+}
+
+priv fn hash(text: str) -> str {
+    std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))
+}
+
+priv fn names(list: Vec<core.ProviderId>) -> str {
+    let out: Vec<str> = []
+    for p in list {
+        out.push(p.name())
+    }
+    std.text.join(out, ",")
+}
+
+priv fn domains(list: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for d in list {
+        out.push(std.text.ascii_lower_str(d))
+    }
+    out.sort()
+    std.text.join(out, ",")
+}
+
+priv fn choice_key(c: core.Choice) -> str {
+    let named = if c.provider is .Some(p) { p.name() } else { "-" }
+    "${std.json.encode(c.mode)}\n$named\n${std.json.encode(c.policy)}\n${names(c.fallback)}"
+}
+
+priv fn search_key(cfg: Config, req: core.SearchRequest, c: core.Choice) -> str {
+    let country = std.text.ascii_lower_str(req.country ?? "-")
+    let language = std.text.ascii_lower_str(req.language ?? "-")
+    let fresh = if req.freshness_days is .Some(d) { "$d" } else { "-" }
+    let parts: Vec<str> = [
+        "s", cfg.cache_version.clone(), req.query.clone(), choice_key(c), "${req.num_results}",
+        country, language, fresh, domains(req.include_domains), domains(req.exclude_domains),
+    ]
+    hash(std.text.join(parts, "\n"))
+}
+
+priv fn page_key(cfg: Config, req: core.FetchRequest, c: core.Choice) -> str {
+    let parts: Vec<str> = [
+        "f", cfg.cache_version.clone(), core.clean_url(req.url), choice_key(c),
+        std.json.encode(req.format), "${req.browser}",
+    ]
+    hash(std.text.join(parts, "\n"))
+}
+
+/// Calls with the same key at the same moment share one provider call.
+priv fn flight_key(op: core.Operation, request_json: str, c: core.Choice) -> str {
+    hash("${op_name(op)}\n$request_json\n${std.json.encode(core.Choice { job_id: .None, ..c.clone() })}")
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    b >= 128 || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+priv fn is_time_sensitive(query: str) -> bool {
+    let text = std.text.ascii_lower_str(query)
+    let from: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || !is_word_byte(text.byte(i)) {
+            if is_time_word(text[from..i].clone()) {
+                return true
+            }
+            from = i + 1
+        }
+    }
+    false
+}
+
+priv fn is_time_word(word: str) -> bool {
+    match word {
+        "latest" | "today" | "tonight" | "yesterday" | "tomorrow" | "news" | "breaking" | "live" => true,
+        "now" | "current" | "currently" | "price" | "prices" | "pricing" => true,
+        "release" | "released" | "releases" | "score" | "weather" | "stock" => true,
+        _ => false,
+    }
+}
+
+priv fn search_ttl_ms(cfg: Config, req: core.SearchRequest) -> i64 {
+    if (req.freshness_days ?? 8) <= 7 || is_time_sensitive(req.query) { cfg.time_sensitive_ttl_ms } else { cfg.search_ttl_ms }
+}
+
+priv fn cached<T: std.Json + std.Storable>(key: str, max_age_s: Option<u64>, c: core.Choice) -> Option<core.Answer<T>> needs { core.Store, std.sys.Clock } {
+    let found = try core.Store.cache_get(key, max_age_s, wall_ms())
+    let .Ok(.Some(e)) = move found else { return .None }
+    if c.mode == .Only && c.provider != .Some(e.provider) {
+        return .None
+    }
+    let decoded = try std.json.decode<Body<T>>(e.body_json)
+    let .Ok(b) = move decoded else { return .None }
+    .Some(core.Answer {
+        value: move b.value,
+        provider: e.provider,
+        fallback_used: b.fallback_used,
+        from_cache: true,
+        fetched_at_ms: e.stored_at_ms,
+        maybe_provider_cached: b.maybe_provider_cached,
+        post_filtered: move b.post_filtered,
+        not_applied: move b.not_applied,
+        dropped: b.dropped,
+    })
+}
+
+priv fn body_of<T: std.Json + std.Clone>(a: core.Answer<T>) -> str {
+    std.json.encode(Body<T> {
+        value: a.value.clone(),
+        post_filtered: a.post_filtered.clone(),
+        not_applied: a.not_applied.clone(),
+        dropped: a.dropped,
+        maybe_provider_cached: a.maybe_provider_cached,
+        fallback_used: a.fallback_used,
+    })
+}
+
+/// Everyone with a result in a merged answer, except the provider it is saved under.
+priv fn contributors(a: core.Answer<Vec<core.SearchHit>>) -> Vec<core.ProviderId> {
+    let out: Vec<core.ProviderId> = []
+    for h in a.value {
+        let from: Vec<core.ProviderId> = [h.provider]
+        for s in h.also {
+            from.push(s.provider)
+        }
+        for p in from {
+            if p != a.provider && !out.contains(p) {
+                out.push(p)
+            }
+        }
+    }
+    out
+}
+
+priv fn save_search(cfg: Config, key: str, req: core.SearchRequest, policy: core.FallbackPolicy, a: core.Answer<Vec<core.SearchHit>>) needs { core.Store } {
+    let low = policy == .OnLowQuality && a.value.len() < enough_hits(req.num_results)
+    if cfg.cache_enabled && !a.value.is_empty() && !low {
+        let _ = try core.Store.cache_put(core.CacheEntry {
+            key: key.clone(), operation: .Search, provider: a.provider, also: contributors(a), query: req.query.clone(), body_json: body_of(a),
+            stored_at_ms: a.fetched_at_ms, expires_at_ms: a.fetched_at_ms + search_ttl_ms(cfg, req),
+        })
+    }
+}
+
+priv fn save_page(cfg: Config, key: str, url: str, policy: core.FallbackPolicy, a: core.Answer<core.FetchedPage>) needs { core.Store } {
+    let low = policy == .OnLowQuality && is_short(a.value.text)
+    if cfg.cache_enabled && !is_blank(a.value.text) && a.dropped == 0 && !low {
+        let clean = core.clean_url(url)
+        let _ = try core.Store.cache_put(core.CacheEntry {
+            key: key.clone(), operation: .Fetch, provider: a.provider, domain: core.url_host(clean), url: clean, body_json: body_of(a),
+            stored_at_ms: a.fetched_at_ms, expires_at_ms: a.fetched_at_ms + cfg.page_ttl_ms,
+        })
+    }
+}
+
+priv fn is_blank(text: str) -> bool {
+    text.trim().is_empty()
+}
+
+priv fn is_short(text: str) -> bool {
+    std.text.char_count(text) < 200
+}

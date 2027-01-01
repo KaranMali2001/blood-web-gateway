@@ -1,0 +1,432 @@
+namespace router
+
+priv const MS: u64 = 1_000_000
+priv const MINUTE_NS: u64 = 60_000_000_000
+priv const REST_MS: i64 = 60_000
+priv const REST_AFTER: u32 = 5
+priv const SLOT_WAIT_NS: u64 = 5_000_000_000
+priv const MIN_LEFT_MS: u64 = 1_000
+/// Time for the checks and the wait for a free slot before a patient attempt.
+priv const PATIENT_SPARE_MS: u64 = 5_000
+
+/// What lives only while the daemon runs.
+pub struct State {
+    priv running: std.Map<core.ProviderId, u32> = std.Map.new(),
+    priv starts: std.Map<(core.ProviderId, core.Operation), Vec<u64>> = std.Map.new(),
+    priv testing: Vec<(core.ProviderId, core.Operation)> = [],
+    priv crawls: std.Map<str, OpenCrawl> = std.Map.new(),
+    priv stopping: bool = false,
+}
+
+pub fn State.new() -> State {
+    State {}
+}
+
+/// From now on no provider gets a new call. Running calls go on, and a crawl can still be polled and cancelled.
+pub fn begin_stop(state: std.sync.Shared<std.sync.Mutex<State>>) {
+    std.sync.Shared.with_mutex(state) { mut s => s.stopping = true }
+}
+
+priv fn is_stopping(state: std.sync.Shared<std.sync.Mutex<State>>) -> bool {
+    std.sync.Shared.with_mutex(state) { mut s => s.stopping }
+}
+
+priv struct OpenCrawl {
+    row: u64,
+    request_id: Option<str>,
+    latency_ms: u64,
+}
+
+/// One call to the router, while it walks the providers.
+priv struct Walk {
+    op: core.Operation,
+    choice: core.Choice,
+    wants: Wants,
+    list: Vec<core.ProviderId>,
+    deadline_ns: u64,
+    attempts: Vec<core.Attempt> = [],
+    skipped: Vec<str> = [],
+    story: std.OrderedMap<core.ProviderId, str> = std.OrderedMap.new(),
+    retried: bool = false,
+}
+
+/// How one provider is called this time.
+@derive(Copy)
+priv struct Terms {
+    caps: core.OpCaps,
+    patient: bool,
+    timeout_ms: u64,
+}
+
+/// What the router thinks of a successful reply.
+priv enum Review {
+    Fine,
+    Blocked { problem: str },
+    /// The work goes on at the provider, so its cost is not known yet.
+    Open { key: str },
+}
+
+priv enum Step<T: std.Storable> {
+    Skipped { why: str },
+    Failed { kind: core.ErrorKind },
+    Blocked,
+    Answered { reply: core.Reply<T> },
+}
+
+@derive(Copy)
+priv enum StateChange {
+    Keep,
+    Failure,
+    Off { until_ms: i64 },
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+priv fn ms_since(started_ns: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_sub(started_ns) / MS
+}
+
+priv fn left_ms(w: Walk) -> u64 needs { std.sys.Clock } {
+    w.deadline_ns.saturating_sub(std.sys.Clock.now()) / MS
+}
+
+priv fn spent(w: Walk) -> u64 {
+    let sum: u64 = 0
+    for a in w.attempts {
+        sum = sum.saturating_add(a.cost_micro_usd)
+    }
+    sum
+}
+
+priv fn skip(mut w: Walk, p: core.ProviderId, why: str) {
+    let text = "${p.name()}: $why"
+    if w.story.get_view(p).is_none() {
+        w.story.insert(p, text.clone())
+    }
+    w.skipped.push(text)
+}
+
+priv fn tell(mut w: Walk, p: core.ProviderId, why: str) {
+    w.story.insert(p, "${p.name()}: $why")
+}
+
+priv fn reason(w: Walk) -> Option<str> {
+    if w.story.is_empty() { .None } else { .Some(std.text.join(w.story.values(), "; ")) }
+}
+
+priv fn all_failed(w: Walk) -> core.GatewayError {
+    core.GatewayError.AllFailed { attempts: w.attempts.clone(), skipped: w.skipped.clone() }
+}
+
+/// The caller named this provider, or a background job is waiting.
+priv fn may_wait(choice: core.Choice, p: core.ProviderId) -> bool {
+    (choice.mode != .Auto && choice.provider == .Some(p)) || choice.job_id.is_some()
+}
+
+priv fn terms_for(cfg: Config, w: Walk, p: core.ProviderId, caps: core.OpCaps) -> Terms needs { std.sys.Clock } {
+    if w.op == .Crawl && !caps.resumable {
+        return Terms { caps, patient: true, timeout_ms: cfg.crawl_once_timeout_ms }
+    }
+    let left = left_ms(w)
+    let patient = may_wait(w.choice, p)
+    let limit = cfg.attempt_timeout_ms
+    for x in cfg.patient_ms {
+        if x.0 == p {
+            patient = patient && left >= x.1
+            limit = if patient { x.1 } else { limit }
+        }
+    }
+    Terms { caps, patient, timeout_ms: std.num.max(std.num.min(limit, left), 1) }
+}
+
+priv fn read_state(p: core.ProviderId, op: core.Operation) -> core.ProviderState needs { core.Store } fails { core.GatewayError } {
+    let read = try core.Store.provider_state(p, op)
+    let .Ok(s) = read else { fail ledger_down() }
+    s
+}
+
+priv fn ledger_down() -> core.GatewayError {
+    core.GatewayError.Internal { message: "the ledger is not available" }
+}
+
+/// One attempt at one provider: every check, the ledger row, the call and its bookkeeping.
+priv fn attempt<T: std.Storable>(
+    cfg: Config,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    mut w: Walk,
+    p: core.ProviderId,
+    estimate: |core.ProviderId, Terms| -> Vec<core.Usage>,
+    call: |core.ProviderId, Terms| -> std.Result<core.Reply<T>, core.ProviderError>,
+    review: |T| -> Review,
+) -> Step<T> needs { core.Providers, core.Store, std.sys.Clock } fails { core.GatewayError } {
+    let op = w.op
+    let caps = core.Providers.capabilities(p).of(op)
+    if cannot_use(cfg, p, op, caps, w.wants) is .Some(why) {
+        return .Skipped { why: why.clone() }
+    }
+
+    let seen = read_state(p, op)?
+    if seen.off_until_ms > wall_ms() {
+        return .Skipped { why: rest_reason(seen.reason) }
+    }
+    let testing = seen.failures >= REST_AFTER
+    if testing && !begin_test(state, p, op) {
+        return .Skipped { why: RESTING.clone() }
+    }
+    defer if testing { end_test(state, p, op) }
+    if testing {
+        // Another call may have finished its test between the read and the claim.
+        let again = read_state(p, op)?
+        if again.off_until_ms > wall_ms() {
+            return .Skipped { why: rest_reason(again.reason) }
+        }
+    }
+
+    let expected = estimate(p, terms_for(cfg, w, p, caps))
+    if w.choice.max_cost_micro_usd is .Some(max) {
+        if too_dear(cfg, p, expected, spent(w), max) is .Some(why) {
+            return .Skipped { why: why.clone() }
+        }
+    }
+
+    let claimed = std.sys.Clock.now()
+    if !claim_start(state, p, op, caps.per_minute, claimed) {
+        return .Skipped { why: "per-minute limit reached" }
+    }
+    let started = false
+    defer if !started { move_start(state, p, op, claimed, .None) }
+    if !wait_for_slot(state, p, std.num.min(cfg.max_parallel, caps.max_parallel), w.deadline_ns) {
+        return .Skipped { why: "too many calls running" }
+    }
+    defer free_slot(state, p)
+    // The wait for a slot can take seconds, so the check in `walk` is not enough.
+    if is_stopping(state) {
+        return .Skipped { why: STOPPING }
+    }
+
+    let reserved = try core.Store.reserve(core.Reservation {
+        provider: p, operation: op, estimate: expected.clone(), job_id: w.choice.job_id.clone(), fallback_reason: reason(w),
+    }, wall_ms())
+    let row = match reserved {
+        .Ok(id) => id,
+        .Err(.LimitReached { .. }) => return .Skipped { why: "no quota left" },
+        .Err(.NoLimit { .. }) => return .Skipped { why: no_limit_reason(cfg, p) },
+        .Err(_) => fail ledger_down(),
+    }
+
+    started = true
+    let before = std.sys.Clock.now()
+    move_start(state, p, op, claimed, .Some(before))
+    let result = call(p, terms_for(cfg, w, p, caps))
+    let elapsed_ms = ms_since(before)
+    match move result {
+        .Ok(reply) => {
+            record_success(states, p, op)
+            let note = core.AttemptNote { request_id: reply.request_id.clone(), latency_ms: elapsed_ms }
+            let charged = if reply.usage.is_empty() { expected.clone() } else { reply.usage.clone() }
+            let done = attempt_row(cfg, p, elapsed_ms, charged)
+            match review(reply.value) {
+                .Fine => {
+                    settle(row, .Settled, reply.usage, note)
+                    w.attempts.push(done)
+                    .Answered { reply: move reply }
+                },
+                .Open { key } => {
+                    std.sync.Shared.with_mutex(state) { mut s =>
+                        s.crawls.insert(key.clone(), OpenCrawl { row, request_id: reply.request_id.clone(), latency_ms: elapsed_ms })
+                    }
+                    w.attempts.push(core.Attempt { cost_micro_usd: cost_of(cfg, p, expected), cost_exact: false, ..done })
+                    .Answered { reply: move reply }
+                },
+                .Blocked { problem } => {
+                    settle(row, .Settled, reply.usage, core.AttemptNote { error: .Some(.Refused), ..note })
+                    w.attempts.push(core.Attempt { error: .Some(.Refused), message: "final URL is not allowed: $problem", ..done })
+                    .Blocked
+                },
+            }
+        },
+        .Err(e) => {
+            let end = end_of(e)
+            settle(row, end, [], core.AttemptNote { latency_ms: elapsed_ms, error: .Some(e.kind), http_status: e.http_status })
+            record_failure(states, p, op, e.kind, change_for(cfg, p, e, wall_ms()))
+            w.attempts.push(core.Attempt {
+                error: .Some(e.kind), message: e.message.clone(),
+                ..attempt_row(cfg, p, elapsed_ms, if end == .Unknown { expected } else { [] })
+            })
+            .Failed { kind: e.kind }
+        },
+    }
+}
+
+/// A failed settle leaves the row open at its estimate, and startup repairs it.
+priv fn settle(row: u64, end: core.AttemptEnd, usage: Vec<core.Usage>, note: core.AttemptNote) needs { core.Store, std.sys.Clock } {
+    let _ = try core.Store.settle(row, end, usage, note, wall_ms())
+}
+
+priv fn attempt_row(cfg: Config, p: core.ProviderId, elapsed_ms: u64, charged: Vec<core.Usage>) -> core.Attempt {
+    let cost = cost_of(cfg, p, charged)
+    core.Attempt { provider: p, elapsed_ms, cost_micro_usd: cost, cost_exact: cost == 0 || charged.all({ u => u.exact }) }
+}
+
+priv fn is_2xx(status: Option<u16>) -> bool {
+    if status is .Some(s) { s >= 200 && s < 300 } else { false }
+}
+
+/// A 2xx reply saying that this one page could not be read: the provider itself works.
+priv fn is_dead_page(e: core.ProviderError) -> bool {
+    e.kind == .Other && is_2xx(e.http_status) && !e.may_have_billed
+}
+
+priv fn end_of(e: core.ProviderError) -> core.AttemptEnd {
+    let end: core.AttemptEnd = match e.kind {
+        .ConnectFailed | .Unsupported => .Released,
+        .Timeout => if e.may_have_billed { .Unknown } else { .Released },
+        .RateLimited | .QuotaExhausted | .AuthInvalid | .Refused => .SettledFree,
+        .BadRequest => if e.http_status.is_some() { .SettledFree } else { .Released },
+        .ServerError | .BadReply => .Unknown,
+        .Other => if is_dead_page(e) { .SettledFree } else { .Unknown },
+    }
+    if end == .SettledFree && e.may_have_billed { .Unknown } else { end }
+}
+
+priv fn change_for(cfg: Config, p: core.ProviderId, e: core.ProviderError, now_ms: i64) -> StateChange {
+    match e.kind {
+        .Refused | .BadRequest | .Unsupported => .Keep,
+        .ConnectFailed | .ServerError | .BadReply => .Failure,
+        .Timeout => if is_2xx(e.http_status) { .Keep } else { .Failure },
+        .Other => if is_dead_page(e) { .Keep } else { .Failure },
+        .RateLimited => {
+            let wait = std.num.min(e.retry_after_ms ?? 60_000, std.i64.MAX.to_u64())
+            .Off { until_ms: now_ms.saturating_add(wait.to_i64()) }
+        },
+        .QuotaExhausted => .Off { until_ms: next_period_ms(cfg, p, now_ms) },
+        .AuthInvalid => .Off { until_ms: std.i64.MAX },
+    }
+}
+
+priv fn record_success(states: std.sync.Shared<std.sync.Mutex<()>>, p: core.ProviderId, op: core.Operation) needs { core.Store, std.sys.Clock } {
+    std.sync.Shared.with_mutex(states) { mut _one =>
+        let read = try core.Store.provider_state(p, op)
+        if read is .Ok(s) {
+            if (s != core.ProviderState {}) && s.off_until_ms <= wall_ms() {
+                let _ = try core.Store.set_provider_state(p, op, core.ProviderState {})
+            }
+        }
+    }
+}
+
+priv fn record_failure(
+    states: std.sync.Shared<std.sync.Mutex<()>>,
+    p: core.ProviderId,
+    op: core.Operation,
+    kind: core.ErrorKind,
+    change: StateChange,
+) needs { core.Store, std.sys.Clock } {
+    if change is .Keep {
+        return
+    }
+    let ops: Vec<core.Operation> = if kind == .AuthInvalid { [.Search, .Fetch, .Map, .Crawl] } else { [op] }
+    std.sync.Shared.with_mutex(states) { mut _one =>
+        for o in ops {
+            let read = try core.Store.provider_state(p, o)
+            if read is .Ok(old) {
+                let _ = try core.Store.set_provider_state(p, o, next_state(old, kind, change, wall_ms()))
+            }
+        }
+    }
+}
+
+/// Never shortens a rest that is already longer.
+priv fn next_state(old: core.ProviderState, kind: core.ErrorKind, change: StateChange, now_ms: i64) -> core.ProviderState {
+    let (failures, until_ms): (u32, i64) = match change {
+        .Keep => (old.failures, 0),
+        .Off { until_ms } => (old.failures, until_ms),
+        .Failure => {
+            let n = old.failures.saturating_add(1)
+            (n, if n >= REST_AFTER { now_ms.saturating_add(REST_MS) } else { 0 })
+        },
+    }
+    if until_ms > old.off_until_ms || (kind == .AuthInvalid && until_ms == old.off_until_ms) {
+        core.ProviderState { failures, off_until_ms: until_ms, reason: .Some(kind) }
+    } else {
+        core.ProviderState { failures, ..old }
+    }
+}
+
+priv fn begin_test(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation) -> bool {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let free = !s.testing.contains((p, op))
+        if free {
+            s.testing.push((p, op))
+        }
+        free
+    }
+}
+
+priv fn end_test(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation) {
+    std.sync.Shared.with_mutex(state) { mut s => s.testing.retain { x => x != (p, op) } }
+}
+
+priv fn claim_start(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation, per_minute: Option<u32>, now_ns: u64) -> bool {
+    let .Some(max) = per_minute else { return true }
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let recent = s.starts.remove((p, op)) ?? []
+        recent.retain { t => now_ns.saturating_sub(t) < MINUTE_NS }
+        let free = recent.len() < max.to_u64()
+        if free {
+            recent.push(now_ns)
+        }
+        s.starts.insert((p, op), recent)
+        free
+    }
+}
+
+priv fn move_start(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, op: core.Operation, from_ns: u64, to_ns: Option<u64>) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        if s.starts.remove((p, op)) is .Some(recent) {
+            let kept = recent.clone()
+            if kept.find_index({ t => t == from_ns }) is .Some(i) {
+                let _ = kept.try_remove(i)
+                if to_ns is .Some(t) {
+                    kept.push(t)
+                }
+            }
+            s.starts.insert((p, op), kept)
+        }
+    }
+}
+
+priv fn wait_for_slot(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId, max: u32, deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    let until = std.num.min(std.sys.Clock.now().saturating_add(SLOT_WAIT_NS), deadline_ns.saturating_sub(MIN_LEFT_MS * MS))
+    loop {
+        let free = std.sync.Shared.with_mutex(state) { mut s =>
+            let n = s.running.lookup(p) ?? 0
+            if n < max {
+                s.running.insert(p, n + 1)
+            }
+            n < max
+        }
+        if free {
+            return true
+        }
+        if std.sys.Clock.now() >= until {
+            return false
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+priv fn free_slot(state: std.sync.Shared<std.sync.Mutex<State>>, p: core.ProviderId) {
+    std.sync.Shared.with_mutex(state) { mut s => s.running.insert(p, (s.running.lookup(p) ?? 1).saturating_sub(1)) }
+}
+
+priv fn take_crawl(state: std.sync.Shared<std.sync.Mutex<State>>, handle: core.CrawlHandle) -> Option<OpenCrawl> {
+    std.sync.Shared.with_mutex(state) { mut s => s.crawls.remove(crawl_key(handle)) }
+}
+
+priv fn crawl_key(handle: core.CrawlHandle) -> str {
+    "${handle.provider.name()}/${handle.provider_job_id}"
+}

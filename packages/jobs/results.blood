@@ -1,0 +1,141 @@
+namespace jobs
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FoundBy {
+    pub query_id: u64,
+    pub provider: str,
+    pub rank: u32,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Quote {
+    pub text: str,
+    pub start_char: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct QueryReport {
+    pub id: u64,
+    pub query: str,
+    pub provider: Option<str>,
+    pub results: u64,
+    pub error: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Source {
+    pub id: u64,
+    pub url: str,
+    pub title: Option<str>,
+    pub published_at: Option<str>,
+    pub fetched_at: str,
+    pub provider: str,
+    pub found_by: Vec<FoundBy>,
+    pub quotes: Vec<Quote>,
+    pub total_chars: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct OtherResult {
+    pub url: str,
+    pub title: str,
+    pub snippet: str,
+    pub published_at: Option<str>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct FailedPage {
+    pub url: str,
+    pub error: str,
+}
+
+@derive(std.Show, std.Json)
+pub struct EvidencePack {
+    pub kind: str,
+    pub question: str,
+    pub queries: Vec<QueryReport>,
+    pub sources: Vec<Source>,
+    pub other_results: Vec<OtherResult>,
+    pub failed_pages: Vec<FailedPage>,
+    pub skipped_urls: u64,
+    pub limit_reached: Option<str>,
+    pub cost_usd: f64,
+    pub cost_exact: bool,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct CrawledPage {
+    pub url: str,
+    pub title: Option<str>,
+    pub text: str,
+    pub total_chars: u64,
+}
+
+@derive(std.Show, std.Json)
+pub struct CrawlResult {
+    pub kind: str,
+    pub url: str,
+    pub provider: Option<str>,
+    pub pages: Vec<CrawledPage>,
+    pub limit_reached: Option<str>,
+    pub error: Option<str>,
+    pub cost_usd: f64,
+    pub cost_exact: bool,
+}
+
+@derive(std.Show, std.Json)
+pub struct MapResult {
+    pub kind: str,
+    pub url: str,
+    pub provider: Option<str>,
+    pub urls: Vec<str>,
+    pub cost_usd: f64,
+    pub cost_exact: bool,
+}
+
+priv fn usd(micro_usd: u64) -> f64 {
+    micro_usd.to_f64() / 1_000_000.0
+}
+
+priv fn time_text(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms.saturating_mul(1_000_000) })
+}
+
+priv fn attempts_cost(attempts: Vec<core.Attempt>) -> u64 {
+    let sum: u64 = 0
+    for a in attempts {
+        sum = sum.saturating_add(a.cost_micro_usd)
+    }
+    sum
+}
+
+priv fn attempts_exact(attempts: Vec<core.Attempt>) -> bool {
+    !attempts.any { a => !a.cost_exact && a.cost_micro_usd > 0 }
+}
+
+priv fn attempts_of(e: core.GatewayError) -> Vec<core.Attempt> {
+    match e {
+        .AllFailed { attempts, .. } => attempts.clone(),
+        _ => [],
+    }
+}
+
+priv fn error_text(e: core.GatewayError) -> str {
+    match e {
+        .Invalid { field, message } => "$field: $message",
+        .AllFailed { attempts, skipped } => {
+            let parts: Vec<str> = []
+            for a in attempts {
+                let why = if a.error is .Some(kind) { std.json.encode(kind).replace("\"", "") } else { "no result" }
+                parts.push("${a.provider.name()} $why")
+            }
+            for s in skipped {
+                parts.push(s.clone())
+            }
+            if parts.is_empty() { "no provider answered" } else { first_chars(std.text.join(parts, "; "), 300) }
+        },
+        .NotFound { what } => "$what was not found",
+        .Busy => "the gateway is busy",
+        .Internal { message } => message.clone(),
+    }
+}

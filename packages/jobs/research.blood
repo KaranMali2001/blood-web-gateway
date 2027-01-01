@@ -1,0 +1,313 @@
+namespace jobs
+
+priv const SPARE_PAGES: u64 = 3
+priv const MAX_OTHER: u64 = 10
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct SearchStep {
+    query: str,
+    provider: Option<str> = .None,
+    hits: Vec<core.SearchHit> = [],
+    attempts: Vec<core.Attempt> = [],
+    cost_micro_usd: u64 = 0,
+    error: Option<str> = .None,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct Candidate {
+    url: str,
+    title: str,
+    snippet: str,
+    published_at: Option<str>,
+    found_by: Vec<FoundBy>,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PickStep {
+    candidates: Vec<Candidate>,
+    other_results: Vec<OtherResult>,
+    skipped_urls: u64,
+}
+
+@derive(std.Eq, std.Show, std.Json)
+priv struct PageStep {
+    candidate: u64,
+    url: str,
+    final_url: Option<str> = .None,
+    title: Option<str> = .None,
+    published_at: Option<str> = .None,
+    provider: str = "",
+    fetched_at_ms: i64 = 0,
+    total_chars: u64 = 0,
+    quotes: Vec<Quote> = [],
+    cost_micro_usd: u64 = 0,
+    cost_exact: bool = true,
+    error: Option<str> = .None,
+}
+
+priv fn candidate_score(c: Candidate) -> u64 {
+    let sum: u64 = 0
+    for f in c.found_by {
+        sum += 1_000 / (60 + f.rank.to_u64())
+    }
+    sum
+}
+
+priv fn other_of(c: Candidate) -> OtherResult {
+    OtherResult { url: c.url.clone(), title: c.title.clone(), snippet: c.snippet.clone(), published_at: c.published_at.clone() }
+}
+
+/// One candidate per page, best first.
+priv fn merge_hits(searches: Vec<SearchStep>) -> Vec<Candidate> {
+    let all: Vec<Candidate> = []
+    let places: std.Map<str, u64> = std.Map.new()
+    for q in 0..searches.len() {
+        for h in searches[q].hits {
+            let found: Vec<FoundBy> = [FoundBy { query_id: q + 1, provider: h.provider.name(), rank: h.rank }]
+            for s in h.also {
+                found.push(FoundBy { query_id: q + 1, provider: s.provider.name(), rank: s.rank })
+            }
+            let key = core.clean_url(h.url)
+            if places.lookup(key) is .Some(i) {
+                for f in found {
+                    all[i].found_by.push(f.clone())
+                }
+            } else {
+                places.insert(key, all.len())
+                all.push(Candidate {
+                    url: h.url.clone(), title: h.title.clone(), snippet: h.snippet.clone(),
+                    published_at: h.published_at.clone(), found_by: found,
+                })
+            }
+        }
+    }
+    all.sort_by { a, b =>
+        candidate_score(b).cmp(candidate_score(a))
+            .then(a.found_by[0].query_id.cmp(b.found_by[0].query_id))
+            .then(a.found_by[0].rank.cmp(b.found_by[0].rank))
+    }
+    all
+}
+
+priv fn pick_pages(searches: Vec<SearchStep>, max_pages: u64) -> PickStep needs { core.UrlGuard } {
+    let first: Vec<Candidate> = []
+    let later: Vec<Candidate> = []
+    let per_host: std.Map<str, u64> = std.Map.new()
+    let skipped_urls: u64 = 0
+    for c in merge_hits(searches) {
+        if core.UrlGuard.input(c.url, false).is_some() {
+            skipped_urls += 1
+            continue
+        }
+        let host = core.url_host(c.url)
+        let seen = per_host.lookup(host) ?? 0
+        per_host.insert(host, seen + 1)
+        if seen < 2 { first.push(c.clone()) } else { later.push(c.clone()) }
+    }
+    for c in later {
+        first.push(c.clone())
+    }
+    let keep = std.num.min(first.len(), max_pages + SPARE_PAGES)
+    let end = std.num.min(first.len(), keep + MAX_OTHER)
+    PickStep {
+        candidates: first.slice(0, keep),
+        other_results: [other_of(c) for c in first.slice(keep, end)],
+        skipped_urls,
+    }
+}
+
+priv fn search_once(ctx: Ctx, query: str, choice: core.Choice) -> SearchStep needs { core.Router } {
+    match try core.Router.search(core.SearchRequest { query: query.clone(), num_results: 10 }, choice_for(ctx, choice)) {
+        .Ok(a) => SearchStep {
+            query: query.clone(),
+            provider: .Some(a.provider.name()),
+            hits: a.value.clone(),
+            attempts: a.attempts.clone(),
+            cost_micro_usd: attempts_cost(a.attempts),
+        },
+        .Err(e) => SearchStep {
+            query: query.clone(),
+            attempts: attempts_of(e),
+            cost_micro_usd: attempts_cost(attempts_of(e)),
+            error: .Some(error_text(e)),
+        },
+    }
+}
+
+priv fn read_page(ctx: Ctx, candidate: u64, c: Candidate, wanted: Vec<str>) -> PageStep needs { core.Router } {
+    let choice = choice_for(ctx, core.Choice {})
+    match try core.Router.fetch(core.FetchRequest { url: c.url.clone(), format: .Markdown }, choice) {
+        .Ok(a) => PageStep {
+            candidate,
+            url: c.url.clone(),
+            final_url: a.value.final_url.clone(),
+            title: a.value.title.clone(),
+            published_at: a.value.published_at.clone(),
+            provider: a.provider.name(),
+            fetched_at_ms: a.fetched_at_ms,
+            total_chars: char_count(a.value.text),
+            quotes: pick_quotes(a.value.text, wanted),
+            cost_micro_usd: attempts_cost(a.attempts),
+            cost_exact: attempts_exact(a.attempts),
+            error: if a.value.text.trim().is_empty() { .Some("the page has no text") } else { .None },
+        },
+        .Err(e) => PageStep {
+            candidate,
+            url: c.url.clone(),
+            cost_micro_usd: attempts_cost(attempts_of(e)),
+            cost_exact: attempts_exact(attempts_of(e)),
+            error: .Some(error_text(e)),
+        },
+    }
+}
+
+priv fn text_or(a: Option<str>, b: Option<str>) -> Option<str> {
+    for x in [a.clone(), b.clone()] {
+        if x is .Some(t) {
+            if !t.trim().is_empty() {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn evidence(ctx: Ctx, req: core.ResearchRequest, searches: Vec<SearchStep>, pick: PickStep, pages: Vec<PageStep>, limit: Option<Limit>) -> EvidencePack {
+    let pack = EvidencePack {
+        kind: "research", question: req.question.clone(), queries: [], sources: [], other_results: [], failed_pages: [],
+        skipped_urls: pick.skipped_urls, limit_reached: limit_name(limit),
+        cost_usd: usd(ctx.spent), cost_exact: ctx.spent_exact,
+    }
+    for i in 0..searches.len() {
+        let s = searches[i].clone()
+        pack.cost_exact = pack.cost_exact && attempts_exact(s.attempts)
+        pack.queries.push(QueryReport { id: i + 1, query: s.query, provider: s.provider, results: s.hits.len(), error: s.error })
+    }
+    for p in pages {
+        pack.cost_exact = pack.cost_exact && p.cost_exact
+        if p.error is .Some(why) {
+            pack.failed_pages.push(FailedPage { url: p.url.clone(), error: why.clone() })
+            continue
+        }
+        let .Some(c) = pick.candidates.get_cloned(p.candidate) else { continue }
+        pack.sources.push(Source {
+            id: pack.sources.len() + 1,
+            url: p.final_url.clone() ?? p.url.clone(),
+            title: text_or(p.title, .Some(c.title.clone())),
+            published_at: text_or(p.published_at, c.published_at),
+            fetched_at: time_text(p.fetched_at_ms),
+            provider: p.provider.clone(),
+            found_by: c.found_by,
+            quotes: p.quotes.clone(),
+            total_chars: p.total_chars,
+        })
+    }
+    if limit.is_some() {
+        for i in pages.len()..pick.candidates.len() {
+            pack.other_results.push(other_of(pick.candidates[i]))
+        }
+    }
+    for o in pick.other_results {
+        pack.other_results.push(o.clone())
+    }
+    pack.other_results.truncate(std.num.min(pack.other_results.len(), MAX_OTHER))
+    pack
+}
+
+priv fn research(mut ctx: Ctx, req: core.ResearchRequest) -> Outcome
+    needs { core.Router, core.Store, core.UrlGuard, std.sys.Clock } fails { Left }
+{
+    ctx.max_cost = req.choice.max_cost_micro_usd
+    let limit: Option<Limit> = .None
+    let queries: Vec<str> = []
+    if saved<Vec<str>>(ctx, "queries") is .Some(old) {
+        queries = old
+    } else {
+        queries = make_queries(req, std.time.utc(std.sys.Clock.wall()).date.year.to_i64())
+        save(ctx, "queries", std.json.encode(queries))?
+    }
+
+    let searches: Vec<SearchStep> = []
+    for i in 0..queries.len() {
+        let name = "search:$i"
+        let step = saved<SearchStep>(ctx, name)
+        if step is .None {
+            limit = check(ctx, true)?
+            if limit.is_some() {
+                break
+            }
+            let fresh = search_once(ctx, queries[i], req.choice)
+            // A stop also ends the fallback after an empty answer.
+            if fresh.error.is_some() || fresh.hits.is_empty() {
+                leave_if_stopped(ctx)?
+            }
+            ctx.spent = ctx.spent.saturating_add(fresh.cost_micro_usd)
+            save(ctx, name, std.json.encode(fresh))?
+            step = .Some(fresh)
+        }
+        if step is .Some(s) {
+            searches.push(s.clone())
+        }
+    }
+    let found = searches.any { s => s.error.is_none() }
+    if limit == .Some(.StoppedTwice) && !found {
+        return failed(STOPPED_TWICE)
+    }
+    if limit.is_none() && !found {
+        let why = if searches.get_cloned(0) is .Some(s) { s.error ?? "" } else { "no query" }
+        return failed("every search failed: $why")
+    }
+
+    let max_pages = std.num.clamp(req.max_pages, 1, 10).to_u64()
+    let pick = saved<PickStep>(ctx, "pick") ?? pick_pages(searches, max_pages)
+    if limit.is_none() && saved<PickStep>(ctx, "pick").is_none() {
+        save(ctx, "pick", std.json.encode(pick))?
+    }
+
+    let about: Vec<str> = [req.question.clone()]
+    for q in queries {
+        about.push(q.clone())
+    }
+    let wanted = terms(about)
+    let pages: Vec<PageStep> = []
+    let read: u64 = 0
+    for i in 0..pick.candidates.len() {
+        if limit.is_some() || read >= max_pages {
+            break
+        }
+        let name = "page:$i"
+        let step = saved<PageStep>(ctx, name)
+        if step is .None {
+            limit = check(ctx, true)?
+            if limit.is_some() {
+                break
+            }
+            let fresh = read_page(ctx, i, pick.candidates[i], wanted)
+            if fresh.error.is_some() {
+                leave_if_stopped(ctx)?
+            }
+            ctx.spent = ctx.spent.saturating_add(fresh.cost_micro_usd)
+            save(ctx, name, std.json.encode(fresh))?
+            step = .Some(fresh)
+        }
+        if step is .Some(p) {
+            if p.error.is_none() {
+                read += 1
+            }
+            pages.push(p.clone())
+        }
+    }
+
+    let result = std.json.encode(evidence(ctx, req, searches, pick, pages, limit))
+    if limit is .Some(l) {
+        return Outcome {
+            status: if l == .Cancelled { .Cancelled } else { .Partial },
+            result: .Some(result),
+            error: if l == .StoppedTwice { .Some(STOPPED_TWICE.clone()) } else { .None },
+        }
+    }
+    if read == 0 && !pages.is_empty() {
+        return Outcome { status: .Partial, result: .Some(result), error: .Some("no page could be read") }
+    }
+    Outcome { status: .Completed, result: .Some(result) }
+}
