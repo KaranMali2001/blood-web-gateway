@@ -1,0 +1,38 @@
+{
+ "search_id": "r1",
+ "results": [
+  {
+   "url": "https://docs.python.org/3/library/asyncio-task.html?highlight=coroutine_threadsafe",
+   "title": "Coroutines and tasks — Python 3.15.2 documentation",
+   "publish_date": null,
+   "excerpts": [
+    "* The [`asyncio.TaskGroup`](#asyncio.TaskGroup) class provides a more modern\n  alternative to [`create_task()`](#asyncio.create_task) .\n  Using this API, the last example becomes:\n  \n  ```\n  async def main (): \n      async with asyncio . TaskGroup () as tg : \n          task1 = tg . create_task ( \n  "
+   ]
+  },
+  {
+   "url": "https://nalar.dev/structured-concurrency-python-asyncio-taskgroup",
+   "title": "Structured Concurrency in Python with asyncio.TaskGroup",
+   "publish_date": "2026-09-02",
+   "excerpts": [
+    "\n[](https://nalar.dev/)\n\nSearch articles\n\nSearching…\n\nNo articles found.\n\n[Indonesia](https://nalar.dev/id/) [English](https://nalar.dev/)\n\n[Python](https://nalar.dev/python/) / 6 min read\n\n# Structured Concurrency in Python with asyncio.TaskGroup\n\nUse asyncio.TaskGroup to run related Python tasks w"
+   ]
+  },
+  {
+   "url": "https://interviewsmate.com/learning/python/asynchronous-programming/task-groups",
+   "title": "Python asyncio TaskGroup: Safer Concurrency with except*",
+   "publish_date": null,
+   "excerpts": [
+    "[Interview's Mate Python Learning](https://interviewsmate.com/home/?section=learning)\n\nAsynchronous programming · Lesson 8 of 17 Advanced\n\n# Task groups: asyncio.TaskGroup\n\n`asyncio.TaskGroup` runs a set of tasks inside an `async with` block and guarantees that all of them have finished - successful"
+   ]
+  }
+ ],
+ "warnings": null,
+ "usage": [
+  {
+   "name": "sku_search",
+   "count": 1
+  }
+ ],
+ "metadata": null,
+ "session_id": "r1"
+}

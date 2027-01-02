@@ -7,19 +7,14 @@ priv struct Body<T> {
     not_applied: Vec<str>,
     dropped: u32,
     maybe_provider_cached: bool,
+    age: core.PageAge,
     fallback_used: bool,
+    account: str,
+    level: str,
 }
 
 priv fn hash(text: str) -> str {
     std.enc.hex_32(std.hash.blake3(std.bytes.of_str(text)))
-}
-
-priv fn names(list: Vec<core.ProviderId>) -> str {
-    let out: Vec<str> = []
-    for p in list {
-        out.push(p.name())
-    }
-    std.text.join(out, ",")
 }
 
 priv fn domains(list: Vec<str>) -> str {
@@ -31,33 +26,45 @@ priv fn domains(list: Vec<str>) -> str {
     std.text.join(out, ",")
 }
 
-priv fn choice_key(c: core.Choice) -> str {
-    let named = if c.provider is .Some(p) { p.name() } else { "-" }
-    "${std.json.encode(c.mode)}\n$named\n${std.json.encode(c.policy)}\n${names(c.fallback)}"
+priv fn choice_key(level: str, c: core.Choice) -> str {
+    "$level\n${c.only_account ?? "-"}"
 }
 
-priv fn search_key(cfg: Config, req: core.SearchRequest, c: core.Choice) -> str {
+/// Where a saved answer for this request may be. A premium one will do for a normal search, and not the other way round.
+priv fn search_keys(cfg: Config, req: core.SearchRequest, c: core.Choice) -> Vec<str> {
+    let out = [search_key(cfg, req, c.level, c)]
+    if c.level == "normal" {
+        out.push(search_key(cfg, req, "premium", c))
+    }
+    out
+}
+
+/// `level` is the one that answered.
+priv fn search_key(cfg: Config, req: core.SearchRequest, level: str, c: core.Choice) -> str {
     let country = std.text.ascii_lower_str(req.country ?? "-")
     let language = std.text.ascii_lower_str(req.language ?? "-")
     let fresh = if req.freshness_days is .Some(d) { "$d" } else { "-" }
     let parts: Vec<str> = [
-        "s", cfg.cache_version.clone(), req.query.clone(), choice_key(c), "${req.num_results}",
+        "s", cfg.cache_version.clone(), req.query.clone(), choice_key(level, c), "${req.num_results}",
         country, language, fresh, domains(req.include_domains), domains(req.exclude_domains),
+        std.json.encode(req.mode),
     ]
     hash(std.text.join(parts, "\n"))
 }
 
-priv fn page_key(cfg: Config, req: core.FetchRequest, c: core.Choice) -> str {
+priv fn page_key(cfg: Config, req: core.FetchRequest, level: str, c: core.Choice) -> str {
     let parts: Vec<str> = [
-        "f", cfg.cache_version.clone(), core.clean_url(req.url), choice_key(c),
-        std.json.encode(req.format), "${req.browser}",
+        "f", cfg.cache_version.clone(), core.clean_url(req.url), choice_key(level, c),
+        std.json.encode(req.format), "${req.browser}", std.json.encode(req.mode),
     ]
     hash(std.text.join(parts, "\n"))
 }
 
-/// Calls with the same key at the same moment share one provider call.
+/// Calls with the same key at the same moment share one provider call, whoever they are for. `line` and `late` are in
+/// it, so nobody waits longer than promised.
 priv fn flight_key(op: core.Operation, request_json: str, c: core.Choice) -> str {
-    hash("${op_name(op)}\n$request_json\n${std.json.encode(core.Choice { job_id: .None, ..c.clone() })}")
+    let max = if c.max_cost_micro_usd is .Some(n) { "$n" } else { "-" }
+    hash("${op_name(op)}\n$request_json\n${choice_key(c.level, c)}\n$max\n${std.json.encode(c.line)}\n${c.late}")
 }
 
 priv fn is_word_byte(b: u8) -> bool {
@@ -91,25 +98,61 @@ priv fn search_ttl_ms(cfg: Config, req: core.SearchRequest) -> i64 {
     if (req.freshness_days ?? 8) <= 7 || is_time_sensitive(req.query) { cfg.time_sensitive_ttl_ms } else { cfg.search_ttl_ms }
 }
 
-priv fn cached<T: std.Json + std.Storable>(key: str, max_age_s: Option<u64>, c: core.Choice) -> Option<core.Answer<T>> needs { core.Store, std.sys.Clock } {
-    let found = try core.Store.cache_get(key, max_age_s, wall_ms())
-    let .Ok(.Some(e)) = move found else { return .None }
-    if c.mode == .Only && c.provider != .Some(e.provider) {
-        return .None
+priv enum Looked<T: std.Storable> {
+    Found { answer: core.Answer<T> },
+    Missed { why: core.CacheResult },
+}
+
+/// The first saved answer that will do. `fits` may refuse one for its own age.
+priv fn look_up<T: std.Json + std.Storable>(keys: Vec<str>, max_age_s: Option<u64>, fits: |core.Answer<T>| -> bool) -> Looked<T> needs { core.Store, std.sys.Clock } {
+    let why: core.CacheResult = .Miss
+    for key in keys {
+        let now_ms = wall_ms()
+        // The age is checked here, because the store doesn't say whether an entry was missing or too old.
+        let found = try core.Store.cache_get(key, .None, now_ms)
+        // A store that is slow or stopped would only cost the same wait again for the next key.
+        if found is .Err(.Timeout) || found is .Err(.Stopped) { break }
+        let .Ok(.Some(e)) = move found else { continue }
+        let saved_ms = std.num.max(now_ms.saturating_sub(e.stored_at_ms), 0).to_u64()
+        if max_age_s is .Some(max) {
+            if saved_ms > max.saturating_mul(1_000) {
+                why = .Expired
+                continue
+            }
+        }
+        let decoded = try std.json.decode<Body<T>>(e.body_json)
+        let .Ok(b) = move decoded else { continue }
+        let answer = core.Answer {
+            value: move b.value,
+            provider: e.provider,
+            account: b.account.clone(),
+            level: b.level.clone(),
+            fallback_used: b.fallback_used,
+            from_cache: true,
+            cache: if e.from_search { .FromSearch } else { .Hit },
+            fetched_at_ms: e.stored_at_ms,
+            maybe_provider_cached: b.maybe_provider_cached,
+            age: aged(b.age, saved_ms.to_i64()),
+            post_filtered: move b.post_filtered,
+            not_applied: move b.not_applied,
+            dropped: b.dropped,
+        }
+        if fits(answer) {
+            return .Found { answer: move answer }
+        }
+        why = .Expired
     }
-    let decoded = try std.json.decode<Body<T>>(e.body_json)
-    let .Ok(b) = move decoded else { return .None }
-    .Some(core.Answer {
-        value: move b.value,
-        provider: e.provider,
-        fallback_used: b.fallback_used,
-        from_cache: true,
-        fetched_at_ms: e.stored_at_ms,
-        maybe_provider_cached: b.maybe_provider_cached,
-        post_filtered: move b.post_filtered,
-        not_applied: move b.not_applied,
-        dropped: b.dropped,
-    })
+    .Missed { why }
+}
+
+/// The age of a copy that has been saved for `saved_ms`.
+priv fn aged(age: core.PageAge, saved_ms: i64) -> core.PageAge {
+    let saved_s = std.num.max(saved_ms, 0).to_u64().saturating_add(999) / 1_000
+    match age {
+        .Live => .UpTo { seconds: saved_s },
+        .UpTo { seconds } => .UpTo { seconds: seconds.saturating_add(saved_s) },
+        .Unknown => .Unknown,
+    }
 }
 
 priv fn body_of<T: std.Json + std.Clone>(a: core.Answer<T>) -> str {
@@ -119,40 +162,24 @@ priv fn body_of<T: std.Json + std.Clone>(a: core.Answer<T>) -> str {
         not_applied: a.not_applied.clone(),
         dropped: a.dropped,
         maybe_provider_cached: a.maybe_provider_cached,
+        age: a.age,
         fallback_used: a.fallback_used,
+        account: a.account.clone(),
+        level: a.level.clone(),
     })
 }
 
-/// Everyone with a result in a merged answer, except the provider it is saved under.
-priv fn contributors(a: core.Answer<Vec<core.SearchHit>>) -> Vec<core.ProviderId> {
-    let out: Vec<core.ProviderId> = []
-    for h in a.value {
-        let from: Vec<core.ProviderId> = [h.provider]
-        for s in h.also {
-            from.push(s.provider)
-        }
-        for p in from {
-            if p != a.provider && !out.contains(p) {
-                out.push(p)
-            }
-        }
-    }
-    out
-}
-
-priv fn save_search(cfg: Config, key: str, req: core.SearchRequest, policy: core.FallbackPolicy, a: core.Answer<Vec<core.SearchHit>>) needs { core.Store } {
-    let low = policy == .OnLowQuality && a.value.len() < enough_hits(req.num_results)
-    if cfg.cache_enabled && !a.value.is_empty() && !low {
+priv fn save_search(cfg: Config, key: str, req: core.SearchRequest, a: core.Answer<Vec<core.SearchHit>>) needs { core.Store } {
+    if cfg.cache_enabled && !a.value.is_empty() {
         let _ = try core.Store.cache_put(core.CacheEntry {
-            key: key.clone(), operation: .Search, provider: a.provider, also: contributors(a), query: req.query.clone(), body_json: body_of(a),
+            key: key.clone(), operation: .Search, provider: a.provider, query: req.query.clone(), body_json: body_of(a),
             stored_at_ms: a.fetched_at_ms, expires_at_ms: a.fetched_at_ms + search_ttl_ms(cfg, req),
         })
     }
 }
 
-priv fn save_page(cfg: Config, key: str, url: str, policy: core.FallbackPolicy, a: core.Answer<core.FetchedPage>) needs { core.Store } {
-    let low = policy == .OnLowQuality && is_short(a.value.text)
-    if cfg.cache_enabled && !is_blank(a.value.text) && a.dropped == 0 && !low {
+priv fn save_page(cfg: Config, key: str, url: str, a: core.Answer<core.FetchedPage>) needs { core.Store } {
+    if cfg.cache_enabled && !is_blank(a.value.text) && a.dropped == 0 {
         let clean = core.clean_url(url)
         let _ = try core.Store.cache_put(core.CacheEntry {
             key: key.clone(), operation: .Fetch, provider: a.provider, domain: core.url_host(clean), url: clean, body_json: body_of(a),
@@ -161,10 +188,31 @@ priv fn save_page(cfg: Config, key: str, url: str, policy: core.FallbackPolicy, 
     }
 }
 
-priv fn is_blank(text: str) -> bool {
-    text.trim().is_empty()
+priv const MAX_PAGES_FROM_SEARCH: u64 = 10
+priv const MAX_CHARS_FROM_SEARCH: u64 = 200_000
+
+/// Saved where a plain page read looks, so a page that is read later takes its place.
+priv fn save_pages_from_search(cfg: Config, a: core.Answer<Vec<core.SearchHit>>, pages: Vec<core.SearchPage>) needs { core.Store, core.UrlGuard } {
+    if !cfg.cache_enabled { return }
+    let entries: Vec<core.CacheEntry> = []
+    for p in pages {
+        if entries.len() == MAX_PAGES_FROM_SEARCH { break }
+        if !p.complete || is_blank(p.text) || std.text.char_count(p.text) > MAX_CHARS_FROM_SEARCH { continue }
+        if core.UrlGuard.input(p.url, false) is .Some(_) { continue }
+        let url = core.clean_url(p.url)
+        let page = core.Answer {
+            value: core.FetchedPage { title: p.title.clone(), text: p.text.clone(), url: p.url.clone(), published_at: p.published_at.clone() },
+            provider: a.provider, account: a.account.clone(), fetched_at_ms: a.fetched_at_ms, maybe_provider_cached: true, age: p.age,
+        }
+        entries.push(core.CacheEntry {
+            key: page_key(cfg, core.FetchRequest { url: p.url.clone() }, page.level, core.Choice {}),
+            operation: .Fetch, provider: a.provider, domain: core.url_host(url), url, body_json: body_of(page),
+            stored_at_ms: a.fetched_at_ms, expires_at_ms: a.fetched_at_ms + cfg.page_ttl_ms,
+        })
+    }
+    if !entries.is_empty() { core.Store.cache_put_from_search(entries) }
 }
 
-priv fn is_short(text: str) -> bool {
-    std.text.char_count(text) < 200
+priv fn is_blank(text: str) -> bool {
+    text.trim().is_empty()
 }

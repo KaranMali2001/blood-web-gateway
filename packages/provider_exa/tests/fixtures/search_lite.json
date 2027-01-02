@@ -1,0 +1,18 @@
+{
+ "resolvedSearchType": "",
+ "results": [
+  {
+   "title": "Widgets and tasks — Sample 3.15.3 documentation",
+   "url": "https://docs.example.com/3/library/widget-task.html",
+   "publishedDate": "2026-11-20T00:00:00.000Z",
+   "highlights": [
+    "- The `widgets.WidgetGroup` class is the newer way to start several `make_widget()` calls. With it, the example above becomes:\n\n```\nasync def main():\n    async with widgets.WidgetGroup() as group:\n        first = group.make_widget(\n            paint_after(1, 'red'))\n\n        second = group.make_widg"
+   ]
+  }
+ ],
+ "searchTime": 210,
+ "costDollars": {
+  "total": 0.004
+ },
+ "requestId": "r1"
+}

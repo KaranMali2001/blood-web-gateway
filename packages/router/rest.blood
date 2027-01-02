@@ -1,0 +1,153 @@
+namespace router
+
+priv const REST_MS: i64 = 60_000
+priv const REST_AFTER: u32 = 5
+priv const LIMITED_MS: u64 = 5_000
+
+priv const ALL_OPERATIONS: Vec<core.Operation> = [.Search, .Fetch, .Map, .Crawl]
+
+@derive(Copy)
+priv enum StateChange {
+    Keep,
+    Failure,
+    Off { until_ms: i64 },
+}
+
+priv fn rest_of(s: State, account: str, op: core.Operation) -> core.ProviderState {
+    s.rests.get_cloned((account.clone(), op)) ?? core.ProviderState {}
+}
+
+/// Reads every saved rest and block. Later changes must go through `change_rests`, because the store is not read again.
+/// The first call does this itself when the daemon has not.
+pub fn load_rests(state: std.sync.Shared<std.sync.Mutex<State>>, accounts: Vec<core.Account>) needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    for a in accounts {
+        let paid = paid_until_ms(a.id, wall_ms())?
+        for op in ALL_OPERATIONS {
+            let saved = core.Store.provider_state(a.id, op)?
+            std.sync.Shared.with_mutex(state) { mut s =>
+                if !s.rests.contains((a.id.clone(), op)) {
+                    s.rests.insert((a.id.clone(), op), saved)
+                }
+            }
+        }
+        if paid is .Some(until_ms) {
+            std.sync.Shared.with_mutex(state) { mut s => s.paid.insert(a.id.clone(), until_ms) }
+        }
+    }
+    std.sync.Shared.with_mutex(state) { mut s => s.loaded = true }
+}
+
+priv fn need_rests(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>) needs { core.Store, std.sys.Clock } fails { core.GatewayError } {
+    let loaded = std.sync.Shared.with_mutex(state) { mut s => s.loaded }
+    if !loaded {
+        load_rests(state, cfg.accounts) catch { _ => fail ledger_down() }
+    }
+}
+
+/// Changes one account's rest for every operation, in memory and then in the store. Call `load_rests` first.
+pub fn change_rests(state: std.sync.Shared<std.sync.Mutex<State>>, account: str, change: |core.ProviderState| -> core.ProviderState) needs { core.Store } {
+    change_some(state, account, ALL_OPERATIONS, change)
+}
+
+priv fn change_some(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    account: str,
+    ops: Vec<core.Operation>,
+    change: |core.ProviderState| -> core.ProviderState,
+) needs { core.Store } {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        for op in ops {
+            let old = rest_of(s, account, op)
+            let new = change(old)
+            if new != old {
+                s.rests.insert((account.clone(), op), new)
+                if !s.unsaved.contains((account.clone(), op)) {
+                    s.unsaved.push((account.clone(), op))
+                }
+            }
+        }
+    }
+    save_rests(state)
+}
+
+/// One call saves at a time, and it also saves what others change meanwhile. So an older rest never replaces a newer one.
+priv fn save_rests(state: std.sync.Shared<std.sync.Mutex<State>>) needs { core.Store } {
+    loop {
+        let next: Option<((str, core.Operation), core.ProviderState)> = std.sync.Shared.with_mutex(state) { mut s =>
+            if s.saving || s.unsaved.is_empty() {
+                .None
+            } else {
+                let key = s.unsaved[0].clone()
+                let _ = s.unsaved.try_remove(0)
+                s.saving = true
+                .Some((key.clone(), rest_of(s, key.0, key.1)))
+            }
+        }
+        let .Some(((account, op), rest)) = next else { return }
+        defer std.sync.Shared.with_mutex(state) { mut s => s.saving = false }
+        let _ = try core.Store.set_provider_state(account, op, rest)
+    }
+}
+
+priv fn record_success(state: std.sync.Shared<std.sync.Mutex<State>>, account: str, op: core.Operation) needs { core.Store, std.sys.Clock } {
+    let now_ms = wall_ms()
+    change_some(state, account, [op]) { old => if old.off_until_ms <= now_ms { core.ProviderState {} } else { old } }
+}
+
+priv fn record_failure(
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    account: str,
+    ops: Vec<core.Operation>,
+    kind: core.ErrorKind,
+    change: StateChange,
+) needs { core.Store, std.sys.Clock } {
+    if change is .Keep {
+        return
+    }
+    let now_ms = wall_ms()
+    change_some(state, account, ops) { old => next_state(old, kind, change, now_ms) }
+}
+
+priv fn is_trouble(kind: core.ErrorKind) -> bool {
+    match kind {
+        .ServerError | .ConnectFailed | .Timeout | .BadReply | .RateLimited => true,
+        _ => false,
+    }
+}
+
+priv fn note_trouble(state: std.sync.Shared<std.sync.Mutex<State>>, account: str, op: core.Operation) needs { std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(state) { mut s => s.trouble.insert((account.clone(), op), now_ns) }
+}
+
+priv fn change_for(cfg: Config, account: str, e: core.ProviderError, now_ms: i64) -> StateChange {
+    match e.kind {
+        .Refused | .BadRequest | .Unsupported => .Keep,
+        .ConnectFailed | .ServerError | .BadReply => .Failure,
+        .Timeout => if is_2xx(e.http_status) { .Keep } else { .Failure },
+        .Other => if is_dead_page(e) { .Keep } else { .Failure },
+        .RateLimited => {
+            let wait = std.num.min(e.retry_after_ms ?? LIMITED_MS, std.i64.MAX.to_u64())
+            .Off { until_ms: now_ms.saturating_add(wait.to_i64()) }
+        },
+        .QuotaExhausted => .Off { until_ms: next_period_ms(cfg.limits, account, now_ms) },
+        .AuthInvalid => .Off { until_ms: std.i64.MAX },
+    }
+}
+
+/// Never shortens a rest that is already longer.
+priv fn next_state(old: core.ProviderState, kind: core.ErrorKind, change: StateChange, now_ms: i64) -> core.ProviderState {
+    let (failures, until_ms): (u32, i64) = match change {
+        .Keep => (old.failures, 0),
+        .Off { until_ms } => (old.failures, until_ms),
+        .Failure => {
+            let n = old.failures.saturating_add(1)
+            (n, if n >= REST_AFTER { now_ms.saturating_add(REST_MS) } else { 0 })
+        },
+    }
+    if until_ms > old.off_until_ms || (kind == .AuthInvalid && until_ms == old.off_until_ms) {
+        core.ProviderState { failures, off_until_ms: until_ms, reason: .Some(kind) }
+    } else {
+        core.ProviderState { failures, ..old }
+    }
+}

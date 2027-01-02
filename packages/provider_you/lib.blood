@@ -52,7 +52,7 @@ pub fn capabilities() -> core.Capabilities {
             supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
             max_results: MAX_RESULTS, max_parallel: 4, per_minute: .Some(600),
         },
-        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4 },
+        fetch: core.OpCaps { supported: true, max_results: 1, max_parallel: 4, min_age_s: .Some(0) },
     }
 }
 
@@ -114,6 +114,7 @@ priv fn item_text(item: Item) -> Option<str> {
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.You, req.mode, [])?
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let send_include = !include.is_empty() && include.len() <= MAX_INCLUDE
@@ -163,13 +164,13 @@ pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<V
     core.Reply {
         value: provider_kit.top_hits(guarded.hits.clone(), wanted), usage: billed(res), request_id,
         post_filtered: guarded.post_filtered.clone(), not_applied, dropped: dropped + guarded.dropped,
-        maybe_provider_cached: req.force_refresh || req.max_age_s.is_some(),
+        maybe_provider_cached: true,
     }
 }
 
 pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    provider_kit.check_mode(.You, req.mode, [])?
     if req.browser { fail provider_kit.unsupported("browser") }
-    let want_fresh = req.force_refresh || req.max_age_s.is_some()
 
     let formats: Vec<str> = ["markdown"]
     let full_page = std.json.object()
@@ -177,7 +178,7 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
     let ask = std.json.object()
     ask.push("url", provider_kit.json_value(req.url))
     ask.push("full_page", full_page.finish())
-    if want_fresh { ask.push("extraction_source", provider_kit.json_value("fetch")) }
+    ask.push("extraction_source", provider_kit.json_value("fetch"))
     ask.push("parse_effort", provider_kit.json_value("lite"))
     ask.push("timeout", provider_kit.json_value(std.num.clamp(req.timeout_ms / 1_000, 2, 100)))
 
@@ -194,7 +195,7 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
         value: core.FetchedPage { title: provider_kit.non_empty(got.title), text, url: req.url.clone(), final_url: provider_kit.non_empty(got.url).filter { u => u != req.url } },
         usage: billed(res),
         not_applied: if req.format == .Text { ["format"] } else { [] },
-        maybe_provider_cached: !want_fresh,
+        age: .Live,
     }
 }
 

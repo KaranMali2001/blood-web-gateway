@@ -1,0 +1,58 @@
+namespace core
+
+priv struct CancelState {
+    cancelled: bool,
+    wake: Option<std.sync.Shared<std.sync.Semaphore>>,
+}
+
+/// Stops one call, also from another thread. Each thread has its own handle from `share` and ends it with `release`.
+pub struct Cancel {
+    priv state: std.sync.Shared<std.sync.Mutex<CancelState>>,
+}
+
+pub fn Cancel.new() -> Cancel {
+    Cancel { state: std.sync.Shared.new_mutex<CancelState>(CancelState { cancelled: false, wake: .None }) }
+}
+
+pub fn Cancel.share(c: Cancel) -> Cancel {
+    Cancel { state: c.state.share() }
+}
+
+pub fn Cancel.release(move c: Cancel) {
+    let Cancel { state } = move c
+    std.sync.Shared.release_mutex_with(move state) { move s =>
+        let CancelState { cancelled: _, wake } = move s
+        end_wake(move wake)
+    }
+}
+
+/// May be called more than once.
+pub fn Cancel.cancel(c: Cancel) {
+    std.sync.Shared.with_mutex(c.state) { mut s =>
+        if !s.cancelled {
+            s.cancelled = true
+            if s.wake is .Some(w) { std.sync.Shared.with(w) { x => x.release(1) } }
+        }
+    }
+}
+
+pub fn Cancel.is_cancelled(c: Cancel) -> bool {
+    std.sync.Shared.with_mutex(c.state) { mut s => s.cancelled }
+}
+
+/// Runs `wait`. A cancel before or during it gives `wake` one permit, so `wait` must take one from `wake` and then ask
+/// `is_cancelled`. One wait at a time per call.
+pub fn Cancel.waking<R>(c: Cancel, wake: std.sync.Shared<std.sync.Semaphore>, wait: || -> R) -> R {
+    let old = std.sync.Shared.with_mutex(c.state) { mut s =>
+        if s.cancelled { std.sync.Shared.with(wake) { x => x.release(1) } }
+        std.mem.replace(mut s.wake, .Some(wake.share()))
+    }
+    end_wake(move old)
+    let out = wait()
+    end_wake(std.sync.Shared.with_mutex(c.state) { mut s => std.mem.replace(mut s.wake, .None) })
+    out
+}
+
+priv fn end_wake(move wake: Option<std.sync.Shared<std.sync.Semaphore>>) {
+    if move wake is .Some(w) { std.sync.Shared.release(move w) }
+}

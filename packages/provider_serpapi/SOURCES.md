@@ -16,3 +16,5 @@ Seen live on 1 Jan 2027:
 - `as_qdr=d7` with one `site:` and one `-site:` term returned 10 results, and the domain guard removed none.
 
 Fixtures are written from the docs samples, not copied from live replies.
+
+Read again on 1 Jan 2027: the free plan has "50 throughput per hour" and 250 searches a month.

@@ -4,6 +4,7 @@ priv const MAX_RESULTS: u32 = 20
 priv const MAX_INCLUDE: u64 = 300
 priv const MAX_EXCLUDE: u64 = 150
 priv const MAX_SITE_BYTES: u64 = 16_777_216
+priv const PAGE_MILLI_CREDITS: u64 = 200
 
 @derive(std.Json, Copy)
 priv struct Spent { credits: Option<f64> }
@@ -40,10 +41,11 @@ pub fn capabilities() -> core.Capabilities {
 
 /// The most this search can cost.
 pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
-    [credits(1, false)]
+    [core.Usage.credits(1, false)]
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.Tavily, req.mode, [])?
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let sent = provider_kit.SentDomains { include: include.len() <= MAX_INCLUDE, exclude: exclude.len() <= MAX_EXCLUDE }
@@ -97,11 +99,13 @@ pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<V
     }
 }
 
+/// Five pages cost one credit. The reply says 0 or a whole credit for one page, never its share, so it is not used.
 pub fn estimate_fetch(_req: core.FetchRequest) -> Vec<core.Usage> {
-    [credits(1, false)]
+    [core.Usage { unit: .MilliCredit, amount: PAGE_MILLI_CREDITS, exact: false }]
 }
 
 pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<core.FetchedPage> needs { http.Client } fails { core.ProviderError } {
+    provider_kit.check_mode(.Tavily, req.mode, [])?
     if req.browser { fail provider_kit.unsupported("browser") }
     let urls: Vec<str> = [req.url.clone()]
     let ask = std.json.object()
@@ -133,7 +137,7 @@ pub fn fetch(cfg: core.ProviderConfig, req: core.FetchRequest) -> core.Reply<cor
             title: provider_kit.non_empty(page.title), text, url: req.url.clone(), final_url,
             published_at: provider_kit.non_empty(page.published_date),
         },
-        usage: spent(got.usage),
+        usage: estimate_fetch(req),
         request_id: provider_kit.non_empty(got.request_id),
         maybe_provider_cached: true,
     }
@@ -143,8 +147,8 @@ pub fn estimate_crawl(op: core.Operation, req: core.CrawlRequest) -> Vec<core.Us
     let pages = std.num.max(req.max_pages, 1).to_u64()
     let map_cost = (pages + 9) / 10
     match op {
-        .Map => [credits(map_cost, false)],
-        .Crawl => [credits(map_cost + (pages + 4) / 5, false)],
+        .Map => [core.Usage.credits(map_cost, false)],
+        .Crawl => [core.Usage.credits(map_cost + (pages + 4) / 5, false)],
         .Search | .Fetch => [],
     }
 }
@@ -188,7 +192,7 @@ pub fn official_quota(cfg: core.ProviderConfig) -> core.OfficialQuota needs { ht
     if got.key is .Some(k) {
         if k.limit is .Some(cap) { left = std.num.min(left, cap.saturating_sub(k.usage ?? 0)) }
     }
-    core.OfficialQuota { unit: .Credit, remaining: left, used: .Some(used) }
+    core.OfficialQuota { unit: .MilliCredit, remaining: left.saturating_mul(core.MILLI_PER_CREDIT), used: .Some(used.saturating_mul(core.MILLI_PER_CREDIT)) }
 }
 
 priv fn call(url: str, body: str, timeout_ms: u64) -> provider_kit.Call {
@@ -222,14 +226,9 @@ priv fn special(status: u16, _body: str) -> Option<core.ErrorKind> {
     }
 }
 
-priv fn credits(amount: u64, exact: bool) -> core.Usage {
-    core.Usage { unit: .Credit, amount, exact }
-}
-
 /// Tavily reports 0 until enough pages add up to one credit, so 0 means unknown, not free.
 priv fn spent(usage: Option<Spent>) -> Vec<core.Usage> {
     let .Some(u) = usage else { return [] }
-    let n = u.credits ?? 0.0
-    if !(n > 0.0) || n > 1_000_000.0 { return [] }
-    [credits(n.ceil().to_u64(), true)]
+    let amount = provider_kit.milli_credits(u.credits ?? 0.0) ?? 0
+    if amount == 0 { [] } else { [core.Usage { unit: .MilliCredit, amount, exact: true }] }
 }

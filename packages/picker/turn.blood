@@ -1,0 +1,96 @@
+namespace picker
+
+/// The highest share the settings accept, on full pace.
+const MAX_WEIGHT: u64 = 1_000 * 10_000
+
+@derive(std.Eq, std.Show)
+pub struct Weighted {
+    pub account: str,
+    pub mode: Option<str> = .None,
+    /// The effective share: share times pace, where a pace of 10,000 is full.
+    pub weight: u64,
+}
+
+/// Whose turn it is among the members of one level.
+pub struct Turn {
+    priv score: std.Map<(str, str), i64> = std.Map.new(),
+}
+
+pub fn Turn.new() -> Turn {
+    Turn {}
+}
+
+/// A member whose share is not lowered.
+pub fn Weighted.full(m: core.Member) -> Weighted {
+    Weighted { account: m.account.clone(), mode: m.mode.clone(), weight: m.share.to_u64() * 10_000 }
+}
+
+/// A member whose share is lowered when its account spends faster than its month passes.
+/// A limit without a record in the same unit lowers nothing.
+pub fn Weighted.paced(m: core.Member, limits: Vec<core.Limit>, records: Vec<core.QuotaRecord>, now_ms: i64) -> Weighted {
+    let pace: u32 = 10_000
+    let empty = false
+    for l in limits {
+        if l.account != m.account { continue }
+        if l.reset is .Once { at_ms } {
+            if at_ms > 0 && at_ms <= now_ms { empty = true }
+        }
+        for r in records {
+            if r.account != l.account || r.unit != l.unit { continue }
+            if r.left == 0 { empty = true }
+            if l.reset.next_period_ms(now_ms) is .Some(next) {
+                let start = l.reset.period_start_ms(now_ms)
+                let time_left = ((next - now_ms) * 10_000 / (next - start)).to_u32()
+                pace = std.num.min(pace, pace_bp(r.left, r.limit, time_left))
+            }
+        }
+    }
+    let w = Weighted.full(m)
+    w.weight = if empty { 0 } else { std.num.max(m.share.to_u64() * pace.to_u64(), 1) }
+    w
+}
+
+/// 10,000 is on pace or better.
+pub fn pace_bp(left: u64, limit: u64, left_of_period_bp: u32) -> u32 {
+    if limit == 0 { return 0 }
+    let have = std.num.min(left, limit)
+    let part_left = if have > std.u64.MAX / 10_000 { have / (limit / 10_000) } else { have * 10_000 / limit }
+    let time_left = std.num.max(left_of_period_bp, 100).to_u64()
+    std.num.min(part_left * 10_000 / time_left, 10_000).to_u32()
+}
+
+/// Smooth weighted round robin, as in nginx. Returns an index into `members`, which may be a part of the level.
+pub fn Turn.pick(mut t: Turn, members: Vec<Weighted>, available: |Weighted| -> bool) -> Option<u64> {
+    let best: Option<(u64, i64)> = .None
+    let sum: i64 = 0
+    for i in 0..members.len() {
+        let m = members[i]
+        if m.weight == 0 || !available(m) { continue }
+        let w = std.num.min(m.weight, MAX_WEIGHT).to_i64()
+        let score = (t.score.get_cloned(key(m)) ?? 0).saturating_add(w)
+        t.score.insert(key(m), score)
+        sum = sum.saturating_add(w)
+        let better = if best is .Some(b) { score > b.1 } else { true }
+        if better { best = .Some((i, score)) }
+    }
+    if best is .Some(b) {
+        t.score.insert(key(members[b.0]), b.1.saturating_sub(sum))
+        return .Some(b.0)
+    }
+    .None
+}
+
+/// Call with every member of the level when weights change, never with a part of it: others lose their score.
+pub fn Turn.reweigh(mut t: Turn, members: Vec<Weighted>) {
+    let sum: i64 = 0
+    for m in members { sum = sum.saturating_add(std.num.min(m.weight, MAX_WEIGHT).to_i64()) }
+    let kept: std.Map<(str, str), i64> = std.Map.new()
+    for m in members {
+        if t.score.get_cloned(key(m)) is .Some(s) { kept.insert(key(m), std.num.clamp(s, -sum, sum)) }
+    }
+    t.score = kept
+}
+
+priv fn key(m: Weighted) -> (str, str) {
+    (m.account.clone(), m.mode.clone() ?? "")
+}

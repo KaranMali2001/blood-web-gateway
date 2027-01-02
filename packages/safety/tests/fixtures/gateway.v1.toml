@@ -1,0 +1,94 @@
+# Copy to ~/.config/blood-web-gateway/gateway.toml.
+# Keys go in secrets.json in the same folder (scripts/import_keys.py), never here.
+# A misspelled key is not noticed: its default is used. Check gateway_status after a change.
+# An empty list means the default list. To turn a provider off, set enabled = false.
+
+[daemon]
+port = 43127
+workers = 16
+call_timeout_ms = 45000
+attempt_timeout_ms = 15000
+
+[routing]
+search = ["exa", "octen", "brave", "you", "tavily", "firecrawl", "serpapi", "brightdata", "jina"]
+fetch = ["tavily", "exa", "you", "firecrawl", "jina"]
+fetch_browser = ["firecrawl"]
+crawl = ["firecrawl", "tavily"]
+max_attempts = 3
+allow_paid = false
+
+[cache]
+enabled = true
+max_bytes = 1073741824
+time_sensitive_ttl = "10m"
+search_ttl = "1h"
+page_ttl = "6h"
+
+# A provider stops at its cap. Each limit:
+#   unit          "usd", "credit", "request" or "token"
+#   cap           the most to use in one period
+#   usd_per_unit  the price of one unit; 1.0 for "usd"
+#   period        "month" (renews on the 1st, UTC), "month_day" (renews on `day`) or "once"
+#   expires       only with "once", as "YYYY-MM-DD"; leave it out when the credit never expires
+
+# $7 per 1,000 searches; the free $10 renews on the 1st.
+# https://exa.ai/pricing, https://exa.ai/docs/admin/billing (checked 1 Jan 2027)
+[providers.exa]
+enabled = true
+limits = [{ unit = "usd", period = "month", cap = 10.0, usd_per_unit = 1.0 }]
+
+# $1 per 1,000 searches; $5 given once. Octen does not say whether it expires, so it is set to never.
+# https://octen.ai/pricing (checked 1 Jan 2027)
+[providers.octen]
+enabled = true
+limits = [{ unit = "usd", period = "once", cap = 5.0, usd_per_unit = 1.0 }]
+
+# $0.008 per credit; 1,000 free credits a month.
+# https://docs.tavily.com/documentation/api-credits (checked 1 Jan 2027)
+[providers.tavily]
+enabled = true
+limits = [{ unit = "credit", period = "month", cap = 1000, usd_per_unit = 0.008 }]
+
+# $5 per 1,000 requests; the free $5 a month covers 1,000.
+# https://brave.com/search/api/ (checked 1 Jan 2027)
+[providers.brave]
+enabled = true
+limits = [{ unit = "request", period = "month", cap = 1000, usd_per_unit = 0.005 }]
+
+# A new account gets $10 once, and it ends 90 days after it is granted.
+# Put in the end date of your own credit: after `expires` the provider stops.
+# https://you.com/docs/administration/billing (checked 1 Jan 2027)
+[providers.you]
+enabled = true
+limits = [{ unit = "usd", period = "once", expires = "2027-04-01", cap = 10.0, usd_per_unit = 1.0 }]
+
+# $0.05 per million tokens; a free key comes with 10 million, once, for non-commercial use.
+# Put in the balance your own key has left.
+# https://jina.ai/reader/ (checked 1 Jan 2027)
+[providers.jina]
+enabled = true
+limits = [{ unit = "token", period = "once", cap = 10000000, usd_per_unit = 0.00000005 }]
+
+# $25 per 1,000 searches; 250 free a month.
+# day = 1 is a placeholder: take the day from plan_renewal_date (https://serpapi.com/account-api).
+# https://serpapi.com/pricing (checked 1 Jan 2027)
+[providers.serpapi]
+enabled = true
+limits = [{ unit = "request", period = "month_day", day = 1, cap = 250, usd_per_unit = 0.025 }]
+
+# $1.50 per 1,000 requests; 5,000 free a month, renewed on the 1st. It does not stop at zero, so the cap is lower.
+# https://brightdata.com/pricing/serp,
+# https://docs.brightdata.com/general/account/billing-and-pricing/free-tier (checked 1 Jan 2027)
+[providers.brightdata]
+enabled = true
+serp_zone = "gateway_serp"  # create a SERP API zone with this name in your account, or put in the name of yours
+unlocker_zone = ""          # not supported yet: search only
+limits = [{ unit = "request", period = "month", cap = 4500, usd_per_unit = 0.0015 }]
+
+# $5 per 2,500 credits; 1,000 free a month.
+# day = 1 is a placeholder: take the day from billingPeriodEnd
+# (https://docs.firecrawl.dev/api-reference/endpoint/credit-usage).
+# https://www.firecrawl.dev/pricing, https://docs.firecrawl.dev/billing (checked 1 Jan 2027)
+[providers.firecrawl]
+enabled = true
+limits = [{ unit = "credit", period = "month_day", day = 1, cap = 1000, usd_per_unit = 0.002 }]

@@ -1,0 +1,92 @@
+namespace core
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct QuotaView {
+    pub account: str,
+    pub provider: ProviderId,
+    pub unit: Unit,
+    pub cap: u64,
+    pub used: u64,
+    pub available: u64,
+    /// These three are set only while the provider's number still counts.
+    pub official_remaining: Option<u64> = .None,
+    pub official_read_at_ms: Option<i64> = .None,
+    pub official_resets_at_ms: Option<i64> = .None,
+    pub estimated: bool = false,
+}
+
+/// The provider's own number, and what this gateway spent that it may not include yet.
+@derive(std.Eq, std.Show, Copy)
+pub struct Reading {
+    pub quota: OfficialQuota,
+    pub read_at_ms: i64,
+    pub spent_since: u64,
+}
+
+/// What is left is the lower of our cap less our own count, and the provider's number less the calls since it was read.
+/// `used` is our count since the period started. Both stores and the usage adapters' tests go through here.
+pub fn QuotaView.of(l: Limit, used: u64, reading: Option<Reading>, now_ms: i64) -> QuotaView {
+    let ended = if l.reset is .Once { at_ms } { at_ms > 0 && at_ms <= now_ms } else { false }
+    let v = QuotaView {
+        account: l.account.clone(), provider: l.provider, unit: l.unit, cap: l.cap, used,
+        available: if ended { 0 } else { l.cap.saturating_sub(used) },
+    }
+    if reading is .Some(r) {
+        let current = r.read_at_ms >= l.reset.period_start_ms(now_ms) && (r.quota.resets_at_ms ?? std.i64.MAX) > now_ms
+        if r.quota.unit == l.unit && current {
+            v.available = std.num.min(v.available, r.quota.remaining.saturating_sub(r.spent_since))
+            v.official_remaining = .Some(r.quota.remaining)
+            v.official_read_at_ms = .Some(r.read_at_ms)
+            v.official_resets_at_ms = r.quota.resets_at_ms
+        }
+    }
+    v
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum QuotaSource {
+    /// A reading of the provider's own number took part.
+    Provider,
+    /// Only our own ledger.
+    Counted,
+}
+
+/// The one form in which every account's quota is compared, whatever its provider counts in.
+@derive(std.Eq, std.Show)
+pub struct QuotaRecord {
+    pub account: str,
+    pub unit: Unit,
+    pub left: u64,
+    /// Our cap.
+    pub limit: u64,
+    /// At list price, for people only.
+    pub usd_left_micro: u64,
+    /// The provider's own date when it gives one.
+    pub renews_at_ms: Option<i64>,
+    /// Only for credit given once that expires.
+    pub ends_at_ms: Option<i64>,
+    pub source: QuotaSource,
+    pub read_at_ms: Option<i64>,
+}
+
+/// `l` is the limit that `v` was made from.
+pub fn QuotaView.record(v: QuotaView, l: Limit, now_ms: i64) -> QuotaRecord {
+    let (renews, ends): (Option<i64>, Option<i64>) = match l.reset {
+        .Once { at_ms } => (.None, if at_ms > 0 { .Some(at_ms) } else { .None }),
+        _ => (if v.official_resets_at_ms is .Some(_) { v.official_resets_at_ms } else { l.reset.next_period_ms(now_ms) }, .None),
+    }
+    QuotaRecord {
+        account: v.account.clone(), unit: v.unit, left: v.available, limit: v.cap,
+        usd_left_micro: cost_micro_usd(v.available, l.nano_usd_per_unit),
+        renews_at_ms: renews, ends_at_ms: ends,
+        source: if v.official_read_at_ms is .Some(_) { .Provider } else { .Counted }, read_at_ms: v.official_read_at_ms,
+    }
+}
+
+/// Hundredths of a percent, 0 to 10,000.
+pub fn QuotaRecord.percent_left(q: QuotaRecord) -> u32 {
+    if q.limit == 0 { return 0 }
+    let left = std.num.min(q.left, q.limit)
+    let part = if left > std.u64.MAX / 10_000 { left / (q.limit / 10_000) } else { left * 10_000 / q.limit }
+    std.num.min(part, 10_000).to_u32()
+}

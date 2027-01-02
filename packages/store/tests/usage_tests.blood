@@ -1,0 +1,92 @@
+namespace store
+
+priv const LINES: str = r#"{"time": "2027-01-01T00:55:00Z", "provider": "exa", "operation": "search", "unit": "usd", "amount": 0.42}
+{"time": "2027-01-01T00:56:00Z", "provider": "exa", "operation": "search", "unit": "usd", "amount": 0.0000001}
+{"time": "2027-01-01T00:57:00Z", "provider": "firecrawl", "operation": "fetch", "unit": "credits", "amount": 4}
+"#
+
+priv fn usd_and_credits() -> Vec<core.Limit> {
+    [
+        core.Limit { account: "exa-main", provider: .Exa, unit: .MicroUsd, cap: 1_000_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        core.Limit { account: "firecrawl-main", provider: .Firecrawl, unit: .MilliCredit, cap: 100_000, reset: .MonthStart, nano_usd_per_unit: 0 },
+    ]
+}
+
+test "opening balance loads once" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits(usd_and_credits())?
+            std.sys.write_text("$dir/usage.jsonl", LINES)?
+            for _ in 0..2 {
+                let got = load_usage_file("$dir/usage.jsonl")?
+                assert got.loaded == 3
+                assert got.skipped_lines.is_empty()
+                let views = core.Store.quota(T0 + DAY)?
+                assert views[0].used == 420_001
+                assert views[1].used == 4_000
+                assert !views[0].estimated
+            }
+        } }?
+        assert look<str>(dir, sql"SELECT opening_source || ' ' || status || ' ' || created_at_ms FROM attempts WHERE id = 1")? == "usage.jsonl#1 opening 1798764900000"
+    }? }
+}
+
+test "new usage lines are picked up" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits(usd_and_credits())?
+            let missing = load_usage_file("$dir/usage.jsonl")?
+            assert missing.loaded == 0
+            assert missing.skipped_lines.is_empty()
+            std.sys.write_text("$dir/usage.jsonl", LINES)?
+            let _ = load_usage_file("$dir/usage.jsonl")?
+            let more = r#"{"time": "2027-01-01T01:00:00Z", "provider": "firecrawl", "operation": "map", "unit": "credit", "amount": 1}"#
+            std.sys.write_text("$dir/usage.jsonl", "$LINES$more")?
+            assert load_usage_file("$dir/usage.jsonl")?.loaded == 4
+            assert core.Store.quota(T0 + DAY)?[1].used == 5_000
+        } }?
+    }? }
+}
+
+test "bad usage lines are skipped by number" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            core.Store.set_limits(usd_and_credits())?
+            let lines: Vec<str> = [
+                "not json",
+                "",
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "nobody", "unit": "usd", "amount": 1}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "exa", "unit": "euro", "amount": 1}"#,
+                r#"{"time": "yesterday", "provider": "exa", "unit": "usd", "amount": 1}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "exa", "unit": "usd", "amount": -1}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "firecrawl", "unit": "request", "amount": 1.5}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "firecrawl", "unit": "credits", "amount": 2}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "exa", "unit": "usd", "amount": 5000000}"#,
+            ]
+            std.sys.write_text("$dir/usage.jsonl", std.text.join(lines, "\n"))?
+            let got = load_usage_file("$dir/usage.jsonl")?
+            assert got.loaded == 1
+            assert got.skipped_lines == [1, 3, 4, 5, 6, 7, 9]
+            assert core.Store.quota(T0 + DAY)?[1].used == 2_000
+        } }?
+    }? }
+}
+
+test "a usage line counts for its own account, and a part of a credit counts" {
+    provide { Machine } { with_folder() { dir =>
+        with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+            let limits = usd_and_credits()
+            limits.push(core.Limit { account: "firecrawl-2", ..limits[1].clone() })
+            core.Store.set_limits(limits)?
+            let lines: Vec<str> = [
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "firecrawl", "account": "firecrawl-2", "unit": "credit", "amount": 0.2}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "firecrawl", "unit": "credit", "amount": 1.001}"#,
+                r#"{"time": "2027-01-01T00:55:00Z", "provider": "firecrawl", "account": "Not an id", "unit": "credit", "amount": 1}"#,
+            ]
+            std.sys.write_text("$dir/usage.jsonl", std.text.join(lines, "\n"))?
+            assert load_usage_file("$dir/usage.jsonl")?.skipped_lines == [3]
+            let views = core.Store.quota(T0 + DAY)?
+            assert (views[1].used, views[2].used) == (1_001, 200)
+        } }?
+    }? }
+}

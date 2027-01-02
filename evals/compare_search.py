@@ -6,14 +6,20 @@
   compare_search.py score <run>      relevance (needs judgements.json) and fetch measures
   compare_search.py check-run <run|latest>
   compare_search.py selftest         no network
+  compare_search.py provider-test [--plan]
+                               the V18 runs, at most $0.50 of dollar-priced free credit;
+                               writes judge files, skips what the run folder already has
+  compare_search.py tavily-later <run>
+                               the Tavily balance reading ten minutes after run 7
 
 --gateway adds the finished gateway as a provider (MCP over HTTP, default
 http://127.0.0.1:43127/mcp). TOKEN_FILE holds its bearer token.
 """
-import fcntl, json, math, random, re, statistics as st, subprocess, sys, tempfile, threading, time
+import fcntl, ipaddress, json, math, random, re, socket, statistics as st, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -32,7 +38,8 @@ LIMITS = {
     "exa": ("usd", 10, True, 1), "octen": ("usd", 5, False, 1), "tavily": ("credit", 1000, True, 0.008),
     "brave": ("request", 1000, True, 0.005), "you": ("usd", 10, False, 1), "jina": ("token", 10_000_000, False, None),
     "serpapi": ("request", 250, True, None), "brightdata": ("request", 4500, True, 0.0015),
-    "firecrawl": ("credit", 1000, True, None),
+    "firecrawl": ("credit", 1000, True, None), "parallel": ("usd", 5, True, 1),
+    "keenable": ("request", 100_000, True, 0.004),
 }
 HOURLY = {"serpapi": 50}
 ESTIMATE = {
@@ -40,13 +47,17 @@ ESTIMATE = {
     ("tavily", "search"): 1, ("tavily", "fetch"): 1, ("brave", "search"): 1,
     ("you", "search"): 0.005, ("you", "fetch"): 0.0009, ("jina", "search"): 10000, ("jina", "fetch"): 50000,
     ("serpapi", "search"): 1, ("brightdata", "search"): 1, ("firecrawl", "search"): 2, ("firecrawl", "fetch"): 1,
+    ("parallel", "search"): 0.001, ("parallel", "fetch"): 0.001, ("keenable", "search"): 1, ("keenable", "fetch"): 1,
 }
+# a provider's own setting under its own row name; the ledger and the caps stay with the provider
+VARIANTS = {"exa_lite": "exa", "octen_dynamic": "octen"}
 # seconds between call starts, calls in flight
 PACE = {"exa": (0.15, 3), "octen": (0.15, 3), "tavily": (0.65, 3), "brave": (0.1, 3), "you": (0.15, 3),
-        "jina": (0.65, 3), "serpapi": (0.5, 3), "brightdata": (0.2, 4), "firecrawl": (6.2, 1), "gateway": (0, 3)}
+        "jina": (0.65, 3), "serpapi": (0.5, 3), "brightdata": (0.2, 4), "firecrawl": (6.2, 1), "parallel": (0.15, 3),
+        "keenable": (0.15, 3), "gateway": (0, 3)}
 SEARCHERS = ["sharp-search", "exa", "octen", "tavily", "brave", "you", "jina", "serpapi", "brightdata",
-             "firecrawl", "gateway"]
-FETCHERS = ["tavily", "exa", "you", "firecrawl", "jina"]
+             "firecrawl", "parallel", "keenable", "gateway"]
+FETCHERS = ["tavily", "exa", "you", "firecrawl", "jina", "parallel", "keenable"]
 BOILERPLATE = re.compile(r"cookie|subscribe|sign in|sign up|log ?in|privacy policy|terms of (use|service)|"
                          r"all rights reserved|skip to|table of contents|share (this|on)|newsletter|follow us", re.I)
 SECRETS = set()
@@ -102,8 +113,8 @@ def row(title, url, snippet):
     return {"title": title or "", "url": url, "snippet": snippet or ""}
 
 
-def page(text, title=None):
-    return {"title": title or "", "text": text or ""}
+def page(text, title=None, age=None):
+    return {"title": title or "", "text": text or ""} | ({"age": age} if age else {})
 
 
 def parse_exa_search(d, h):
@@ -117,7 +128,7 @@ def parse_exa_fetch(d, h):
     if bad or not d.get("results"):
         raise Rejected(f"exa: {(bad[0].get('error') or {}).get('tag') if bad else 'no result'}", cost)
     r = d["results"][0]
-    return page(r.get("text"), r.get("title")), cost
+    return page(r.get("text"), r.get("title"), ((d.get("statuses") or [{}])[0]).get("source")), cost
 
 
 def parse_octen_search(d, h):
@@ -152,13 +163,14 @@ def you_cost(h, op):
 
 
 def parse_you_search(d, h):
-    return ([row(r.get("title"), r["url"], " ".join(r.get("snippets") or []) or r.get("description"))
+    return ([row(r.get("title"), r["url"], " ".join((r.get("contents") or {}).get("highlights")
+                                                    or r.get("snippets") or []) or r.get("description"))
              for r in d["results"].get("web", [])], you_cost(h, "search"))
 
 
 def parse_you_fetch(d, h):
     text = ((d.get("contents") or {}).get("full_page") or {}).get("markdown")
-    return page(text, d.get("title")), you_cost(h, "fetch")
+    return page(text, d.get("title"), "live"), you_cost(h, "fetch")
 
 
 def parse_jina_search(d, h):
@@ -169,7 +181,11 @@ def parse_jina_search(d, h):
 def parse_jina_fetch(d, h):
     data = d["data"]
     tokens = (data.get("usage") or (d.get("meta") or {}).get("usage") or {}).get("tokens")
-    return page(data.get("content"), data.get("title")), tokens or ESTIMATE["jina", "fetch"]
+    tokens = tokens or ESTIMATE["jina", "fetch"]
+    failed = re.search(r"^Target URL returned error (\d+)", data.get("warning") or "", re.M)
+    if (data.get("httpStatus") or 200) >= 400 or failed:
+        raise Rejected(f"jina: target returned {failed[1] if failed else data['httpStatus']}", tokens)
+    return page(data.get("content"), data.get("title")), tokens
 
 
 def parse_serpapi_search(d, h):
@@ -198,20 +214,53 @@ def parse_firecrawl_fetch(d, h):
     cost = meta.get("creditsUsed", 1)
     if not d.get("success") or (meta.get("statusCode") or 200) >= 400:
         raise Rejected(f"firecrawl: {d.get('error') or meta.get('error') or meta.get('statusCode')}", cost)
-    return page(data.get("markdown"), meta.get("title")), cost
+    age = " ".join(filter(None, [meta.get("cacheState"), meta.get("cachedAt")]))
+    return page(data.get("markdown"), meta.get("title"), age or None), cost
+
+
+def parse_parallel_search(d, h):
+    return ([row(r.get("title"), r["url"], " ".join(r.get("excerpts") or [])) for r in d["results"]],
+            0.001 + 0.001 * max(len(d["results"]) - N, 0))
+
+
+def parse_parallel_fetch(d, h):
+    billed = 0.001 if d.get("usage") else 0
+    if d.get("errors") or not d.get("results"):
+        e = (d.get("errors") or [{}])[0]
+        raise Rejected(f"parallel: {e.get('error_type', 'no result')} {e.get('http_status_code') or ''}", billed)
+    r = d["results"][0]
+    return page(r.get("full_content"), r.get("title")), billed
+
+
+def parse_keenable_search(d, h):
+    return ([row(r.get("title"), r["url"], r.get("snippet")) for r in d["results"]],
+            (d.get("usage") or {}).get("credits", 1))
+
+
+def parse_keenable_fetch(d, h):
+    r = d["results"][0]
+    if r.get("error"):
+        raise Rejected(f"keenable: {r['error'].get('code') or r['error'].get('status')}", 0)
+    spent = r.get("usage") or {}
+    age = "live" if spent.get("sku") == "fetch.live" else "stale copy" if r.get("stale") else "cached, age unknown"
+    return page(r.get("content"), r.get("title"), age), spent.get("credits", 1)
 
 
 def search_request(p, q, key):
-    if p == "exa":
+    if p in ("exa", "exa_lite"):
         return ("https://api.exa.ai/search", {"x-api-key": key},
-                {"query": q, "type": "auto", "numResults": N, "contents": {"highlights": True}})
+                {"query": q, "type": "lite" if p == "exa_lite" else "auto", "numResults": N,
+                 "contents": {"highlights": True}})
     if p == "octen":
         return "https://api.octen.ai/search", bearer(key), {"query": q, "count": N}
+    if p == "octen_dynamic":
+        return "https://api.octen.ai/search", bearer(key), {"query": q, "count": N, "result_type": "dynamic"}
     if p == "tavily":
         return ("https://api.tavily.com/search", bearer(key),
                 {"query": q, "search_depth": "basic", "max_results": N, "include_usage": True})
     if p == "brave":
-        return ("https://api.search.brave.com/res/v1/web/search?" + urlencode({"q": q, "count": N}),
+        params = {"q": q, "count": N, "text_decorations": "false", "result_filter": "web"}
+        return ("https://api.search.brave.com/res/v1/web/search?" + urlencode(params),
                 {"X-Subscription-Token": key, "Accept": "application/json"}, None)
     if p == "you":
         return "https://ydc-index.io/v1/search", {"X-API-Key": key}, {"query": q, "count": N}
@@ -223,6 +272,12 @@ def search_request(p, q, key):
     if p == "brightdata":
         url = "https://www.google.com/search?" + urlencode({"q": q, "brd_json": 1})
         return "https://ub.api.brightdata.com/request", bearer(key), {"zone": "gateway_serp", "url": url, "format": "raw"}
+    if p == "parallel":
+        return ("https://api.parallel.ai/v1/search", {"x-api-key": key},
+                {"search_queries": [q[:200]], "mode": "fast", "advanced_settings": {"max_results": N}})
+    if p == "keenable":
+        return ("https://api.keenable.ai/v1/search", {"X-API-Key": key},
+                {"query": q, "mode": "pro", "max_results": N, "snippet_max_length": 1000, "disable_cards": True})
     return "https://api.firecrawl.dev/v2/search", bearer(key), {"query": q, "limit": N}
 
 
@@ -230,13 +285,26 @@ def fetch_request(p, url, key):
     if p == "exa":
         return "https://api.exa.ai/contents", {"x-api-key": key}, {"urls": [url], "text": True}
     if p == "tavily":
-        return "https://api.tavily.com/extract", bearer(key), {"urls": [url], "include_usage": True}
+        return ("https://api.tavily.com/extract", bearer(key),
+                {"urls": [url], "extract_depth": "basic", "format": "markdown", "include_usage": True})
     if p == "you":
         return ("https://ydc-index.io/v1/extract", {"X-API-Key": key},
-                {"url": url, "full_page": {"extraction_formats": ["markdown"]}})
+                {"url": url, "full_page": {"extraction_formats": ["markdown"]}, "extraction_source": "fetch",
+                 "parse_effort": "lite", "timeout": 45})
     if p == "jina":
-        return "https://r.jina.ai/" + url, {**bearer(key), "Accept": "application/json"}, None
-    return "https://api.firecrawl.dev/v2/scrape", bearer(key), {"url": url, "formats": ["markdown"]}
+        return ("https://r.jina.ai/",
+                {**bearer(key), "Accept": "application/json", "X-Max-Tokens": "100000", "X-Retain-Images": "none"},
+                {"url": url})
+    if p == "parallel":
+        return ("https://api.parallel.ai/v1/extract", {"x-api-key": key},
+                {"urls": [url], "mode": "fast", "advanced_settings": {
+                    "full_content": True, "excerpt_settings": {"max_chars_per_result": 1}}})
+    if p == "keenable":
+        return ("https://api.keenable.ai/v1/fetch", {"X-API-Key": key},
+                {"urls": [url], "content": {"max_chars": 2_000_000}})
+    return ("https://api.firecrawl.dev/v2/scrape", bearer(key),
+            {"url": url, "formats": ["markdown"], "onlyMainContent": True, "maxAge": 21_600_000,
+             "timeout": 45_000, "parsers": [{"type": "pdf", "maxPages": 10}]})
 
 
 PARSERS = {(p, op): globals()[f"parse_{p}_{op}"] for p, op in ESTIMATE}
@@ -267,15 +335,19 @@ class Budget:
         lines = (json.loads(l) for l in self.path.read_text().splitlines() if l.strip())
         return [l for l in lines if l["provider"] == provider]
 
-    def reserve(self, provider, op):
+    def limit(self, provider, op):
+        return SEARCH_BUDGET if op == "search" else FETCH_BUDGET
+
+    def reserve(self, provider, op, estimate=None):
         with self.lock:
-            limit = SEARCH_BUDGET if op == "search" else FETCH_BUDGET
+            limit = self.limit(provider, op)
             if self.calls.get((provider, op), 0) >= limit:
                 raise Refused(f"run budget of {limit} {op} calls reached")
-            estimate = 0
-            if provider in LIMITS:
+            if provider not in LIMITS:
+                estimate = 0
+            else:
                 unit, cap, monthly, _ = LIMITS[provider]
-                estimate = ESTIMATE[provider, op]
+                estimate = ESTIMATE[provider, op] if estimate is None else estimate
                 now, past = self.now(), self.history(provider)
                 used = sum(l["amount"] for l in past
                            if l["unit"] == unit and (not monthly or l["time"][:7] == now.strftime("%Y-%m")))
@@ -297,8 +369,11 @@ class Budget:
             self.pending[provider] -= estimate
             line = {"time": self.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "provider": provider, "operation": op,
                     "unit": LIMITS[provider][0], "amount": round(amount, 6)}
-            with self.path.open("a") as f:
-                f.write(json.dumps(line) + "\n")
+            self.append(line)
+
+    def append(self, line):
+        with self.path.open("a") as f:
+            f.write(json.dumps(line) + "\n")
 
 
 class Pace:
@@ -318,12 +393,13 @@ class Pace:
         self.slots.release()
 
 
-def call(budget, provider, op, i, fn):
+def call(budget, provider, op, i, fn, estimate=None):
     """fn() returns (value, amount in the provider's unit)."""
-    unit, price = (LIMITS[provider][0], LIMITS[provider][3]) if provider in LIMITS else (None, 0 if provider == "sharp-search" else None)
+    base = VARIANTS.get(provider, provider)
+    unit, price = (LIMITS[base][0], LIMITS[base][3]) if base in LIMITS else (None, 0 if base == "sharp-search" else None)
     value, amount, err, ms = None, 0, None, 0
     try:
-        estimate = budget.reserve(provider, op)
+        estimate = budget.reserve(base, op, estimate)
     except Refused as e:
         err = f"budget: {e}"
     else:
@@ -339,7 +415,7 @@ def call(budget, provider, op, i, fn):
         except Exception as e:
             amount, err = estimate, f"{type(e).__name__}: {e}"
         ms = round((time.time() - t) * 1000)
-        budget.record(provider, op, estimate, amount)
+        budget.record(base, op, estimate, amount)
     out = {"provider": provider, "ms": ms, "error": redact(err) if err else None,
            "cost": None if price is None else amount * price, "amount": amount, "unit": unit}
     if op == "search":
@@ -347,10 +423,10 @@ def call(budget, provider, op, i, fn):
     return out | {"page": i} | (value or page(""))
 
 
-def api_call(provider, op, arg, key):
+def api_call(provider, op, arg, key, timeout=None):
     url, headers, body = (search_request if op == "search" else fetch_request)(provider, arg, key)
-    text, h = http(url, headers, body, timeout=60 if op == "fetch" else 30)
-    return PARSERS[provider, op](json.loads(text), h)
+    text, h = http(url, headers, body, timeout=timeout or (60 if op == "fetch" else 30))
+    return PARSERS[VARIANTS.get(provider, provider), op](json.loads(text), h)
 
 
 def brightdata_credits(key):
@@ -622,7 +698,7 @@ def run(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("another comparison run is in progress")
-        out = HERE / "runs" / time.strftime("%Y%m%d-%H%M%S")
+        out = runs_dir() / time.strftime("%Y%m%d-%H%M%S")
         out.mkdir(parents=True)
         started = time.time()
         execute(out, load_queries(), load_pages(), searchers, fetchers, Budget(usage),
@@ -667,7 +743,7 @@ def report(out):
                 if x["id"] in scores:
                     judged[p["q"], canon(x["url"])] = scores[x["id"]]
     print(f"{out.name}: {len(queries)} queries, top {N}, {len(judged)} judged results")
-    for name in SEARCHERS:
+    for name in [*SEARCHERS, *VARIANTS]:
         mine = [r for r in rows if r["provider"] == name]
         if not mine:
             continue
@@ -766,6 +842,411 @@ def check_run(out):
         for p in meta["fetch"]:
             complete(fetch["rows"], p, "page", len(fetch["pages"]), "fetch")
     return problems
+
+
+# --- provider test (V18) ---
+
+RECORDED = "20270101-061839"
+USD_CAP = 0.50
+SETUPS = ["parallel", "exa_lite", "octen_dynamic", "keenable", "brave", "you"]
+PAGE_READERS = ["you", "keenable", "jina", "firecrawl", "parallel", "exa"]
+# step, provider, operation, calls, most one call can cost in the provider's unit
+PLAN = [
+    ("1 search", "parallel", "search", 30, 0.001), ("1 search", "exa", "search", 30, 0.004),
+    ("1 search", "octen", "search", 30, 0.001), ("1 search", "keenable", "search", 30, 1),
+    ("1 search", "brave", "search", 30, 1), ("1 search", "you", "search", 30, 0.005),
+    ("2 pages", "you", "fetch", 20, 0.0009), ("2 pages", "keenable", "fetch", 20, 1),
+    ("2 pages", "jina", "fetch", 20, 100_000), ("2 pages", "firecrawl", "fetch", 20, 1),
+    ("2 pages", "parallel", "fetch", 20, 0.001), ("2 pages", "exa", "fetch", 20, 0.001),
+    # the higher amounts allow for page text being billed on top, which is what run 3 finds out
+    ("3 Exa text, 10 results", "exa", "search", 1, 0.017), ("3 Exa text, 20 results", "exa", "search", 1, 0.037),
+    ("5 extra snippets", "brave", "search", 1, 1), ("5 highlights", "you", "search", 1, 0.005),
+    ("6 links and light", "brightdata", "search", 4, 1),
+    ("7 page reads", "tavily", "fetch", 5, 0.2),
+]
+
+
+def plan_text():
+    lines, usd, other = [], 0, {}
+    for step, p, op, n, each in PLAN:
+        unit, price = LIMITS[p][0], LIMITS[p][3]
+        lines.append(f"  run {step:24} {p:10} {op:6} x{n:<3} up to {round(n * each, 4)} {unit}")
+        if unit == "usd":
+            usd += n * each
+        else:
+            other[p, unit, price] = other.get((p, unit, price), 0) + n * each
+    lines.append(f"dollar-priced credit: at most ${usd:.3f} of ${USD_CAP:.2f}")
+    lines.append("free allowances, counted in their own units: " + ", ".join(
+        f"{p} {round(n, 1)} {unit}" + (f" (list ${n * price:.3f})" if price else "") for (p, unit, price), n in other.items()))
+    return "\n".join(lines), usd
+
+
+class TaskBudget(Budget):
+    """Stops at the dollar cap and at the planned number of calls, over every start of the task."""
+
+    def __init__(self, usage_path, now=None, cap=USD_CAP):
+        super().__init__(usage_path, now)
+        self.cap, self.usd_pending, self.open, self.gate = cap, 0, {}, threading.RLock()
+        self.planned = {}
+        for _, p, op, n, _ in PLAN:
+            self.planned[p, op] = self.planned.get((p, op), 0) + n
+
+    def mine(self):
+        if not self.path.exists():
+            return []
+        lines = (json.loads(l) for l in self.path.read_text().splitlines() if l.strip())
+        return [l for l in lines if l.get("task") == "V18"]
+
+    def limit(self, provider, op):
+        done = sum(l["provider"] == provider and l["operation"] == op for l in self.mine())
+        left = self.planned.get((provider, op), 0) - done - self.open.get((provider, op), 0)
+        return self.calls.get((provider, op), 0) + max(left, 0)
+
+    def reserve(self, provider, op, estimate=None):
+        usd = LIMITS[provider][0] == "usd"
+        estimate = ESTIMATE[provider, op] if estimate is None else estimate
+        with self.gate:
+            if usd and sum(l["amount"] for l in self.mine() if l["unit"] == "usd") + self.usd_pending + estimate > self.cap + 1e-9:
+                raise Refused(f"task cap of ${self.cap} reached")
+            estimate = super().reserve(provider, op, estimate)
+            self.usd_pending += estimate if usd else 0
+            self.open[provider, op] = self.open.get((provider, op), 0) + 1
+            return estimate
+
+    def record(self, provider, op, estimate, amount):
+        with self.gate:
+            super().record(provider, op, estimate, amount)
+            if LIMITS[provider][0] == "usd":
+                self.usd_pending -= estimate
+            self.open[provider, op] -= 1
+
+    def append(self, line):
+        super().append(line | {"task": "V18"})
+
+    def balance_read(self, provider, op):
+        with self.gate:
+            self.append({"time": self.now().strftime("%Y-%m-%dT%H:%M:%SZ"), "provider": provider, "operation": op,
+                         "unit": "request", "amount": 0})
+
+
+def paced(budget, name, op, count, fn):
+    """fn(i) returns (value, amount); the calls keep the provider's pace."""
+    interval, in_flight = PACE[VARIANTS.get(name, name)]
+    pace = Pace(interval, in_flight)
+
+    def one(i):
+        with pace:
+            return call(budget, name, op, i, lambda: fn(i))
+    with ThreadPoolExecutor(in_flight) as ex:
+        return list(ex.map(one, range(count)))
+
+
+def add_to_pool(queries, pool, rows):
+    """New (query, page) pairs only, shuffled, with ids that say nothing about the provider."""
+    rng, new = random.Random(18), []
+    for i, q in enumerate(queries):
+        known = {canon(x["url"]) for p in pool if p["q"] == i for x in p["results"]}
+        seen = {}
+        for r in rows:
+            if r["q"] == i:
+                for x in r["results"]:
+                    if canon(x["url"]) not in known:
+                        seen.setdefault(canon(x["url"]), []).append(x)
+        # a random provider's snippet, so that none is judged on its wording every time
+        items = [rng.choice(found) for found in seen.values()]
+        rng.shuffle(items)
+        new.append({"q": i, "query": q["query"],
+                    "results": [{"id": f"{i}-n{n}", "title": x["title"][:150], "url": x["url"],
+                                 "snippet": x["snippet"][:400]} for n, x in enumerate(items)]})
+    merged = [{**p, "results": p["results"] + n["results"]} for p, n in zip(pool, new)]
+    return merged, new
+
+
+def write_judge_files(out, new):
+    dump(out / "judge_in.json", new)
+    for k in range(3):
+        text = ""
+        for q in new[k::3]:
+            text += f"\n### QUERY: {q['query']}\n"
+            for x in q["results"]:
+                text += f"[{x['id']}] {x['title']} | {x['url'][:200]}\n    {' '.join(x['snippet'].split())}\n"
+        (out / f"judge_part{k + 1}.txt").write_text(mask(text))
+
+
+def run_searches(out, budget, keys):
+    old = runs_dir() / RECORDED
+    recorded = json.loads((old / "raw.json").read_text())
+    queries = load_queries()
+    if recorded["queries"] != queries:
+        sys.exit("queries.tsv differs from the recorded run")
+    with ThreadPoolExecutor(len(SETUPS)) as ex:
+        jobs = [ex.submit(paced, budget, name, "search", len(queries),
+                          lambda i, name=name: api_call(name, "search", queries[i]["query"],
+                                                        keys[VARIANTS.get(name, name)])) for name in SETUPS]
+        rows = [r for j in jobs for r in j.result()]
+    before = sorted({r["provider"] for r in recorded["rows"]})
+    dump(out / "raw.json", {"queries": queries, "rows": recorded["rows"] + rows,
+                            "meta": {"search": before + SETUPS, "fetch": PAGE_READERS, "recorded": RECORDED}})
+    pool, new = add_to_pool(queries, json.loads((old / "pool.json").read_text()), rows)
+    dump(out / "pool.json", pool)
+    write_judge_files(out, new)
+    (out / "judgements.json").write_text((old / "judgements.json").read_text())
+
+
+def run_pages(out, budget, keys):
+    pages = load_pages()
+    with ThreadPoolExecutor(len(PAGE_READERS)) as ex:
+        jobs = [ex.submit(paced, budget, name, "fetch", len(pages),
+                          lambda i, name=name: api_call(name, "fetch", pages[i]["url"], keys[name], timeout=45))
+                for name in PAGE_READERS]
+        rows = [r for j in jobs for r in j.result()]
+    dump(out / "fetch.json", {"pages": pages, "rows": rows})
+
+
+def public(url):
+    u = urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    try:
+        return all(ipaddress.ip_address(a[4][0]).is_global for a in socket.getaddrinfo(u.hostname, None))
+    except (OSError, ValueError):
+        return False
+
+
+class PublicRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return super().redirect_request(req, fp, code, msg, headers, newurl) if public(newurl) else None
+
+
+class Visible(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hidden, self.parts = 0, []
+
+    def handle_starttag(self, tag, attrs):
+        self.hidden += tag in ("script", "style", "noscript", "template")
+
+    def handle_endtag(self, tag):
+        self.hidden -= tag in ("script", "style", "noscript", "template") and self.hidden > 0
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def live_page(url):
+    """The page as it is now, read directly, with no provider and no key."""
+    if not public(url):
+        return None
+    try:
+        opener = urllib.request.build_opener(PublicRedirect)
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": "search-compare/1.0"}), timeout=20) as r:
+            if "html" not in (r.headers.get("Content-Type") or ""):
+                return None
+            body = r.read(3_000_000).decode(errors="replace")
+    except Exception:
+        return None
+    seen = Visible()
+    seen.feed(body)
+    return " ".join(seen.parts)
+
+
+def sentences(text):
+    text = plain_links(text)
+    return [s for s in (plain(x) for x in re.split(r"\n|(?<=[.!?]) ", text)) if len(s) >= 60]
+
+
+def plain_links(text):
+    return re.sub(r"!?\[((?:[^\[\]]|\[[^\]]*\])*)\]\([^)]*\)", r"\1", text)
+
+
+def share_in(found, text):
+    body = re.sub(" ", "", plain(text))
+    return round(sum(s.replace(" ", "") in body for s in found) / len(found), 3) if found else None
+
+
+def run_exa_text(out, budget, keys):
+    queries = load_queries()
+    query = next(q["query"] for q in queries if q["cat"] == "fresh")
+    replies, rows = {}, []
+    for count, most in [(10, 0.017), (20, 0.037)]:
+        def fn():
+            text, _ = http("https://api.exa.ai/search", {"x-api-key": keys["exa"]},
+                           {"query": query, "type": "auto", "numResults": count,
+                            "contents": {"highlights": True, "text": True}}, timeout=45)
+            d = json.loads(text)
+            replies[count] = d
+            return None, (d.get("costDollars") or {}).get("total", most)
+        r = call(budget, "exa", "search", count, fn, estimate=most)
+        d = replies.get(count) or {}
+        rows.append({"asked": count, "got": len(d.get("results") or []), "costDollars": d.get("costDollars"),
+                     "with_text": sum(bool(x.get("text")) for x in d.get("results") or []),
+                     "ms": r["ms"], "error": r["error"]})
+    dump(out / "exa_text.json", {"query": query, "calls": rows,
+                                 "results": (replies.get(20) or replies.get(10) or {}).get("results") or []})
+    compare_live(out)
+
+
+def compare_live(out):
+    d = json.loads((out / "exa_text.json").read_text())
+    rows, hosts = [], set()
+    for x in d["results"]:
+        host = urlsplit(x["url"]).hostname
+        if len(rows) == 5:
+            break
+        if host in hosts or len(x.get("text") or "") < 500:
+            continue
+        live = live_page(x["url"])
+        if live is None or len(live) < 500:
+            continue
+        hosts.add(host)
+        rows.append({"url": x["url"], "published": x.get("publishedDate"), "copy_chars": len(x["text"]),
+                     "live_chars": len(live), "copy_sentences_in_live": share_in(sentences(x["text"]), live),
+                     "live_sentences_in_copy": share_in(sentences(live), plain_links(x["text"])),
+                     "copy": x["text"][:60_000], "live": live[:60_000]})
+    dump(out / "live_compare.json", rows)
+
+
+def run_extras(out, budget, keys):
+    query = load_queries()[0]["query"]
+    seen = {}
+
+    def brave():
+        url, headers, _ = search_request("brave", query, keys["brave"])
+        d = json.loads(http(url + "&extra_snippets=true", headers)[0])
+        results = (d.get("web") or {}).get("results", [])
+        seen["brave"] = {"results": len(results), "with_extra_snippets": sum(bool(r.get("extra_snippets")) for r in results),
+                         "extra_chars": sum(len(x) for r in results for x in r.get("extra_snippets") or [])}
+        return None, 1
+
+    def you():
+        url, headers, body = search_request("you", query, keys["you"])
+        text, h = http(url, headers, {**body, "extraction": {"extraction_mode": "highlights"}})
+        results = json.loads(text)["results"].get("web", [])
+        parts = [(r.get("contents") or {}).get("highlights") or [] for r in results]
+        seen["you"] = {"results": len(results), "with_highlights": sum(bool(x) for x in parts),
+                       "highlight_chars": sum(len(x) for part in parts for x in part), "usd": you_cost(h, "search")}
+        return None, seen["you"]["usd"]
+
+    errors = {name: call(budget, name, "search", 0, fn)["error"] for name, fn in [("brave", brave), ("you", you)]}
+    dump(out / "extras.json", {"query": query, "errors": errors, **seen})
+
+
+def run_brightdata(out, budget, keys):
+    key = keys["brightdata"]
+    if reason := brightdata_skip(key):
+        dump(out / "brightdata.json", {"skipped": reason})
+        return
+    budget.balance_read("brightdata", "free_tier")
+    before = brightdata_credits(key)
+    firsts = {}
+    for q in load_queries():
+        firsts.setdefault(q["cat"], q["query"])
+    picked = list(firsts.values())[:3]
+    rows = []
+    for mode, query in [("links", q) for q in picked] + [("light", picked[0])]:
+        def fn():
+            params = {"q": query, "brd_json": "parsed_light" if mode == "light" else 1}
+            body = {"zone": "gateway_serp", "url": "https://www.google.com/search?" + urlencode(params), "format": "raw"}
+            host = "ub.api.brightdata.com"
+            if mode == "links":
+                body["headers"], host = {"x-unblock-resolve-links": "10"}, "api.brightdata.com"
+            text, h = http(f"https://{host}/request", bearer(key), body, timeout=90)
+            status = h.get("x-brd-status-code")
+            if status and not status.startswith("2"):
+                raise Rejected(f"brightdata {status} {h.get('x-brd-error-code') or h.get('x-brd-err-code')}", 0)
+            organic = json.loads(text).get("organic", [])
+            links = [o.get("link") or "" for o in organic]
+            entry.update(organic=len(links), goto=sum("google.com/goto" in l for l in links),
+                         direct=sum(bool(l) and "google.com/goto" not in l for l in links),
+                         links=links)
+            return None, 1
+        entry = {"mode": mode, "query": query}
+        r = call(budget, "brightdata", "search", len(rows), fn)
+        rows.append(entry | {"ms": r["ms"], "error": r["error"]})
+    budget.balance_read("brightdata", "free_tier")
+    dump(out / "brightdata.json", {"free_credits_before": before, "free_credits_after": brightdata_credits(key), "calls": rows})
+
+
+def tavily_usage(budget, key):
+    budget.balance_read("tavily", "usage")
+    try:
+        d = json.loads(http("https://api.tavily.com/usage", bearer(key))[0])
+    except Exception as e:
+        return {"time": time.time(), "error": redact(f"{type(e).__name__}: {e}")}
+    return {"time": time.time(), "key_usage": d["key"].get("usage"), "key_extract_usage": d["key"].get("extract_usage"),
+            "plan_usage": d["account"].get("plan_usage"), "plan_extract_usage": d["account"].get("extract_usage")}
+
+
+def run_tavily(out, budget, keys):
+    pages = load_pages()[:5]
+    before = tavily_usage(budget, keys["tavily"])
+    if "error" in before:
+        dump(out / "tavily.json", {"before": before})
+        return
+    rows = []
+    for i, p in enumerate(pages):
+        def fn():
+            url, headers, body = fetch_request("tavily", p["url"], keys["tavily"])
+            d = json.loads(http(url, headers, body, timeout=45)[0])
+            entry["reported_credits"] = (d.get("usage") or {}).get("credits")
+            entry["read"] = len(d.get("results") or [])
+            return None, 0.2 if entry["read"] else 0
+        entry = {"url": p["url"]}
+        r = call(budget, "tavily", "fetch", i, fn)
+        rows.append(entry | {"ms": r["ms"], "error": r["error"]})
+    dump(out / "tavily.json", {"before": before, "reads": rows, "after": tavily_usage(budget, keys["tavily"])})
+
+
+def tavily_later(out):
+    root = main_checkout()
+    d = json.loads((out / "tavily.json").read_text())
+    waited = time.time() - d["after"]["time"]
+    if waited < 600:
+        sys.exit(f"too early: {round(600 - waited)} s left")
+    d["later"] = tavily_usage(TaskBudget(root / "evals" / "usage.jsonl"), load_keys(root / ".env")["tavily"])
+    dump(out / "tavily.json", d)
+    for when in ("before", "after", "later"):
+        print(when, {k: v for k, v in d[when].items() if k != "time"})
+
+
+def provider_test(args):
+    text, usd = plan_text()
+    print(text)
+    if usd > USD_CAP:
+        sys.exit("the estimate is over the cap; no call made")
+    if args == ["--plan"]:
+        return
+    if args:
+        sys.exit(__doc__)
+    root = main_checkout()
+    keys = load_keys(root / ".env")
+    if missing := {p for _, p, _, _, _ in PLAN} - set(keys):
+        sys.exit(f"no key for {', '.join(sorted(missing))}")
+    usage = root / "evals" / "usage.jsonl"
+    with usage.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("another comparison run is in progress")
+        found = sorted(runs_dir().glob("*/v18"))
+        out = found[-1].parent if found else runs_dir() / time.strftime("%Y%m%d-%H%M%S")
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "v18").touch()
+        budget = TaskBudget(usage)
+        # Tavily first: its balance is read again ten minutes later
+        for name, step in [("tavily", run_tavily), ("raw", run_searches), ("fetch", run_pages),
+                           ("exa_text", run_exa_text), ("extras", run_extras), ("brightdata", run_brightdata)]:
+            if (out / f"{name}.json").exists():
+                print(f"{name}: already done")
+                continue
+            step(out, budget, keys)
+            print(f"{name}: done", flush=True)
+    spent = {}
+    for l in budget.mine():
+        spent[l["provider"], l["unit"]] = spent.get((l["provider"], l["unit"]), 0) + l["amount"]
+    print("used:", ", ".join(f"{p} {round(a, 4)} {u}" for (p, u), a in sorted(spent.items()) if a))
+    print(out)
 
 
 def selftest():
@@ -890,6 +1371,43 @@ def selftest():
             with self.assertRaises(Refused):
                 b.reserve("serpapi", "search")
 
+        def test_failed_pages(self):
+            for fn, body in [(parse_jina_fetch, {"data": {"warning": "Target URL returned error 404: Not Found"}}),
+                             (parse_parallel_fetch, {"errors": [{"error_type": "http_error"}], "usage": []}),
+                             (parse_keenable_fetch, {"results": [{"error": {"code": "not_found"}}]})]:
+                with self.subTest(fn=fn.__name__), self.assertRaises(Rejected):
+                    fn(body, {})
+
+        def test_task_cap_holds_over_restarts(self):
+            self.line("exa", 100, "usd")
+            def spend(amount):
+                return call(TaskBudget(self.usage, cap=0.01), "exa_lite", "search", 0,
+                            lambda: ([], amount), estimate=amount)["error"]
+            self.usage.unlink()
+            self.assertIsNone(spend(0.007))
+            self.assertIn("task cap", spend(0.004))
+            lines = [json.loads(l) for l in self.usage.read_text().splitlines()]
+            self.assertEqual([(l["provider"], l["task"]) for l in lines], [("exa", "V18")])
+
+        def test_task_makes_only_the_planned_calls(self):
+            made = []
+            for _ in range(2):
+                b = TaskBudget(self.usage)
+                for i in range(4):
+                    r = call(b, "tavily", "fetch", i, lambda: (made.append(1), 0.2))
+            self.assertEqual(len(made), 5)
+            self.assertTrue(r["error"].startswith("budget:"))
+            self.assertLessEqual(plan_text()[1], USD_CAP)
+
+        def test_judge_pool_hides_known_results_and_providers(self):
+            queries = [{"query": "q"}]
+            pool = [{"q": 0, "query": "q", "results": [row("t", "https://a.com/", "s") | {"id": "0-0"}]}]
+            rows = [{"provider": p, "q": 0, "results": [row("t", "https://www.a.com", "s"), row("u", "https://b.com", p)]}
+                    for p in ("parallel", "keenable")]
+            merged, new = add_to_pool(queries, pool, rows)
+            self.assertEqual([x["id"] for x in merged[0]["results"]], ["0-0", "0-n0"])
+            self.assertEqual([sorted(x) for x in new[0]["results"]], [["id", "snippet", "title", "url"]])
+
         def test_brightdata_guard(self):
             real = globals()["brightdata_credits"]
             try:
@@ -945,7 +1463,7 @@ def selftest():
                 PACE = real
             self.assertEqual(check_run(self.dir), [])
             lines = [json.loads(l) for l in self.usage.read_text().splitlines()]
-            self.assertEqual(len(lines), 9 * SEARCH_BUDGET + 5 * FETCH_BUDGET)
+            self.assertEqual(len(lines), 11 * SEARCH_BUDGET + 7 * FETCH_BUDGET)
             d = json.loads((self.dir / "raw.json").read_text())
             d["rows"].pop()
             dump(self.dir / "raw.json", d)
@@ -955,17 +1473,26 @@ def selftest():
     sys.exit(not result.wasSuccessful())
 
 
+def runs_dir():
+    # ignored by git, so a worktree's runs would be lost with it
+    return main_checkout() / "evals" / "runs"
+
+
 def find_run(name):
     if name == "latest":
-        found = sorted(p.name for p in (HERE / "runs").iterdir() if p.is_dir())
+        found = sorted(p.name for p in runs_dir().iterdir() if p.is_dir())
         name = found[-1] if found else name
-    return HERE / "runs" / name
+    return runs_dir() / name
 
 
 if __name__ == "__main__":
     cmd, args = (sys.argv[1] if sys.argv[1:] else ""), sys.argv[2:]
     if cmd == "run":
         run(args)
+    elif cmd == "provider-test":
+        provider_test(args)
+    elif cmd == "tavily-later" and len(args) == 1:
+        tavily_later(find_run(args[0]))
     elif cmd == "score" and len(args) == 1:
         report(find_run(args[0]))
     elif cmd == "check-run" and len(args) == 1:

@@ -26,6 +26,7 @@ pub fn estimate_search(_req: core.SearchRequest) -> Vec<core.Usage> {
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
     if cfg.zone.is_empty() { fail provider_kit.unsupported("search without a serp_zone") }
+    provider_kit.check_mode(.BrightData, req.mode, [])?
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let not_applied: Vec<str> = []

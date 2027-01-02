@@ -1,0 +1,699 @@
+namespace gatewayd
+
+priv const TOKEN: str = "5f0c6d1f2b3a49788796a5b4c3d2e1f05f0c6d1f2b3a49788796a5b4c3d2e1f0"
+
+priv struct Ask {
+    tool: str,
+    args: str,
+    token: str = TOKEN,
+}
+
+priv struct Got {
+    status: u16,
+    /// The text blocks of a tool reply, or the whole body.
+    blocks: Vec<str>,
+    is_error: bool = false,
+}
+
+priv fn post(url: str, token: str, method: str, name: str, params: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"test\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+    let req = http.ClientRequest.post("$url/mcp")
+    for (key, value) in [("Accept", "application/json, text/event-stream"), ("MCP-Protocol-Version", "2026-07-28"), ("Mcp-Method", method.clone())] {
+        req = req.with_header(key, value)?
+    }
+    if !name.is_empty() { req = req.with_header("Mcp-Name", name)? }
+    if !token.is_empty() { req = req.with_bearer(token)? }
+    http.Client.execute(req.with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$method\",\"params\":{$params$meta}}"))?
+}
+
+priv fn ask(url: str, a: Ask) -> Got needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let reply = post(url, a.token, "tools/call", a.tool, "\"name\":\"${a.tool}\",\"arguments\":${a.args},")?
+    let body = reply.text()?
+    let result = member(std.json.Value.parse(body) ?? std.json.Value.Null, "result")
+    let blocks: Vec<str> = []
+    if member(result, "content") is .List { items } {
+        for item in items.view_of() {
+            blocks.push(member(item, "text").as_str() ?? "")
+        }
+    }
+    if blocks.is_empty() { blocks.push(body) }
+    Got { status: reply.status, blocks: move blocks, is_error: member(result, "isError").as_bool() ?? false }
+}
+
+priv fn daemon_url() -> str needs { std.sys.Stdio.CaptureControl, std.sys.Clock } {
+    for _ in 0..500 {
+        for line in (std.sys.Stdio.Capture.stderr_text() ?? "").lines() {
+            if line.starts_with("listening on ") {
+                return "http://${line[13..]}"
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    "http://127.0.0.1:1"
+}
+
+priv fn test_settings() -> Settings {
+    Settings { port: 0, config_dir: "/unused", data_dir: "/unused", accounts: [core.Account.main(p) for p in core.ProviderId.all()], must_read_quota: [] }
+}
+
+priv layer Outside = {
+    std.os.Libc, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.sys.SystemFs,
+    std.sys.Stdio.Capture, std.sys.Signals.Test, std.tasks.PoolTasks, tls.Disabled, http.DnsLookup
+}
+
+priv const LOOPBACK_CLIENT: http.ClientReactorConfig = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+
+priv fn save_page(url: str) needs { core.Store } {
+    let _: Option<()> = try core.Store.cache_put(core.CacheEntry {
+        key: url.clone(), operation: .Fetch, provider: .Exa, url: url.clone(), domain: core.url_host(url),
+        body_json: "{}", stored_at_ms: 1, expires_at_ms: std.i64.MAX,
+    })
+}
+
+/// Runs the daemon with two saved pages, lets `client` talk to it over HTTP, then stops it with SIGTERM.
+priv fn with_daemon<R: std.Portable>(move s: Settings, client: (str) -> R from { client }) -> R
+    needs { core.Router, core.Jobs, core.Providers, core.UrlGuard,
+            std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Signals.TestControl,
+            std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks, std.test.Asserts }
+{
+    let token = std.Redacted.new(TOKEN.clone())
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let nothing = safety.Redactor.new([])
+    let records = std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    provide { core.Store.Memory(memory), StderrLog(nothing, nothing), core.Places.Live(20), core.Telemetry.Kept(records) } {
+        save_page("https://a.com/1")
+        save_page("https://b.com/2")
+        let routing = std.sync.Shared.new_mutex<router.State>(router.State.new())
+        defer std.sync.Shared.release_mutex(move routing)
+        scope {
+            let talk = fork {
+                let out = client(daemon_url())
+                std.sys.Signals.Test.inject(.Term)
+                out
+            }
+            assert run_daemon(move s, token, jobs.Config {}, "/no-usage-file", safety.Redactor.new([]), routing) == 0
+            talk.join_ok()
+        }
+    }
+}
+
+priv fn try_ask(url: str, tool: str, args: str) -> Got needs { http.Client } {
+    let a = Ask { tool: tool.clone(), args: args.clone() }
+    let got: Option<Got> = try ask(url, a)
+    got ?? Got { status: 0, blocks: ["no reply"] }
+}
+
+priv fn json_of(g: Got) -> std.json.Value { std.json.Value.parse(g.blocks[0]) ?? std.json.Value.Null }
+
+priv fn field(g: Got, name: str) -> std.json.Value { member(json_of(g), name) }
+
+priv fn tool_names(url: str) -> Vec<str> needs { http.Client } {
+    let body: Option<str> = try { post(url, TOKEN, "tools/list", "", "")?.text()? }
+    let reply = std.json.Value.parse(body ?? "") ?? std.json.Value.Null
+    let names: Vec<str> = []
+    if member(member(reply, "result"), "tools") is .List { items } {
+        for tool in items.view_of() {
+            names.push(member(tool, "name").as_str() ?? "")
+        }
+    }
+    names
+}
+
+test "the six tools are listed and each one answers" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([core.fake_hit(.Exa, "https://a.com/1", 1)], "page text"),
+        core.Jobs.Fake("{\"kind\":\"research\",\"sources\":[]}")
+    } {
+        let (names, got) = with_daemon(test_settings()) { url =>
+            let got: Vec<Got> = [
+                try_ask(url, "web_search", "{\"query\":\"q\"}"),
+                try_ask(url, "web_fetch", "{\"url\":\"https://a.com/1\"}"),
+                try_ask(url, "web_research", "{\"question\":\"q\"}"),
+                try_ask(url, "web_crawl", "{\"url\":\"https://a.com\",\"action\":\"map\"}"),
+                try_ask(url, "web_job", "{\"job_id\":\"job-1\",\"action\":\"result\"}"),
+                try_ask(url, "gateway_status", "{}"),
+                try_ask(url, "web_search", "{\"query\":\"q\",\"num_results\":21}"),
+            ]
+            (tool_names(url), got)
+        }
+        assert std.text.join(names, " ") == "web_search web_fetch web_research web_crawl web_job gateway_status"
+        for i in 0..6 {
+            assert got[i].status == 200 && !got[i].is_error
+        }
+        let first = field(got[0], "results").at(0)?
+        assert member(first, "url").as_str() == .Some("https://a.com/1")
+        assert field(got[0], "provider").as_str() == .Some("exa")
+        assert field(got[1], "total_chars").as_u64() == .Some(9)
+        assert got[1].blocks[1].contains("page text")
+        for i in 2..5 {
+            assert field(got[i], "status").as_str() == .Some("completed")
+            assert field(got[i], "result").is_object()
+        }
+        assert field(got[5], "providers").len() == core.ProviderId.all().len()
+        assert got[6].is_error
+        assert member(field(got[6], "error"), "field").as_str() == .Some("num_results")
+    } }
+}
+
+/// Counts the calls that would reach a provider. The query "slow" takes two seconds, "broken" fails inside.
+priv layer core.Router.Web(page: str, calls: std.sync.Shared<std.sync.Atomic<u64>>): core.Router needs { core.Router, std.sys.Clock } {
+    fn search(req: core.SearchRequest, choice: core.Choice) -> core.Answer<Vec<core.SearchHit>> fails { core.GatewayError } {
+        std.sync.Shared.with(calls) { n => let _ = n.fetch_add(1, std.sync.Ordering.SeqCst) }
+        if req.query == "slow" { std.sys.Clock.sleep(std.time.seconds(2)) }
+        if req.query.starts_with("broken") { fail core.GatewayError.Internal { message: "ledger row 42 is damaged" } }
+        core.Router.search(req, choice)?
+    }
+    fn fetch(req: core.FetchRequest, _choice: core.Choice) -> core.Answer<core.FetchedPage> fails { core.GatewayError } {
+        std.sync.Shared.with(calls) { n => let _ = n.fetch_add(1, std.sync.Ordering.SeqCst) }
+        core.Answer { value: core.FetchedPage { text: page.clone(), url: req.url.clone() }, provider: .Tavily, account: "tavily-main", fetched_at_ms: 1 }
+    }
+    ..
+}
+
+priv fn count_of(calls: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(calls) { n => n.load(std.sync.Ordering.SeqCst) }
+}
+
+priv fn wait_for_calls(calls: std.sync.Shared<std.sync.Atomic<u64>>, n: u64) needs { std.sys.Clock } {
+    for _ in 0..500 {
+        if count_of(calls) >= n { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+test "a missing or wrong token gets 401 before any tool runs" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([], ""), core.Router.Web("", calls), core.Jobs.Fake("{}")
+    } {
+        let statuses = with_daemon(test_settings()) { url =>
+            let out: Vec<u16> = []
+            for token in ["", "wrong", TOKEN] {
+                let got: Option<Got> = try ask(url, Ask { tool: "web_search", args: "{\"query\":\"q\"}", token: token.clone() })
+                out.push(if got is .Some(g) { g.status } else { 0 })
+            }
+            out
+        }
+        assert statuses == [401, 401, 200]
+        assert count_of(calls) == 1
+    } }
+}
+
+test "a slow call does not delay others, and a full gateway still cancels jobs" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    let s = test_settings()
+    s.queue.room = 2
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([], ""), core.Router.Web("", calls), core.Jobs.Fake("{}")
+    } {
+        let (fast, fast_ms, full, cancel, slow_ok) = with_daemon(move s) { url =>
+            scope {
+                let slow = fork { try_ask(url, "web_search", "{\"query\":\"slow\"}") }
+                wait_for_calls(calls, 1)
+                let started = std.sys.Clock.now()
+                let fast = try_ask(url, "web_search", "{\"query\":\"q\"}")
+                let fast_ms = (std.sys.Clock.now() - started) / 1_000_000
+                let slow_too = fork { try_ask(url, "web_search", "{\"query\":\"slow\"}") }
+                wait_for_calls(calls, 3)
+                let full = try_ask(url, "web_search", "{\"query\":\"q\"}")
+                let cancel = try_ask(url, "web_job", "{\"job_id\":\"job-1\",\"action\":\"cancel\"}")
+                let first = slow.join_ok()
+                let second = slow_too.join_ok()
+                (fast, fast_ms, full, cancel, !first.is_error && !second.is_error)
+            }
+        }
+        assert fast.status == 200 && !fast.is_error
+        assert fast_ms < 1_000
+        assert member(field(full, "error"), "code").as_str() == .Some("busy")
+        assert field(cancel, "job_id").as_str() == .Some("job-1")
+        assert slow_ok
+    } }
+}
+
+priv fn inside_markers(block: str) -> str {
+    let from = (block.find(">>>\n") ?? 0) + 4
+    let to = block.find("\n<<<END_WEB_CONTENT id=") ?? from
+    block[from..to].clone()
+}
+
+test "a 200,000 character page joins back exactly" {
+    let page = ""
+    for _ in 0..40_000 {
+        page.push("aé漢🙂\n")
+    }
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([], ""), core.Router.Web(page, calls), core.Jobs.Fake("{}")
+    } {
+        let (joined, totals, ids) = with_daemon(test_settings()) { url =>
+            let joined = ""
+            let totals: Vec<u64> = []
+            let ids: Vec<str> = []
+            let next: Option<u64> = .Some(0)
+            while totals.len() < 10 && next is .Some(offset) {
+                let part = try_ask(url, "web_fetch", "{\"url\":\"https://a.com\",\"max_chars\":70001,\"offset\":$offset}")
+                totals.push(field(part, "total_chars").as_u64() ?? 0)
+                next = field(part, "next_offset").as_u64()
+                if part.blocks.len() == 2 {
+                    joined.push(inside_markers(part.blocks[1]))
+                    ids.push(part.blocks[1].lines()[0].clone())
+                }
+            }
+            (joined, totals, ids)
+        }
+        assert totals == [200_000, 200_000, 200_000]
+        assert joined == page
+        assert ids.len() == 3 && ids[0] != ids[1] && ids[1] != ids[2]
+    } }
+}
+
+priv layer core.UrlGuard.Strict: core.UrlGuard {
+    fn input(url: str, allow_sensitive: bool) -> Option<str> {
+        if url.contains("//localhost") { return .Some("the address is private") }
+        if url.contains("X-Amz-Signature") && !allow_sensitive { return .Some("the link carries a signature") }
+        .None
+    }
+    fn final_url(_url: str) -> Option<str> { .None }
+}
+
+test "a private or signed link is refused before any provider call" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.Strict,
+        core.Router.Fake([], ""), core.Router.Web("", calls), core.Jobs.Fake("{}")
+    } {
+        let (refused, before, allowed) = with_daemon(test_settings()) { url =>
+            let signed = "\"url\":\"https://a.com/f?X-Amz-Signature=1\""
+            let refused: Vec<Got> = [
+                try_ask(url, "web_fetch", "{\"url\":\"http://localhost/\"}"),
+                try_ask(url, "web_crawl", "{\"url\":\"http://localhost/\",\"action\":\"map\"}"),
+                try_ask(url, "web_fetch", "{$signed}"),
+            ]
+            let before = count_of(calls)
+            (refused, before, try_ask(url, "web_fetch", "{$signed,\"allow_sensitive_url\":true}"))
+        }
+        for g in refused {
+            assert g.is_error
+            assert member(field(g, "error"), "field").as_str() == .Some("url")
+        }
+        assert before == 0
+        assert !allowed.is_error && count_of(calls) == 1
+    } }
+}
+
+test "the log and the error replies hold no token, query, link, page text or internal detail" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let calls = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move calls)
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([], ""), core.Router.Web("private page words", calls), core.Jobs.Fake("{}")
+    } {
+        let (broken, read) = with_daemon(test_settings()) { url =>
+            (try_ask(url, "web_search", "{\"query\":\"broken merger plans\"}"), try_ask(url, "web_fetch", "{\"url\":\"https://a.com/merger\"}"))
+        }
+        assert broken.is_error && !read.is_error
+        assert !broken.blocks[0].contains("ledger")
+        assert !broken.blocks[0].contains(TOKEN) && !read.blocks[0].contains(TOKEN)
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("\"tool\":\"web_fetch\"")
+        for secret in [TOKEN, "merger", "a.com", "private page"] {
+            assert !log.contains(secret)
+        }
+    } }
+}
+
+test "clearing the cache removes only what the filter names" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    provide { Outside } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([], ""), core.Jobs.Fake("{}")
+    } {
+        let replies = with_daemon(test_settings()) { url =>
+            let out: Vec<str> = []
+            for body in ["{\"domain\":\"a.com\",\"all\":true}", "{\"url\":\"https://A.com/1?utm_source=x#top\"}", "{\"domain\":\"a.com\"}", "{\"all\":true}"] {
+                let reply: Option<http.ClientResponse> = try {
+                    http.Client.execute(http.ClientRequest.post("$url/admin/cache/clear").with_bearer(TOKEN)?.with_json_body(body))?
+                }
+                out.push(if reply is .Some(r) { if r.status == 200 { r.text() ?? "" } else { "${r.status}" } } else { "no reply" })
+            }
+            out
+        }
+        assert replies == ["400", "{\"cleared\":1}", "{\"cleared\":0}", "{\"cleared\":1}"]
+    } }
+}
+
+/// Bright Data's own count, readable or not. The answer waits for `go`.
+priv layer core.Providers.Count(readable: bool, go: std.sync.Shared<std.sync.Atomic<bool>>): core.Providers needs { core.Providers, std.sys.Clock } {
+    fn official_quota(a: core.Account) -> core.OfficialQuota fails { core.ProviderError } {
+        if a.provider != .BrightData { fail core.fail_with(.Unsupported) }
+        for _ in 0..500 {
+            if (std.sync.Shared.with(go) { g => g.load(std.sync.Ordering.SeqCst) }) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        if !readable { fail core.fail_with(.Timeout) }
+        core.OfficialQuota { unit: .Request, remaining: 4_000 }
+    }
+    ..
+}
+
+priv fn bright_data_on(status: Got) -> Option<bool> {
+    if field(status, "providers") is .List { items } {
+        for p in items.view_of() {
+            if member(p, "provider").as_str() == .Some("brightdata") { return member(p, "on").as_bool() }
+        }
+    }
+    .None
+}
+
+priv fn status_after_check(url: str) -> Got needs { http.Client, std.sys.Clock } {
+    let got = try_ask(url, "gateway_status", "{}")
+    for _ in 0..500 {
+        if !field(got, "quota_checked_at").is_null() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+        got = try_ask(url, "gateway_status", "{}")
+    }
+    got
+}
+
+test "Bright Data stays off until its own count was read" {
+    for readable in [false, true] {
+        let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+        defer std.sync.Shared.release_mutex(move fakes)
+        let go = std.sync.Shared.new(std.sync.Atomic.new(false))
+        defer std.sync.Shared.release(move go)
+        let s = test_settings()
+        s.must_read_quota = [.BrightData]
+        s.limits = [core.Limit { account: "brightdata-main", provider: .BrightData, unit: .Request, cap: 5_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
+        provide { Outside } { provide {
+            http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.Providers.Count(readable, go), core.UrlGuard.AllowAll,
+            core.Router.Fake([], ""), core.Jobs.Fake("{}")
+        } {
+            let (before, status) = with_daemon(move s) { url =>
+                let before = try_ask(url, "gateway_status", "{}")
+                std.sync.Shared.with(go) { g => g.store(true, std.sync.Ordering.SeqCst) }
+                (before, status_after_check(url))
+            }
+            assert bright_data_on(before) == .Some(false)
+            assert !field(status, "quota_checked_at").is_null()
+            assert bright_data_on(status) == .Some(readable)
+        } }
+    }
+}
+
+test "a block after a charged call ends at the corrected renewal day, and the status names its reason" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let s = test_settings()
+    s.accounts = [core.Account.main(.BrightData)]
+    s.must_read_quota = [.BrightData]
+    s.limits = [core.Limit { account: "brightdata-main", provider: .BrightData, unit: .Request, cap: 5_000, reset: .MonthDay { day: 15 }, nano_usd_per_unit: 0 }]
+    let ctx = ToolContext.new(s.clone(), safety.Redactor.new([]), 0)
+    let day: i64 = 86_400_000
+    // The test clock starts on 1 January 1970.
+    provide { std.sys.Clock.Test, core.Store.Memory(memory), core.Providers.Fake(fakes) } {
+        core.Store.set_setting("paid_until.brightdata-main", "${31 * day}", 0)?
+        prepare_store(s)?
+        assert router.paid_until_ms("brightdata-main", wall_ms())? == .Some(14 * day)
+        let done = gateway_status(ctx)?
+        let .Text { text: status } = done.result.content[0] else { fail core.StoreError.NotFound }
+        assert status.contains("\"reason\":\"stopped after a charged call\"") && status.contains("\"off_until\":\"1970-01-15T00:00:00Z\"")
+        assert !status.contains("no quota left")
+        std.sys.Clock.Test.advance(std.time.seconds(14 * 86_400))
+        prepare_store(s)?
+        assert router.paid_until_ms("brightdata-main", wall_ms())? == .None
+    }
+}
+
+/// Says 20 are left, while a call of 9 settles before that reply arrives.
+priv layer core.Providers.SlowCount: core.Providers needs { core.Providers, core.Store, std.sys.Clock } {
+    fn official_quota(a: core.Account) -> core.OfficialQuota fails { core.ProviderError } {
+        if a.provider != .Exa { fail core.fail_with(.Unsupported) }
+        let nine: Vec<core.Usage> = [core.Usage { unit: .Request, amount: 9, exact: true }]
+        std.sys.Clock.sleep(std.time.millis(20))
+        let _: Option<()> = try {
+            let row = core.Store.reserve(core.Reservation { account: a.id.clone(), provider: a.provider, operation: .Search, estimate: nine.clone() }, wall_ms())?
+            core.Store.settle(row, .Settled, nine, core.AttemptNote {}, wall_ms())?
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+        core.OfficialQuota { unit: .Request, remaining: 20 }
+    }
+    ..
+}
+
+test "a call that settles while the provider's count is read is taken off that count" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let nothing = safety.Redactor.new([])
+    let s = test_settings()
+    s.limits = [core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
+    provide { Outside } { provide { core.Store.Memory(memory), core.Providers.Fake(fakes), StderrLog(nothing, nothing) } {
+        provide { core.Providers.SlowCount } {
+            prepare_store(s)?
+            let routing = std.sync.Shared.new_mutex<router.State>(router.State.new())
+            defer std.sync.Shared.release_mutex(move routing)
+            let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+            defer std.sync.Shared.release(move stop)
+            let seen = Readings {}
+            check_quotas(s, routing, mut seen, true, stop)
+            assert core.Store.quota(wall_ms())?[0].available == 11
+        }
+    } }
+}
+
+/// Reads every count and notes whose it was.
+priv layer core.Providers.Noted(asked: std.sync.Shared<std.sync.Mutex<Vec<str>>>): core.Providers needs { core.Providers } {
+    fn official_quota(a: core.Account) -> core.OfficialQuota fails { core.ProviderError } {
+        std.sync.Shared.with_mutex(asked) { mut list => list.push(a.id.clone()) }
+        core.OfficialQuota { unit: .Request, remaining: 20 }
+    }
+    ..
+}
+
+test "after the first round only accounts that were used are read again" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let asked = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move asked)
+    let routing = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move routing)
+    let stop = std.sync.Shared.new(std.sync.Atomic.new(false))
+    defer std.sync.Shared.release(move stop)
+    let s = test_settings()
+    s.accounts = [core.Account.main(.Exa), core.Account.main(.Octen)]
+    s.limits = [core.Limit { account: a.id.clone(), provider: a.provider, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 0 } for a in s.accounts]
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(memory), core.Providers.Fake(fakes), core.Providers.Noted(asked) } {
+        prepare_store(s)?
+        let seen = Readings {}
+        check_quotas(s, routing, mut seen, true, stop)
+        check_quotas(s, routing, mut seen, false, stop)
+        let one: Vec<core.Usage> = [core.Usage { unit: .Request, amount: 1, exact: true }]
+        let _ = core.Store.reserve(core.Reservation { account: "octen-main", provider: .Octen, operation: .Search, estimate: one }, wall_ms())?
+        check_quotas(s, routing, mut seen, false, stop)
+        assert std.sync.Shared.with_mutex(asked) { mut list => list.clone() } == ["exa-main", "octen-main", "octen-main"]
+    }
+}
+
+priv layer std.sys.Clock.Ahead(ms: std.sync.Shared<std.sync.Atomic<i64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.sync.Shared.with(ms, { n => n.load(std.sync.Ordering.SeqCst) }) * 1_000_000 }
+    }
+    ..
+}
+
+/// The status, and the named text member of the JSON reply.
+priv fn dashboard_ask(req: http.ClientRequest, key: str, name: str) -> (u16, str) needs { http.Client } {
+    let reply: Option<http.ClientResponse> = try {
+        http.Client.execute(if key.is_empty() { req.clone() } else { req.clone().with_bearer(key)? })?
+    }
+    let .Some(r) = move reply else { return (0, "") }
+    let body = std.json.Value.parse(r.text() ?? "") ?? std.json.Value.Null
+    (r.status, member(body, name).as_str() ?? "")
+}
+
+priv fn read_dashboard(url: str, key: str) -> u16 needs { http.Client, std.sys.Clock } {
+    let days: Vec<str> = []
+    for i in 0..30 { days.push("${wall_ms() - (29 - i.to_i64()) * 86_400_000}") }
+    dashboard_ask(http.ClientRequest.get("$url/dashboard/data?period=today&days=${std.text.join(days, ",")}"), key, "").0
+}
+
+priv fn open_code(url: str) -> str needs { http.Client } {
+    dashboard_ask(http.ClientRequest.post("$url/admin/dashboard/open").with_json_body("{}"), TOKEN, "code").1
+}
+
+priv fn trade(url: str, code: str) -> (u16, str) needs { http.Client } {
+    dashboard_ask(http.ClientRequest.post("$url/dashboard/session").with_json_body("{\"code\":\"$code\"}"), "", "key")
+}
+
+test "a dashboard code works once and for a minute, and its key only reads the dashboard" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    let ahead = std.sync.Shared.new(std.sync.Atomic.new<i64>(0))
+    defer std.sync.Shared.release(move ahead)
+    provide { Outside } { provide { std.sys.Clock.Ahead(ahead) } { provide {
+        http.Client.Reactor(LOOPBACK_CLIENT), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Router.Fake([], ""), core.Jobs.Fake("{}")
+    } {
+        let (first, statuses) = with_daemon(test_settings()) { url =>
+            let code = open_code(url)
+            let first = trade(url, code)
+            let key = first.1.clone()
+            let mcp: Option<http.ClientResponse> = try post(url, key, "tools/list", "", "")
+            let out: Vec<u16> = [
+                trade(url, code).0,
+                trade(url, "").0,
+                read_dashboard(url, key),
+                read_dashboard(url, ""),
+                if mcp is .Some(r) { r.status } else { 0 },
+                dashboard_ask(http.ClientRequest.post("$url/admin/cache/clear").with_json_body("{\"all\":true}"), key, "").0,
+                dashboard_ask(http.ClientRequest.post("$url/admin/dashboard/open").with_json_body("{}"), key, "").0,
+            ]
+            let late = open_code(url)
+            std.sync.Shared.with(ahead) { n => n.store(60_001, std.sync.Ordering.SeqCst) }
+            out.push(trade(url, late).0)
+            out.push(read_dashboard(url, key))
+            std.sync.Shared.with(ahead) { n => n.store(31 * 86_400_000, std.sync.Ordering.SeqCst) }
+            out.push(read_dashboard(url, key))
+            (first, out)
+        }
+        assert first.0 == 200 && first.1.len() == 64
+        assert statuses == [401, 401, 200, 401, 401, 401, 401, 401, 200, 401]
+    } } }
+}
+
+test "a dashboard request with impossible days is refused" {
+    for days in ["1,-9223372036854775808", "-9223372036854775808", "1,0"] {
+        let got = try dashboard_query("period=today&days=$days", 1_800_000_000_000)
+        assert got is .Err(f) && f == bad("days", "days must be the last 30 midnights")
+    }
+}
+
+/// Takes a moment to answer, for calls that overlap.
+priv layer core.Providers.SlowSearch: core.Providers needs { core.Providers, std.sys.Clock } {
+    fn search(a: core.Account, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        std.sys.Clock.sleep(std.time.millis(200))
+        core.Providers.search(a, req)?
+    }
+    ..
+}
+
+/// Hits and misses of searches today.
+priv fn search_lookups() -> (u64, u64) needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    let now_ms = wall_ms()
+    for l in core.Store.dashboard(core.DashboardQuery { now_ms, day_starts: [now_ms - 86_400_000], days: 1 })?.cache.lookups {
+        if l.operation == .Search { return (l.hits, l.misses) }
+    }
+    (0, 0)
+}
+
+test "every search counts one cache lookup, also when two share one provider call" {
+    let answer: std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError> = .Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com/1", 1)] })
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    std.sync.Shared.with_mutex(fakes) { mut f => f.search.insert(.Exa, [answer.clone(), answer.clone()]) }
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let records = std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    let cfg = router.Config {
+        accounts: [core.Account.main(.Exa)],
+        levels: [core.Level { name: "normal", operation: .Search, members: [core.Member { account: "exa-main", share: 1 }] }],
+    }
+    let state = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let searches = router.Flights.new<Vec<core.SearchHit>>()
+    defer router.Flights.release(move searches)
+    let fetches = router.Flights.new<core.FetchedPage>()
+    defer router.Flights.release(move fetches)
+    provide {
+        std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(memory), core.Providers.Fake(fakes), core.Providers.SlowSearch, core.UrlGuard.AllowAll,
+        core.Places.Live(20), core.Telemetry.Kept(records),
+        core.Router.Live(cfg, state, searches, fetches), core.Router.Counted(true)
+    } {
+        core.Store.set_limits([core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 0 }])?
+        let one = core.SearchRequest { query: "one" }
+        let _ = core.Router.search(one, core.Choice {})?
+        assert search_lookups()? == (0, 1)
+        let _ = core.Router.search(one, core.Choice {})?
+        assert search_lookups()? == (1, 1)
+        let two = core.SearchRequest { query: "two" }
+        scope {
+            let first = fork { try core.Router.search(two, core.Choice {}) }
+            let second = fork { try core.Router.search(two, core.Choice {}) }
+            let (a, b) = (first.join_ok(), second.join_ok())
+            assert a.is_ok() && b.is_ok()
+        }
+        assert search_lookups()? == (1, 3)
+        assert std.sync.Shared.with_mutex(fakes) { mut f => f.calls.len() } == 2
+    }
+}
+
+/// Cache reads go to a queue that nobody serves.
+priv layer core.Store.SilentCache(unserved: std.sync.Channel<store.StoreReq>): core.Store needs { core.Store } {
+    fn cache_get(key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<core.CacheEntry> fails { core.StoreError } {
+        provide { core.Store.Queue(unserved) } { core.Store.cache_get(key, max_age_s, now_ms)? }
+    }
+    ..
+}
+
+test "a search waits one second for a cache that never answers" {
+    let fakes = std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {})
+    defer std.sync.Shared.release_mutex(move fakes)
+    std.sync.Shared.with_mutex(fakes) { mut f => f.search.insert(.Exa, [.Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com/1", 1)] })]) }
+    let memory = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move memory)
+    let records = std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {})
+    defer std.sync.Shared.release_mutex(move records)
+    let unserved = store.store_queue()
+    defer store.store_release(move unserved)
+    let cfg = router.Config {
+        accounts: [core.Account.main(.Exa)],
+        levels: [core.Level { name: "normal", operation: .Search, members: [core.Member { account: "exa-main", share: 1 }] }],
+    }
+    let state = std.sync.Shared.new_mutex<router.State>(router.State.new())
+    defer std.sync.Shared.release_mutex(move state)
+    let searches = router.Flights.new<Vec<core.SearchHit>>()
+    defer router.Flights.release(move searches)
+    let fetches = router.Flights.new<core.FetchedPage>()
+    defer router.Flights.release(move fetches)
+    provide {
+        std.Log.Null, std.sys.Clock.Live, core.Store.Memory(memory), core.Store.SilentCache(unserved), core.Providers.Fake(fakes), core.UrlGuard.AllowAll,
+        core.Places.Live(20), core.Telemetry.Kept(records), core.Router.Live(cfg, state, searches, fetches)
+    } {
+        core.Store.set_limits([core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 10, reset: .MonthStart, nano_usd_per_unit: 0 }])?
+        let before = std.sys.Clock.now()
+        assert core.Router.search(core.SearchRequest { query: "q" }, core.Choice {})?.provider == .Exa
+        let took_ms = (std.sys.Clock.now() - before) / 1_000_000
+        assert took_ms >= 900 && took_ms < 1_900
+    }
+    // The second key was not tried.
+    assert unserved.len() == 1
+}

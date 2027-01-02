@@ -1,0 +1,149 @@
+namespace places
+
+priv const LONG_MS: u64 = 10_000
+
+@derive(std.Eq, std.Show, Copy)
+priv enum Rival { Cancel, Timeout, Stop }
+
+/// How a call ended: `.None` when it was let in, and then it has left again.
+priv fn visit(caller: str, wait_ms: u64, cancel: Option<view core.Cancel>) -> Option<core.PlacesError> needs { core.Places } {
+    match try core.Places.enter(caller, .Quick, wait_ms, cancel) {
+        .Ok(t) => {
+            core.Places.leave(move t)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn wait_until(at_ns: u64) needs { std.sys.Clock } {
+    while std.sys.Clock.now() < at_ns {}
+}
+
+priv fn wait_for_waiting(n: u32) needs { core.Places } {
+    while core.Places.view().waiting_quick < n {}
+}
+
+/// One place, held. `first` and `next` wait for it. The place comes free, or the limit goes up, while `first` is cancelled, runs
+/// out of time or is stopped. True when `first` was let in.
+priv fn race(rival: Rival, raise: bool, round: u64) -> bool
+    needs { core.Places, std.sys.Clock, std.tasks.Tasks } fails { core.PlacesError } {
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    let held = core.Places.enter("held", .Quick, 0, .None)?
+    let started = std.sys.Clock.now()
+    let first_ms: u64 = if rival == .Timeout { 1 } else { LONG_MS }
+    let (first_end, next_end) = scope {
+        let first = fork { visit("first", first_ms, .Some(cancel)) }
+        while core.Places.view().waiting_quick < 1 && !first.is_finished() {}
+        let next = fork { visit("next", LONG_MS, .None) }
+        while core.Places.view().waiting_quick < 2 && !first.is_finished() {}
+        // The rival acts at `at`, and the place comes free somewhere around it.
+        let at = if rival == .Timeout { started + 1_000_000 } else { std.sys.Clock.now() + 50_000 }
+        let other = fork {
+            wait_until(at)
+            match rival {
+                .Cancel => cancel.cancel(),
+                .Stop => core.Places.stop(),
+                .Timeout => {},
+            }
+        }
+        wait_until(at - 10_000 + (round % 50) * if rival == .Timeout { 10_000 } else { 400 })
+        if raise { core.Places.set_running(2) }
+        core.Places.leave(move held)
+        other.join_ok()
+        (first.join_ok(), next.join_ok())
+    }
+    // Somebody let in without being woken would sit out the whole wait.
+    assert std.sys.Clock.now() - started < 5_000_000_000
+    match rival {
+        .Cancel => { assert first_end == .None || first_end == .Some(.Cancelled) },
+        .Timeout => { assert first_end == .None || first_end == .Some(.TimedOut { retry_after_s: 2 }) },
+        .Stop => { assert first_end == .None || first_end == .Some(.Stopped) },
+    }
+    assert next_end == .None || (rival == .Stop && next_end == .Some(.Stopped))
+    assert core.Places.view() == core.PlacesView { limit: if raise { 2 } else { 1 } }
+    first_end == .None
+}
+
+test "no place is lost when a call is cancelled, times out or is stopped while it is let in" {
+    for rival in [Rival.Cancel, Rival.Timeout, Rival.Stop] {
+        for raise in [false, true] {
+            let let_in: u64 = 0
+            for round in 0..1000 {
+                provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Places.Live(1) } {
+                    if race(rival, raise, round)? { let_in += 1 }
+                }
+            }
+            assert let_in > 0 && let_in < 1000
+        }
+    }
+}
+
+test "two hundred calls of ten callers all get in, never more than eight at once" {
+    let inside = std.sync.Atomic.new<u64>(0)
+    let most = std.sync.Atomic.new<u64>(0)
+    let served = std.sync.Atomic.new<u64>(0)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Places.Live(8) } {
+        std.tasks.parallel_for(40) { worker =>
+            for _ in 0..5 {
+                let entered = try core.Places.enter("caller ${worker % 10}", .Quick, LONG_MS, .None)
+                if move entered is .Ok(t) {
+                    let now = inside.fetch_add(1, .SeqCst) + 1
+                    loop (seen: u64 = most.load(.SeqCst)) {
+                        if now <= seen { break }
+                        let (old, won) = most.compare_exchange(seen, now, .SeqCst, .SeqCst)
+                        if won { break }
+                        continue(old)
+                    }
+                    // Nobody leaves before eight were inside together, and a ninth would show in `most`.
+                    while most.load(.SeqCst) < 8 {}
+                    let _ = inside.fetch_sub(1, .SeqCst)
+                    let _ = served.fetch_add(1, .SeqCst)
+                    core.Places.leave(move t)
+                }
+            }
+        }
+        assert core.Places.view() == core.PlacesView { limit: 8 }
+    }
+    assert served.load(.SeqCst) == 200
+    assert most.load(.SeqCst) == 8
+}
+
+test "cancel wakes its own call and stop wakes all others, at once" {
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, core.Places.Live(1) } {
+        let held = core.Places.enter("held", .Quick, 0, .None)?
+        defer core.Places.leave(move held)
+        let started = std.sys.Clock.now()
+        scope {
+            let cancelled = fork { visit("a", LONG_MS, .Some(cancel)) }
+            let others = fork { std.tasks.run_workers(20) { i => visit("b${i}", LONG_MS, .None) } }
+            wait_for_waiting(21)
+            cancel.cancel()
+            assert cancelled.join_ok() == .Some(.Cancelled)
+            assert core.Places.view().waiting_quick == 20
+            core.Places.stop()
+            for end in others.join_ok() { assert end == .Some(.Stopped) }
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+        assert visit("late", LONG_MS, .None) == .Some(.Stopped)
+    }
+}
+
+test "a call that waited in vain hears when to try again" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, core.Places.Live(1) } {
+        let past = core.Places.enter("a", .Quick, 0, .None)?
+        std.sys.Clock.sleep(std.time.millis(6_500))
+        core.Places.leave(move past)
+        let held = core.Places.enter("a", .Quick, 0, .None)?
+        scope {
+            let waiting = fork { std.tasks.run_workers(2) { _ => visit("b", LONG_MS, .None) } }
+            wait_for_waiting(2)
+            assert visit("c", 0, .None) == .Some(.TimedOut { retry_after_s: 13 })
+            core.Places.leave(move held)
+            let _ = waiting.join_ok()
+        }
+    }
+}

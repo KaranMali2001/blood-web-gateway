@@ -1,0 +1,174 @@
+namespace safety
+
+priv const LEVEL_SLOTS: u64 = 64
+/// Backups are used in order; their share is never compared.
+priv const BACKUP_SHARE: u32 = 1
+
+priv const DEFAULT_LEVELS: str = """
+[search.normal]
+members = [
+  { account = "you-main", share = 55 }, { account = "octen-main", share = 25 },
+  { account = "keenable-main", share = 10 }, { account = "brave-main", share = 5 },
+  { account = "tavily-main", share = 5 },
+]
+backup = ["firecrawl-main", "brightdata-main", "jina-main", "serpapi-main"]
+
+[search.premium]
+members = [
+  { account = "parallel-main", mode = "fast", share = 65 },
+  { account = "exa-main", mode = "lite", share = 35 },
+]
+backup = ["level:normal"]
+
+[fetch.normal]
+members = [
+  { account = "you-main", share = 50 }, { account = "jina-main", share = 30 },
+  { account = "keenable-main", share = 20 },
+]
+backup = ["firecrawl-main", "exa-main", "parallel-main", "tavily-main"]
+
+[fetch.browser]
+members = [{ account = "firecrawl-main", share = 100 }]
+
+[crawl.normal]
+members = [{ account = "firecrawl-main", share = 100 }]
+backup = ["tavily-main"]
+"""
+
+priv fn level_names() -> Vec<(core.Operation, str, str)> {
+    [
+        (.Search, "search", "normal"), (.Search, "search", "premium"),
+        (.Fetch, "fetch", "normal"), (.Fetch, "fetch", "browser"),
+        (.Crawl, "crawl", "normal"),
+    ]
+}
+
+priv fn bad_file(message: str) -> SetupError {
+    SetupError.Invalid { path: "gateway.toml", message: message.clone() }
+}
+
+priv fn refuse_scalar(snap: config.Snapshot, key: str, wanted: str) fails { SetupError } {
+    if snap.contains(key) {
+        fail bad_file("$key must be a $wanted")
+    }
+}
+
+priv fn has_member(snap: config.Snapshot, at: str) -> bool {
+    ["account", "mode", "share"].any({ f => snap.contains("$at.$f") })
+}
+
+priv fn is_level_set(snap: config.Snapshot, at: str) -> bool {
+    for i in 0..LEVEL_SLOTS {
+        if snap.contains("$at.members.$i") || has_member(snap, "$at.members.$i") || snap.contains("$at.backup.$i") {
+            return true
+        }
+    }
+    false
+}
+
+/// `at` is where the level is in `snap`, and `key` is its name for a person.
+priv fn level_of(snap: config.Snapshot, at: str, key: str, name: str, operation: core.Operation, accounts: Vec<AccountSettings>, is_default: bool, mut warnings: Vec<str>) -> core.Level fails { SetupError } {
+    let members: Vec<core.Member> = []
+    let backup: Vec<core.Backup> = []
+    let used: Vec<(str, Option<str>)> = []
+    for i in 0..LEVEL_SLOTS {
+        let (from, place) = ("$at.members.$i", "$key.members.$i")
+        refuse_scalar(snap, from, "table")?
+        if !has_member(snap, from) {
+            continue
+        }
+        let .Some(share) = in_range(raw(snap, "$from.share") ?? "", 1, 1_000) else {
+            fail bad_file("$place.share must be a whole number from 1 to 1000")
+        }
+        let account = raw(snap, "$from.account") ?? ""
+        if !accounts.any({ a => a.account.id == account }) {
+            warnings.push(unknown_account(key, place, account, is_default))
+            continue
+        }
+        let mode = raw(snap, "$from.mode")
+        if used.contains((account.clone(), mode.clone())) {
+            fail bad_file("$place repeats an account and mode of this level")
+        }
+        used.push((account.clone(), mode.clone()))
+        members.push(core.Member { account: account, mode: mode, share: share.to_u32() })
+    }
+    for i in 0..LEVEL_SLOTS {
+        let place = "$key.backup.$i"
+        let .Some(text) = raw(snap, "$at.backup.$i") else { continue }
+        if used.contains((text.clone(), .None)) {
+            fail bad_file("$place repeats an account or level of this level")
+        }
+        if text.starts_with("level:") {
+            let other = text["level:".len()..text.len()].clone()
+            if !level_names().any({ l => l.0 == operation && l.2 == other }) {
+                warnings.push("unknown level left out: $place")
+                continue
+            }
+            backup.push(.Level(other))
+        } else if accounts.any({ a => a.account.id == text }) {
+            backup.push(.Account(core.Member { account: text.clone(), share: BACKUP_SHARE }))
+        } else {
+            warnings.push(unknown_account(key, place, text, is_default))
+            continue
+        }
+        used.push((text, .None))
+    }
+    core.Level { name: name.clone(), operation: operation, members: members, backup: backup }
+}
+
+/// Shows the account only when the name is our own: one from the file could be a misplaced key.
+priv fn unknown_account(key: str, place: str, account: str, is_default: bool) -> str {
+    if is_default {
+        "$key is not set and its default names $account, which does not exist"
+    } else {
+        "unknown account left out: $place"
+    }
+}
+
+priv fn leads_back(levels: Vec<core.Level>, l: core.Level, seen: Vec<str>) -> bool {
+    if seen.contains(l.name) {
+        return true
+    }
+    let path = seen.clone()
+    path.push(l.name.clone())
+    for b in l.backup {
+        if b is .Level(name) {
+            for next in levels {
+                if next.operation == l.operation && next.name == name && leads_back(levels, next, path) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A level that the file leaves out keeps its default.
+priv fn levels_of(snap: config.Snapshot, accounts: Vec<AccountSettings>, mut warnings: Vec<str>) -> Vec<core.Level> fails { SetupError } {
+    let defaults = config.parse_toml_config(DEFAULT_LEVELS, "default levels") catch { e => fail bad_file(std.text.show(e)) }
+    refuse_scalar(snap, "levels", "table")?
+    let out: Vec<core.Level> = []
+    for (operation, group, name) in level_names() {
+        let key = "levels.$group.$name"
+        refuse_scalar(snap, "levels.$group", "table")?
+        refuse_scalar(snap, key, "table")?
+        refuse_scalar(snap, "$key.members", "list")?
+        refuse_scalar(snap, "$key.backup", "list")?
+        let level = if is_level_set(snap, key) {
+            level_of(snap, key, key, name, operation, accounts, false, mut warnings)?
+        } else {
+            level_of(defaults, "$group.$name", key, name, operation, accounts, true, mut warnings)?
+        }
+        if key == "levels.search.normal" && level.members.is_empty() {
+            fail bad_file("$key has no usable member")
+        }
+        out.push(level)
+    }
+    let names = level_names()
+    for i in 0..out.len() {
+        if leads_back(out, out[i], []) {
+            fail bad_file("levels.${names[i].1}.${names[i].2}.backup leads back to a level before it")
+        }
+    }
+    out
+}

@@ -1,0 +1,226 @@
+namespace telemetry
+
+/// The names of `minutes`. `gauge` takes the first two; the saver works out the other three.
+pub const QUEUE_WAITING: str = "queue.waiting"
+pub const QUOTA_LEFT: str = "quota.left"
+pub const QUEUE_WAIT_MS: str = "queue.wait_ms"
+pub const CACHE_RESULT: str = "cache.result"
+pub const SPANS_DROPPED: str = "spans.dropped"
+
+priv const MOST_GAUGES: u64 = 1_024
+priv const SAMPLED: u8 = 1
+
+priv struct Gauge {
+    name: str,
+    label: str,
+    value: u64,
+    at_ms: i64,
+}
+
+/// What the recording layer, the saver and the daemon share. Release it after the saver has ended.
+pub struct Recorder {
+    priv version: str,
+    priv spans: otel.SharedBatchProcessor,
+    priv gauges: std.sync.Channel<Gauge>,
+    priv lost: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv stopping: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+pub fn Recorder.new(version: str) -> Recorder {
+    Recorder {
+        version: version.clone(),
+        spans: span_list(),
+        gauges: std.sync.Channel.new<Gauge>(MOST_GAUGES),
+        lost: std.sync.Shared.new(std.sync.Atomic.new<u64>(0)),
+        stopping: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+}
+
+/// Wakes the saver for its last round. Call it once nothing records any more.
+pub fn Recorder.stop(r: Recorder) {
+    std.sync.Shared.with(r.stopping) { f => f.notify_all() }
+}
+
+/// True once the saver has to stop, after at most `ms`.
+priv fn stopping_within(r: Recorder, ms: u64) -> bool {
+    std.sync.Shared.with(r.stopping) { f => f.wait_timeout(ms.saturating_mul(1_000_000)) }
+}
+
+/// Records thrown away since the start: no room, no usable file, or an id that is not one.
+pub fn Recorder.dropped(r: Recorder) -> u64 {
+    r.spans.stats().dropped.saturating_add(std.sync.Shared.with(r.lost) { n => n.load(.Relaxed) })
+}
+
+pub fn Recorder.release(move r: Recorder) {
+    let Recorder { version: _, spans, gauges, lost, stopping } = move r
+    otel.SharedBatchProcessor.release(move spans)
+    std.sync.Channel.release(move gauges)
+    std.sync.Shared.release_atomic(move lost)
+    std.sync.Shared.release_with(move stopping) { move f => std.sync.WaitFlag.close(move f) }
+}
+
+pub layer core.Telemetry.Live(r: Recorder): core.Telemetry needs { std.sys.Clock } {
+    fn call(c: core.CallRecord) { record_call(r, c) }
+    fn attempt(a: core.AttemptRecord) { record_attempt(r, a) }
+    fn gauge(name: str, label: str, value: u64) { record_gauge(r, name, label, value, std.sys.Clock.wall().ns / 1_000_000) }
+}
+
+priv fn record_gauge(r: Recorder, name: str, label: str, value: u64, at_ms: i64) {
+    let known = name == QUEUE_WAITING || name == QUOTA_LEFT
+    let kept = known && r.gauges.try_send(Gauge { name: name.clone(), label: word(label), value, at_ms }) is .Ok(_)
+    if !kept { lose(r) }
+}
+
+priv fn lose(r: Recorder) {
+    let _ = std.sync.Shared.with(r.lost) { n => n.fetch_add(1, .Relaxed) }
+}
+
+priv fn record_call(r: Recorder, c: core.CallRecord) {
+    let trace = std.log.TraceId.from_hex(c.trace_id)
+    if trace is .Some(id) {
+        let root = root_of(id)
+        if c.wait_ms > 0 { finish(r, id, queue_of(root), .Some(root), "queue", .Internal, c.started_ms, c.wait_ms, .None, []) }
+        let failed: Option<str> = if c.result == "ok" { .None } else { .Some(word(c.result)) }
+        finish(r, id, root, .None, "tools/call ${word(c.tool)}", .Server, c.started_ms, c.total_ms, failed, [
+            otel.Attribute.str("service.version", r.version),
+            otel.Attribute.str("mcp.method.name", "tools/call"),
+            otel.Attribute.str("gen_ai.tool.name", word(c.tool)),
+            otel.Attribute.str("gateway.level", word(c.level)),
+            otel.Attribute.str("gateway.caller", word(c.caller)),
+            otel.Attribute.str("gateway.line", line_name(c.line)),
+            otel.Attribute.int("gateway.wait_ms", whole(c.wait_ms)),
+            otel.Attribute.int("gateway.running", c.running.to_i64()),
+            otel.Attribute.int("gateway.waiting", c.waiting.to_i64()),
+            otel.Attribute.str("gateway.cache", cache_name(c.cache)),
+            otel.Attribute.int("gateway.providers_tried", c.providers_tried.to_i64()),
+            otel.Attribute.int("gateway.reply_bytes", whole(c.reply_bytes)),
+            otel.Attribute.bool("gateway.late", c.late),
+        ])
+    } else {
+        lose(r)
+    }
+}
+
+priv fn record_attempt(r: Recorder, a: core.AttemptRecord) {
+    let span = std.log.SpanId.from_hex(a.span_id)
+    if span is .Some(id) {
+        let call = std.log.TraceId.from_hex(a.trace_id)
+        // A record of no call gets a trace of its own.
+        let trace = if a.trace_id.is_empty() { std.log.TraceId.from_u64s(0, id.as_u64()) } else { call }
+        if trace is .Some(t) {
+            let parent: Option<std.log.SpanId> = if call is .Some(c) { .Some(root_of(c)) } else { .None }
+            let failed: Option<str> = if a.error is .Some(kind) { .Some(error_name(kind)) } else { .None }
+            finish(r, t, id, parent, "attempt ${a.provider.name()}", .Client, a.started_ms, a.ms, failed, attempt_attributes(a))
+            return
+        }
+    }
+    lose(r)
+}
+
+priv fn attempt_attributes(a: core.AttemptRecord) -> Vec<otel.Attribute> {
+    let out = [
+        otel.Attribute.str("gateway.account", word(a.account)),
+        otel.Attribute.str("gateway.provider", a.provider.name()),
+        otel.Attribute.str("gateway.operation", operation_name(a.operation)),
+        otel.Attribute.str("gateway.why", word(a.why)),
+        otel.Attribute.int("gateway.cost_micro_usd", whole(a.cost_micro_usd)),
+    ]
+    if a.mode is .Some(mode) { out.push(otel.Attribute.str("gateway.mode", word(mode))) }
+    if a.answered_as is .Some(mode) { out.push(otel.Attribute.str("gateway.answered_as", word(mode))) }
+    if a.skipped is .Some(reason) { out.push(otel.Attribute.str("gateway.skipped", word(reason))) }
+    if a.http_status is .Some(code) { out.push(otel.Attribute.int("http.response.status_code", code.to_i64())) }
+    match a.age {
+        .Live => out.push(otel.Attribute.int("gateway.page_age_s", 0)),
+        .UpTo { seconds } => out.push(otel.Attribute.int("gateway.page_age_s", whole(seconds))),
+        .Unknown => {},
+    }
+    out
+}
+
+/// Attempts arrive before their call, so both work out the id of the root span from the trace.
+priv fn root_of(t: std.log.TraceId) -> std.log.SpanId {
+    span_id(if t.lo() != 0 { t.lo() } else { t.hi() })
+}
+
+priv fn queue_of(root: std.log.SpanId) -> std.log.SpanId {
+    span_id(if root.as_u64() != 1 { root.as_u64() ^ 1 } else { 2 })
+}
+
+/// `n` is never 0 here.
+priv fn span_id(n: u64) -> std.log.SpanId {
+    std.log.SpanId.from_u64(n) ?? span_id(1)
+}
+
+priv fn finish(r: Recorder, trace_id: std.log.TraceId, span_id: std.log.SpanId, parent_span_id: Option<std.log.SpanId>, name: str, kind: otel.SpanKind, started_ms: i64, ms: u64, failed: Option<str>, move attributes: Vec<otel.Attribute>) {
+    let start = (if started_ms > 0 { started_ms.to_u64() } else { 0 }).saturating_mul(1_000_000)
+    let status: otel.SpanStatus = if failed is .Some(error) {
+        attributes.push(otel.Attribute.str("error.type", error))
+        // The text of a status is never recorded.
+        .Error("")
+    } else {
+        .Unset
+    }
+    let _ = r.spans.on_end(otel.SpanData {
+        context: otel.TraceContext { span: std.log.SpanContext { trace_id, span_id, flags: SAMPLED } },
+        parent_span_id,
+        name: name.clone(),
+        kind,
+        start_time_unix_nano: start,
+        end_time_unix_nano: start.saturating_add(ms.saturating_mul(1_000_000)),
+        attributes: move attributes,
+        status,
+    })
+}
+
+/// Lets ids and the gateway's own fixed phrases through. A URL, a domain or a provider's message becomes `_OTHER`.
+priv fn word(text: str) -> str {
+    let bytes: [u8] = text
+    let fine = bytes.all({ b => (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 32 || b == 58 })
+    if fine && text.len() <= 64 { text.clone() } else { "_OTHER" }
+}
+
+priv fn whole(n: u64) -> i64 {
+    if n > 9_223_372_036_854_775_807 { std.i64.MAX } else { n.to_i64() }
+}
+
+priv fn line_name(line: core.Line) -> str {
+    match line {
+        .Quick => "quick",
+        .Slow => "slow",
+    }
+}
+
+priv fn cache_name(c: core.CacheResult) -> str {
+    match c {
+        .Hit => "hit",
+        .Miss => "miss",
+        .Skipped => "skipped",
+        .Expired => "expired",
+        .FromSearch => "from_search",
+    }
+}
+
+priv fn operation_name(op: core.Operation) -> str {
+    match op {
+        .Search => "search",
+        .Fetch => "fetch",
+        .Map => "map",
+        .Crawl => "crawl",
+    }
+}
+
+priv fn error_name(kind: core.ErrorKind) -> str {
+    match kind {
+        .Timeout => "timeout",
+        .RateLimited => "rate_limited",
+        .QuotaExhausted => "quota_exhausted",
+        .AuthInvalid => "auth_invalid",
+        .Refused => "refused",
+        .BadRequest => "bad_request",
+        .ServerError => "server_error",
+        .ConnectFailed => "connect_failed",
+        .BadReply => "bad_reply",
+        .Unsupported => "unsupported",
+        .Other => "_OTHER",
+    }
+}

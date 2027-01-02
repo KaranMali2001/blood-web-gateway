@@ -1,7 +1,10 @@
 namespace router
 
 priv const RESTING: str = "resting after repeated failures"
+priv const NO_QUOTA: str = "no quota left"
+priv const CHARGED: str = "stopped after a charged call"
 priv const STOPPING: str = "the gateway is stopping"
+priv const TOO_OLD: str = "only an older copy is available"
 
 /// Trimmed, with every run of whitespace as one space.
 pub fn clean_query(query: str) -> str {
@@ -12,51 +15,21 @@ priv fn invalid(field: str, message: str) -> core.GatewayError {
     core.GatewayError.Invalid { field: field.clone(), message: message.clone() }
 }
 
-priv fn check_choice(op: core.Operation, c: core.Choice) fails { core.GatewayError } {
-    let has_list = !c.fallback.is_empty()
-    if c.mode == .Auto && c.provider.is_some() {
-        fail invalid("mode", "leave out mode, or use prefer or only, when a provider is named")
+priv fn check_choice(cfg: Config, op: core.Operation, c: core.Choice) fails { core.GatewayError } {
+    let from = level_operation(op)
+    if !cfg.levels.any({ l => l.operation == from && l.name == c.level }) {
+        fail invalid("level", "there is no level ${c.level} for ${op_name(op)}")
     }
-    if c.mode == .Auto && has_list {
-        fail invalid("fallback_providers", "name a provider to use a fallback list")
-    }
-    if c.mode != .Auto && c.provider.is_none() {
-        fail invalid("provider", "mode needs a provider")
-    }
-    if c.mode == .Only && has_list {
-        fail invalid("fallback_providers", "mode only cannot have a fallback list")
-    }
-    if c.mode == .Only && c.policy != .None {
-        fail invalid("fallback_policy", "mode only allows only the policy none")
-    }
-    if c.policy == .None && has_list {
-        fail invalid("fallback_providers", "policy none cannot have a fallback list")
-    }
-    if c.policy == .AlwaysCompare && op != .Search {
-        fail invalid("fallback_policy", "always_compare works only for web_search")
-    }
-}
-
-priv fn config_order(cfg: Config, op: core.Operation, browser: bool) -> Vec<core.ProviderId> {
-    match op {
-        .Search => cfg.search.clone(),
-        .Fetch => if browser { cfg.fetch_browser.clone() } else { cfg.fetch.clone() },
-        .Map | .Crawl => cfg.crawl.clone(),
-    }
-}
-
-priv fn provider_order(cfg: Config, op: core.Operation, browser: bool, c: core.Choice) -> Vec<core.ProviderId> {
-    let .Some(named) = c.provider else { return config_order(cfg, op, browser) }
-    let out: Vec<core.ProviderId> = [named]
-    if c.mode == .Only || c.policy == .None {
-        return out
-    }
-    for p in if c.fallback.is_empty() { config_order(cfg, op, browser) } else { c.fallback.clone() } {
-        if !out.contains(p) {
-            out.push(p)
+    if c.only_account is .Some(id) {
+        if !cfg.accounts.any({ a => a.id == id }) {
+            fail invalid("only_account", "there is no account $id")
         }
     }
-    out
+}
+
+/// Map has no levels of its own.
+priv fn level_operation(op: core.Operation) -> core.Operation {
+    if op == .Map { .Crawl } else { op }
 }
 
 /// What the request needs a provider to be able to do.
@@ -66,6 +39,18 @@ priv struct Wants {
     include_domains: bool = false,
     exclude_domains: bool = false,
     freshness: bool = false,
+    /// The oldest page that will do, in seconds. Set only for page reads, because few providers promise an age for a search.
+    max_age: Option<u64> = .None,
+}
+
+/// An unknown age never does once the caller asks for one.
+priv fn is_young(age: core.PageAge, wanted: Option<u64>) -> bool {
+    let .Some(max) = wanted else { return true }
+    match age {
+        .Live => true,
+        .UpTo { seconds } => seconds <= max,
+        .Unknown => false,
+    }
 }
 
 priv fn op_name(op: core.Operation) -> str {
@@ -77,9 +62,9 @@ priv fn op_name(op: core.Operation) -> str {
     }
 }
 
-priv fn cannot_use(cfg: Config, p: core.ProviderId, op: core.Operation, caps: core.OpCaps, wants: Wants) -> Option<str> {
+priv fn cannot_use(cfg: Config, account: str, op: core.Operation, caps: core.OpCaps, wants: Wants) -> Option<str> {
     for off in cfg.off {
-        if off.0 == p {
+        if off.0 == account {
             return .Some("turned off (${off.1})")
         }
     }
@@ -95,27 +80,32 @@ priv fn cannot_use(cfg: Config, p: core.ProviderId, op: core.Operation, caps: co
     if wants.freshness && !caps.freshness {
         return .Some("cannot filter by date")
     }
+    if wants.max_age is .Some(wanted) {
+        if (caps.min_age_s ?? std.u64.MAX) > wanted {
+            return .Some("cannot promise a page this young")
+        }
+    }
     .None
 }
 
 priv fn rest_reason(reason: Option<core.ErrorKind>) -> str {
     match reason {
         .Some(.RateLimited) => "rate limited",
-        .Some(.QuotaExhausted) => "no quota left",
+        .Some(.QuotaExhausted) => NO_QUOTA.clone(),
         .Some(.AuthInvalid) => "key was rejected",
         _ => RESTING.clone(),
     }
 }
 
-priv fn no_limit_reason(cfg: Config, p: core.ProviderId) -> str {
-    if cfg.limits.any({ l => l.provider == p }) { "a limit is set in a unit that this call does not use" } else { "no limit is configured" }
+priv fn no_limit_reason(cfg: Config, account: str) -> str {
+    if cfg.limits.any({ l => l.account == account }) { "a limit is set in a unit that this call does not use" } else { "no limit is configured" }
 }
 
 priv fn error_words(kind: core.ErrorKind) -> str {
     match kind {
         .Timeout => "timed out",
         .RateLimited => "rate limited",
-        .QuotaExhausted => "no quota left",
+        .QuotaExhausted => NO_QUOTA.clone(),
         .AuthInvalid => "key was rejected",
         .Refused => "refused the request",
         .BadRequest => "did not accept the request",
@@ -128,41 +118,41 @@ priv fn error_words(kind: core.ErrorKind) -> str {
 }
 
 /// Nano-USD per unit, or `.None` when nobody set a price.
-priv fn price_of(cfg: Config, p: core.ProviderId, unit: core.Unit) -> Option<u64> {
+priv fn price_of(cfg: Config, account: str, unit: core.Unit) -> Option<u64> {
     if unit == .MicroUsd {
         return .Some(1_000)
     }
     for x in cfg.prices {
-        if x.provider == p && x.unit == unit {
+        if x.account == account && x.unit == unit {
             return .Some(x.nano_usd_per_unit)
         }
     }
     .None
 }
 
-priv fn cost_of(cfg: Config, p: core.ProviderId, usage: Vec<core.Usage>) -> u64 {
+priv fn cost_of(cfg: Config, account: str, usage: Vec<core.Usage>) -> u64 {
     let sum: u64 = 0
     for u in usage {
-        sum = sum.saturating_add(core.cost_micro_usd(u.amount, price_of(cfg, p, u.unit) ?? 0))
+        sum = sum.saturating_add(core.cost_micro_usd(u.amount, price_of(cfg, account, u.unit) ?? 0))
     }
     sum
 }
 
-priv fn too_dear(cfg: Config, p: core.ProviderId, expected: Vec<core.Usage>, spent: u64, max: u64) -> Option<str> {
-    if expected.any({ u => price_of(cfg, p, u.unit).is_none() }) {
+priv fn too_dear(cfg: Config, account: str, expected: Vec<core.Usage>, spent: u64, max: u64) -> Option<str> {
+    if expected.any({ u => price_of(cfg, account, u.unit).is_none() }) {
         return .Some("no price is set, so max_cost_usd cannot be checked")
     }
-    if spent.saturating_add(cost_of(cfg, p, expected)) > max {
+    if spent.saturating_add(cost_of(cfg, account, expected)) > max {
         return .Some("would go over max_cost_usd")
     }
     .None
 }
 
-/// When the provider's allowance starts again. `i64` max when it never does.
-priv fn next_period_ms(cfg: Config, p: core.ProviderId, now_ms: i64) -> i64 {
+/// When the account's allowance starts again. `i64` max when it never does.
+priv fn next_period_ms(limits: Vec<core.Limit>, account: str, now_ms: i64) -> i64 {
     let first: i64 = std.i64.MAX
-    for l in cfg.limits {
-        if l.provider == p && !(l.reset is .Once { .. }) {
+    for l in limits {
+        if l.account == account && !(l.reset is .Once { .. }) {
             for d in 1..=32 {
                 let start = l.reset.period_start_ms(now_ms + d.to_i64() * 86_400_000)
                 if start > now_ms {

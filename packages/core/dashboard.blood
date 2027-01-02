@@ -21,9 +21,10 @@ pub enum CallResult {
     CutOff,
 }
 
-/// What one provider did in the period. `imported` is spending from before the gateway, never a call.
-@derive(std.Eq, std.Show, Copy)
+/// What one account did in the period. `imported` is spending from before the gateway, never a call.
+@derive(std.Eq, std.Show)
 pub struct ProviderUsage {
+    pub account: str,
     pub provider: ProviderId,
     pub calls: u64 = 0,
     pub failed: u64 = 0,
@@ -32,9 +33,10 @@ pub struct ProviderUsage {
 }
 
 /// Calls only, without imported spending.
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show)
 pub struct DayCost {
     pub start_ms: i64,
+    pub account: str,
     pub provider: ProviderId,
     pub cost: JobCost = JobCost {},
 }
@@ -42,6 +44,7 @@ pub struct DayCost {
 @derive(std.Eq, std.Show)
 pub struct RecentCall {
     pub at_ms: i64,
+    pub account: str,
     pub provider: ProviderId,
     pub operation: Operation,
     pub latency_ms: Option<u64>,
@@ -81,7 +84,8 @@ pub struct CacheUse {
 @derive(std.Eq, std.Show)
 pub struct Dashboard {
     pub quota: Vec<QuotaView> = [],
-    pub states: Vec<(ProviderId, Operation, ProviderState)> = [],
+    /// By account id.
+    pub states: Vec<(str, Operation, ProviderState)> = [],
     pub usage: Vec<ProviderUsage> = [],
     pub days: Vec<DayCost> = [],
     pub recent: Vec<RecentCall> = [],
@@ -110,43 +114,44 @@ pub fn DashboardQuery.lookups_after_ms(q: DashboardQuery) -> i64 {
     q.day_starts[q.day_starts.len().saturating_sub(q.days)] - 43_200_000
 }
 
-priv fn usage_row(mut d: Dashboard, p: ProviderId) -> u64 {
+priv fn usage_row(mut d: Dashboard, a: Account) -> u64 {
     for i in 0..d.usage.len() {
-        if d.usage[i].provider == p { return i }
+        if d.usage[i].account == a.id { return i }
     }
-    d.usage.push(ProviderUsage { provider: p })
+    d.usage.push(ProviderUsage { account: a.id.clone(), provider: a.provider })
     d.usage.len() - 1
 }
 
-pub fn Dashboard.add_calls(mut d: Dashboard, q: DashboardQuery, day: u64, p: ProviderId, calls: u64, failed: u64) {
+pub fn Dashboard.add_calls(mut d: Dashboard, q: DashboardQuery, day: u64, a: Account, calls: u64, failed: u64) {
     if q.in_period(day) {
-        let i = usage_row(mut d, p)
+        let i = usage_row(mut d, a)
         d.usage[i].calls += calls
         d.usage[i].failed += failed
     }
 }
 
-pub fn Dashboard.add_cost(mut d: Dashboard, q: DashboardQuery, limits: Vec<Limit>, day: u64, p: ProviderId, imported: bool, u: Usage) {
+pub fn Dashboard.add_cost(mut d: Dashboard, q: DashboardQuery, limits: Vec<Limit>, day: u64, a: Account, imported: bool, u: Usage) {
     if q.in_period(day) {
-        let i = usage_row(mut d, p)
-        if imported { d.usage[i].imported.add(limits, p, u) } else { d.usage[i].cost.add(limits, p, u) }
+        let i = usage_row(mut d, a)
+        if imported { d.usage[i].imported.add(limits, a.id, u) } else { d.usage[i].cost.add(limits, a.id, u) }
     }
     if imported || u.amount == 0 { return }
     let start_ms = q.day_starts[day]
     for i in 0..d.days.len() {
-        if d.days[i].start_ms == start_ms && d.days[i].provider == p {
-            d.days[i].cost.add(limits, p, u)
+        if d.days[i].start_ms == start_ms && d.days[i].account == a.id {
+            d.days[i].cost.add(limits, a.id, u)
             return
         }
     }
-    let row = DayCost { start_ms, provider: p }
-    row.cost.add(limits, p, u)
+    let row = DayCost { start_ms, account: a.id.clone(), provider: a.provider }
+    row.cost.add(limits, a.id, u)
     d.days.push(row)
 }
 
 /// One limit at the prices in the settings.
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show)
 pub struct LimitLeft {
+    pub account: str,
     pub provider: ProviderId,
     pub unit: Unit,
     pub cap_micro_usd: u64,
@@ -156,9 +161,10 @@ pub struct LimitLeft {
     pub renews: bool,
 }
 
-/// What one usable provider adds to the sums. With several limits, the one that stops it first.
-@derive(std.Eq, std.Show, Copy)
+/// What one usable account adds to the sums. With several limits, the one that stops it first.
+@derive(std.Eq, std.Show)
 pub struct ProviderLeft {
+    pub account: str,
     pub provider: ProviderId,
     pub cap_micro_usd: u64 = 0,
     pub left_micro_usd: u64 = 0,
@@ -176,31 +182,33 @@ pub struct QuotaTotals {
     pub once_micro_usd: u64 = 0,
 }
 
-/// `unusable` providers are left out of `providers` and the sums. `search_refused` ones keep their dollars but have no searches left.
-pub fn quota_totals(limits: Vec<Limit>, quota: Vec<QuotaView>, unusable: Vec<ProviderId>, search_refused: Vec<ProviderId>, now_ms: i64) -> QuotaTotals needs { Providers } {
+/// `unusable` accounts are left out of `providers` and the sums. `search_refused` ones keep their dollars but have no searches left.
+pub fn quota_totals(limits: Vec<Limit>, quota: Vec<QuotaView>, unusable: Vec<str>, search_refused: Vec<str>, now_ms: i64) -> QuotaTotals needs { Providers } {
     let t = QuotaTotals {}
-    for p in ProviderId.all() {
+    for a in accounts_of(limits) {
+        let p = a.provider
         let estimate = Providers.estimate_search(p, SearchRequest { query: "a", num_results: 10 })
         let can_search = Providers.capabilities(p).search.supported
         let (known, used_up, renews) = (false, false, false)
         let searches: Option<u64> = .None
         let uncounted = false
-        let sum = ProviderLeft { provider: p }
+        let sum = ProviderLeft { account: a.id.clone(), provider: p }
         for l in limits {
-            if l.provider != p { continue }
+            if l.account != a.id { continue }
             let available: u64 = 0
             for q in quota {
-                if q.provider == p && q.unit == l.unit { available = q.available }
+                if q.account == a.id && q.unit == l.unit { available = q.available }
             }
             let row = LimitLeft {
+                account: a.id.clone(),
                 provider: p,
                 unit: l.unit,
                 cap_micro_usd: cost_micro_usd(l.cap, l.nano_usd_per_unit),
                 left_micro_usd: cost_micro_usd(available, l.nano_usd_per_unit),
-                searches_left: if !can_search { .None } else if search_refused.contains(p) { .Some(0) } else { searches_in(available, l.unit, estimate) },
+                searches_left: if !can_search { .None } else if search_refused.contains(a.id) { .Some(0) } else { searches_in(available.saturating_sub(l.keep_for_crawl), l.unit, estimate) },
                 renews: !(l.reset is .Once { .. }),
             }
-            t.limits.push(row)
+            t.limits.push(row.clone())
             used_up = used_up || available == 0
             match row.searches_left {
                 .Some(n) => searches = .Some(std.num.min(n, searches ?? n)),
@@ -214,8 +222,8 @@ pub fn quota_totals(limits: Vec<Limit>, quota: Vec<QuotaView>, unusable: Vec<Pro
                 known = true
             }
         }
-        if !limits.any({ l => l.provider == p }) || unusable.contains(p) { continue }
-        // The ledger refuses every call of a provider once one of its limits is empty.
+        if unusable.contains(a.id) { continue }
+        // The ledger refuses every call of an account once one of its limits is empty.
         if used_up { sum.left_micro_usd = 0 }
         sum.searches_left = if uncounted { .None } else { searches }
         t.cap_micro_usd = t.cap_micro_usd.saturating_add(sum.cap_micro_usd)
@@ -225,6 +233,46 @@ pub fn quota_totals(limits: Vec<Limit>, quota: Vec<QuotaView>, unusable: Vec<Pro
         t.providers.push(sum)
     }
     t
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum QuotaGroup {
+    Premium,
+    Normal,
+    /// Only a backup, or in no level.
+    Spare,
+}
+
+/// A member of a premium and a normal level belongs to premium, so that no account is in two sums.
+pub fn quota_group(levels: Vec<Level>, account: str) -> QuotaGroup {
+    let found = QuotaGroup.Spare
+    for l in levels {
+        if !l.members.any({ m => m.account == account }) { continue }
+        if l.name == "premium" { return .Premium }
+        found = .Normal
+    }
+    found
+}
+
+/// `quota_totals` of each group.
+pub fn quota_by_group(levels: Vec<Level>, limits: Vec<Limit>, quota: Vec<QuotaView>, unusable: Vec<str>, search_refused: Vec<str>, now_ms: i64) -> Vec<(QuotaGroup, QuotaTotals)> needs { Providers } {
+    let out: Vec<(QuotaGroup, QuotaTotals)> = []
+    for group in [QuotaGroup.Premium, QuotaGroup.Normal, QuotaGroup.Spare] {
+        let own = limits.filter({ l => quota_group(levels, l.account) == group })
+        out.push((group, quota_totals(own, quota, unusable, search_refused, now_ms)))
+    }
+    out
+}
+
+/// In the order of `ProviderId.all()`, and within a provider in the order of the limits.
+priv fn accounts_of(limits: Vec<Limit>) -> Vec<Account> {
+    let out: Vec<Account> = []
+    for p in ProviderId.all() {
+        for l in limits {
+            if l.provider == p && !out.any({ a => a.id == l.account }) { out.push(Account { id: l.account.clone(), provider: p }) }
+        }
+    }
+    out
 }
 
 priv fn searches_in(available: u64, unit: Unit, estimate: Vec<Usage>) -> Option<u64> {

@@ -1,0 +1,32 @@
+{
+ "body": {
+  "search_id": "r1",
+  "results": [
+   {
+    "url": "https://docs.python.org/3/library/asyncio-task.html?highlight=coroutine_threadsafe",
+    "title": "Coroutines and tasks \u2014 Python 3.15.2 documentation",
+    "publish_date": null,
+    "excerpts": [
+     "* The [`asyncio.TaskGroup`](#asyncio.TaskGroup) class provides a more modern\n  alternative to [`create_task()`](#asyncio"
+    ]
+   },
+   {
+    "url": "https://nalar.dev/structured-concurrency-python-asyncio-taskgroup",
+    "title": "Structured Concurrency in Python with asyncio.TaskGroup",
+    "publish_date": "2026-09-02",
+    "excerpts": [
+     "\n[](https://nalar.dev/)\n\nSearch articles\n\nSearching\u2026\n\nNo articles found.\n\n[Indonesia](https://nalar.dev/id/) [English](h"
+    ]
+   }
+  ],
+  "warnings": null,
+  "usage": [
+   {
+    "name": "sku_search",
+    "count": 1
+   }
+  ],
+  "metadata": null,
+  "session_id": "r1"
+ }
+}

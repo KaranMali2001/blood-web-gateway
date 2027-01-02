@@ -3,7 +3,7 @@ namespace store
 priv fn unit_name(unit: core.Unit) -> str {
     match unit {
         .MicroUsd => "micro_usd",
-        .Credit => "credit",
+        .MilliCredit => "milli_credit",
         .Request => "request",
         .Token => "token",
     }
@@ -12,7 +12,7 @@ priv fn unit_name(unit: core.Unit) -> str {
 priv fn parse_unit(text: str) -> Option<core.Unit> {
     match text {
         "micro_usd" => .Some(.MicroUsd),
-        "credit" => .Some(.Credit),
+        "milli_credit" => .Some(.MilliCredit),
         "request" => .Some(.Request),
         "token" => .Some(.Token),
         _ => .None,

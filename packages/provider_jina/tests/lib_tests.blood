@@ -1,0 +1,352 @@
+namespace provider_jina
+
+priv struct Ran<T> { got: std.Result<T, core.ProviderError>, sent: Vec<http.ClientRequest> }
+
+priv fn run_search(req: core.SearchRequest, move r: http.StubReply) -> Ran<core.Reply<Vec<core.SearchHit>>> {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } {
+        let got = try search(provider_kit.test_config(), req)
+        Ran { got, sent: http.ClientStubCtrl.requests() }
+    }
+}
+
+priv fn run_fetch(req: core.FetchRequest, move r: http.StubReply) -> Ran<core.Reply<core.FetchedPage>> {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } {
+        let got = try fetch(provider_kit.test_config(), req)
+        Ran { got, sent: http.ClientStubCtrl.requests() }
+    }
+}
+
+priv fn run_quota(move r: http.StubReply) -> Ran<core.OfficialQuota> {
+    provide { http.Client.Stub(provider_kit.stub(move r)) } {
+        let got = try official_quota(provider_kit.test_config())
+        Ran { got, sent: http.ClientStubCtrl.requests() }
+    }
+}
+
+priv fn good<T>(move got: std.Result<T, core.ProviderError>) -> T fails { core.ProviderError } {
+    match move got {
+        .Ok(r) => r,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn found(req: core.SearchRequest, body: str) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+    good(run_search(req, provider_kit.reply(200, body)).got.clone())?
+}
+
+priv fn page(req: core.FetchRequest, body: str) -> core.Reply<core.FetchedPage> fails { core.ProviderError } {
+    good(run_fetch(req, provider_kit.reply(200, body)).got.clone())?
+}
+
+priv fn body_of(sent: Vec<http.ClientRequest>) -> str {
+    if sent[0].body is .Json { data } { data.clone() } else { "" }
+}
+
+priv fn sent_json(req: core.SearchRequest) -> str {
+    body_of(run_search(req, provider_kit.reply(200, "{\"data\":[]}")).sent)
+}
+
+priv fn search_error(move r: http.StubReply) -> core.ProviderError {
+    provider_kit.error_of(run_search(core.SearchRequest { query: "q" }, move r).got.clone())
+}
+
+priv fn fetch_error(move r: http.StubReply) -> core.ProviderError {
+    provider_kit.error_of(run_fetch(core.FetchRequest { url: "https://example.com/" }, move r).got.clone())
+}
+
+priv fn quota_error(move r: http.StubReply) -> core.ProviderError {
+    provider_kit.error_of(run_quota(move r).got.clone())
+}
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("packages/provider_jina/tests/fixtures/$name")?
+}
+
+priv fn coded(status: u16, code: u32) -> http.StubReply {
+    provider_kit.reply(status, "{\"data\":null,\"code\":$status,\"name\":\"E\",\"status\":$code,\"message\":\"m\"}")
+}
+
+priv fn many(n: u64) -> str {
+    let items: Vec<str> = []
+    for i in 0..n { items.push("{\"title\":\"t\",\"url\":\"https://a.com/$i\"}") }
+    "{\"data\":[${std.text.join(items, ",")}]}"
+}
+
+test "capabilities_are_as_documented" {
+    let c = capabilities()
+    assert c.search == core.OpCaps {
+        supported: true, include_domains: true, exclude_domains: true, country: true, language: true,
+        max_results: 20, max_parallel: 4, per_minute: .Some(100),
+    }
+    assert c.fetch == core.OpCaps { supported: true, max_results: 1, max_parallel: 4, per_minute: .Some(500), min_age_s: .Some(0) }
+    assert c.map == core.OpCaps {} && c.crawl == core.OpCaps {}
+}
+
+test "estimate_values" {
+    for (n, tokens) in [(0u32, 10_000u64), (10, 10_000), (11, 20_000), (500, 20_000)] {
+        assert estimate_search(core.SearchRequest { query: "q", num_results: n }) == [core.Usage { unit: .Token, amount: tokens, exact: false }]
+    }
+    assert estimate_fetch(core.FetchRequest { url: "https://a.com/" }) == [core.Usage { unit: .Token, amount: 100_000, exact: false }]
+}
+
+test "search_sends_the_documented_request" {
+    let req = core.SearchRequest { query: "blood \"x\"", num_results: 30, country: .Some("IN"), language: .Some("pt-BR"), include_domains: ["www.A.com"], timeout_ms: 4_000 }
+    let sent = run_search(req, provider_kit.reply(200, "{\"data\":[]}")).sent
+    assert sent.len() == 1
+    assert sent[0].method == .Post && sent[0].url == "https://s.jina.ai/"
+    assert sent[0].headers.get("Authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
+    assert sent[0].headers.get("Accept") == .Some("application/json")
+    assert sent[0].headers.get("X-Respond-With") == .Some("no-content")
+    assert !sent[0].headers.contains("X-No-Cache") && !sent[0].headers.contains("X-Timeout")
+    assert sent[0].timeout.total_ms == 4_000
+    assert body_of(sent) == "{\"q\":\"blood \\\"x\\\"\",\"num\":20,\"gl\":\"in\",\"hl\":\"pt-br\",\"site\":[\"a.com\"]}"
+    for fresh in [core.SearchRequest { query: "q", force_refresh: true }, core.SearchRequest { query: "q", max_age_s: .Some(60) }] {
+        assert run_search(fresh, provider_kit.reply(200, "{\"data\":[]}")).sent[0].headers.get("X-No-Cache") == .Some("true")
+    }
+}
+
+test "search_maps_the_reply" {
+    provide { std.sys.Host } {
+        let r = found(core.SearchRequest { query: "q", force_refresh: true }, fixture("search_ok.json")?)?
+        assert r.value.len() == 2
+        assert r.value[0] == core.SearchHit {
+            title: "Blood", url: "https://example.org/", snippet: "A language ...", published_at: .Some("Mar 5, 2026"), rank: 1, provider: .Jina,
+        }
+        assert r.dropped == 1 && r.not_applied.is_empty() && r.post_filtered.is_empty() && !r.maybe_provider_cached
+    }
+}
+
+test "search_empty_is_success" {
+    assert found(core.SearchRequest { query: "q" }, "{\"data\":[]}")?.value.is_empty()
+}
+
+test "search_missing_optional_fields" {
+    let r = found(core.SearchRequest { query: "q" }, "{\"data\":[{\"url\":\"https://a.com/\"},{\"url\":\"https://b.com/\",\"title\":null,\"description\":null,\"date\":null}]}")?
+    assert r.value.len() == 2 && r.dropped == 0
+    assert r.value[0].title == "https://a.com/" && r.value[0].snippet == "" && r.value[0].published_at == .None
+    assert r.value[1].title == "https://b.com/" && r.value[1].snippet == "" && r.value[1].published_at == .None
+}
+
+test "search_without_url_is_dropped" {
+    let r = found(core.SearchRequest { query: "q" }, "{\"data\":[{\"title\":\"a\"},{\"title\":\"b\",\"url\":null},{\"title\":\"d\",\"url\":\"https://d.com/\"}]}")?
+    assert r.value.len() == 1 && r.value[0].rank == 1 && r.value[0].title == "d"
+    assert r.dropped == 2
+}
+
+test "search_cuts_to_num_results_and_ranks_from_one" {
+    let r = found(core.SearchRequest { query: "q", num_results: 2 }, many(5))?
+    assert r.value.len() == 2 && r.value[0].rank == 1 && r.value[1].rank == 2 && r.dropped == 0
+    assert found(core.SearchRequest { query: "q", num_results: 0 }, many(5))?.value.len() == 1
+    assert sent_json(core.SearchRequest { query: "q", num_results: 0 }) == "{\"q\":\"q\",\"num\":1}"
+}
+
+test "error_cases_map_and_hide_the_key" {
+    let cases = provider_kit.error_cases()
+    cases.push(provider_kit.ErrorCase { name: "missing field", reply: provider_kit.reply(200, "{}"), kind: .BadReply })
+    cases.push(provider_kit.ErrorCase { name: "null data", reply: provider_kit.reply(200, "{\"data\":null}"), kind: .BadReply })
+    for c in cases {
+        assert provider_kit.error_problem(c, search_error(c.reply.clone())) == .None
+        assert provider_kit.error_problem(c, fetch_error(c.reply.clone())) == .None
+        assert provider_kit.error_problem(c, quota_error(c.reply.clone())) == .None
+    }
+}
+
+test "no_key_in_any_error" {
+    for status in [400u16, 500, 200] {
+        let echo = provider_kit.reply(status, "{\"message\": \"${provider_kit.TEST_KEY}\", \"data\": {")
+        for e in [search_error(echo.clone()), fetch_error(echo.clone()), quota_error(echo.clone())] {
+            assert e.kind != .Other
+            assert !"$e".contains(provider_kit.TEST_KEY)
+        }
+    }
+}
+
+test "special_ignores_success_bodies" {
+    for code in ["40202", "40203", "40904", "41302", "42206", "45101", "No search results available"] {
+        let r = found(core.SearchRequest { query: "q" }, "{\"status\":40202,\"data\":[{\"title\":\"$code\",\"url\":\"https://a.com/\"}]}")?
+        assert r.value[0].title == code
+        assert page(core.FetchRequest { url: "https://a.com/" }, "{\"status\":40202,\"data\":{\"content\":\"$code\"}}")?.value.text == code
+    }
+}
+
+test "jina_sends_site_only_up_to_five_domains" {
+    let five: Vec<str> = ["a.com", "b.com", "c.com", "d.com", "e.com"]
+    assert sent_json(core.SearchRequest { query: "q", include_domains: five.clone() }).contains("\"site\":[\"a.com\",\"b.com\",\"c.com\",\"d.com\",\"e.com\"]")
+    five.push("f.com")
+    assert !sent_json(core.SearchRequest { query: "q", include_domains: five }).contains("site")
+    assert !sent_json(core.SearchRequest { query: "q", exclude_domains: ["a.com"] }).contains("site")
+}
+
+test "jina_post_filters_both_domain_lists" {
+    let body = "{\"data\":[{\"url\":\"https://x.com/\"},{\"url\":\"https://a.com/1\"},{\"url\":\"https://bad.a.com/2\"},{\"url\":\"https://docs.a.com/3\"}]}"
+    let r = found(core.SearchRequest { query: "q", include_domains: ["a.com"], exclude_domains: ["bad.a.com"] }, body)?
+    assert r.value.len() == 2 && r.value[1].url == "https://docs.a.com/3" && r.value[1].rank == 2
+    assert r.post_filtered == ["include_domains", "exclude_domains"] && r.dropped == 2
+}
+
+test "jina_unlisted_country_and_language_not_applied" {
+    let req = core.SearchRequest { query: "q", country: .Some("IND"), language: .Some("he") }
+    assert sent_json(req) == "{\"q\":\"q\",\"num\":10}"
+    assert found(req, many(1))?.not_applied == ["country", "language"]
+}
+
+test "jina_freshness_not_applied" {
+    let req = core.SearchRequest { query: "q", freshness_days: .Some(7) }
+    assert sent_json(req) == "{\"q\":\"q\",\"num\":10}"
+    assert found(req, many(1))?.not_applied == ["freshness_days"]
+}
+
+test "jina_no_results_422_is_empty_success" {
+    provide { std.sys.Host } {
+        let req = core.SearchRequest { query: "q", freshness_days: .Some(7), exclude_domains: ["a.com"] }
+        let r = good(run_search(req, provider_kit.reply(422, fixture("search_no_results.json")?)).got.clone())?
+        assert r.value.is_empty() && r.usage == [core.Usage { unit: .Token, amount: 0, exact: true }]
+        assert r.not_applied == ["freshness_days"] && r.post_filtered == ["exclude_domains"]
+    }
+    let other = run_search(core.SearchRequest { query: "q" }, provider_kit.reply(422, "{\"status\":42206,\"message\":\"No content available for query q\"}"))
+    assert good(other.got.clone())?.value.is_empty()
+}
+
+test "jina_other_422_is_bad_request" {
+    assert search_error(coded(422, 42203)).kind == .BadRequest
+    provide { std.sys.Host } {
+        assert fetch_error(provider_kit.reply(422, fixture("search_no_results.json")?)).kind == .BadRequest
+    }
+    assert search_error(provider_kit.reply(400, "{\"message\":\"No search results available\"}")).kind == .BadRequest
+}
+
+test "jina_usage_tokens" {
+    provide { std.sys.Host } {
+        assert found(core.SearchRequest { query: "q" }, fixture("search_ok.json")?)?.usage == [core.Usage { unit: .Token, amount: 10_000, exact: true }]
+        assert page(core.FetchRequest { url: "https://example.com/" }, fixture("read_ok.json")?)?.usage == [core.Usage { unit: .Token, amount: 180, exact: true }]
+    }
+    let req = core.FetchRequest { url: "https://example.com/" }
+    assert page(req, "{\"data\":{\"content\":\"x\",\"usage\":{\"tokens\":7}},\"meta\":null}")?.usage == [core.Usage { unit: .Token, amount: 7, exact: true }]
+    assert page(req, "{\"data\":{\"content\":\"x\"},\"meta\":{\"usage\":null}}")?.usage.is_empty()
+    assert found(core.SearchRequest { query: "q" }, many(1))?.usage.is_empty()
+}
+
+test "jina_fetch_sends_the_documented_request" {
+    let sent = run_fetch(core.FetchRequest { url: "https://a.com/?x=1#y", timeout_ms: 4_000 }, provider_kit.reply(200, "{}")).sent
+    assert sent.len() == 1 && sent[0].method == .Post && sent[0].url == "https://r.jina.ai/"
+    assert body_of(sent) == "{\"url\":\"https://a.com/?x=1#y\"}"
+    assert sent[0].headers.get("Authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
+    assert sent[0].headers.get("Accept") == .Some("application/json")
+    assert sent[0].headers.get("X-Max-Tokens") == .Some("100000")
+    assert sent[0].headers.get("X-Retain-Images") == .Some("none")
+    assert !sent[0].headers.contains("X-Respond-With") && !sent[0].headers.contains("X-Timeout")
+    assert sent[0].timeout.total_ms == 4_000
+}
+
+test "jina_fetch_maps_the_reply" {
+    provide { std.sys.Host } {
+        let r = page(core.FetchRequest { url: "https://example.com/" }, fixture("read_ok.json")?)?
+        assert r.value == core.FetchedPage {
+            title: .Some("Example Domain"), text: "# Example Domain\n\nThis domain is for use in examples.", url: "https://example.com/",
+            published_at: .Some("2026-11-02T10:00:00Z"),
+        }
+    }
+    let req = core.FetchRequest { url: "http://a.com/" }
+    assert page(req, "{\"data\":{\"title\":\"\",\"url\":\"http://a.com/\",\"finalUrl\":\"https://a.com/new\",\"content\":\"x\"}}")?.value == core.FetchedPage {
+        text: "x", url: "http://a.com/", final_url: .Some("https://a.com/new"),
+    }
+    assert page(req, "{\"data\":{\"url\":\"https://a.com/\",\"finalUrl\":\"\",\"content\":\"x\"}}")?.value.final_url == .Some("https://a.com/")
+}
+
+test "jina_long_page_comes_back_shortened" {
+    provide { std.sys.Host } {
+        let r = page(core.FetchRequest { url: "https://www.gutenberg.org/files/2701/2701-h/2701-h.htm" }, fixture("read_shortened.json")?)?
+        assert r.not_applied == ["length"] && r.value.text.starts_with("*** START OF")
+        assert r.usage == [core.Usage { unit: .Token, amount: 100_000, exact: true }]
+        assert page(core.FetchRequest { url: "https://example.com/" }, fixture("read_ok.json")?)?.not_applied.is_empty()
+    }
+}
+
+test "jina_fetch_cache_headers_and_age" {
+    let cases: Vec<(core.FetchRequest, Option<str>, Option<str>, core.PageAge)> = [
+        (core.FetchRequest { url: "https://a.com/", force_refresh: true, max_age_s: .Some(300) }, .Some("true"), .None, .Live),
+        (core.FetchRequest { url: "https://a.com/", max_age_s: .Some(0) }, .Some("true"), .None, .Live),
+        (core.FetchRequest { url: "https://a.com/", max_age_s: .Some(300) }, .None, .Some("300"), .UpTo { seconds: 300 }),
+        (core.FetchRequest { url: "https://a.com/" }, .None, .None, .Unknown),
+    ]
+    for c in cases {
+        let ran = run_fetch(c.0, provider_kit.reply(200, "{\"data\":{\"content\":\"x\"}}"))
+        assert ran.sent[0].headers.get("X-No-Cache") == c.1
+        assert ran.sent[0].headers.get("X-Cache-Tolerance") == c.2
+        let r = good(ran.got.clone())?
+        assert r.maybe_provider_cached == c.1.is_none() && r.age == c.3
+    }
+}
+
+test "jina_fetch_text_format" {
+    let req = core.FetchRequest { url: "https://a.com/", format: .Text }
+    let ran = run_fetch(req, provider_kit.reply(200, "{\"data\":{\"text\":\"plain\",\"content\":\"# md\"}}"))
+    assert ran.sent[0].headers.get("X-Respond-With") == .Some("text")
+    assert good(ran.got.clone())?.value.text == "plain"
+    assert page(req, "{\"data\":{\"text\":null,\"content\":\"fallback\"}}")?.value.text == "fallback"
+    assert page(core.FetchRequest { url: "https://a.com/" }, "{\"data\":{\"text\":\"plain\",\"content\":\"# md\"}}")?.value.text == "# md"
+}
+
+test "jina_target_error_warning_is_refused" {
+    provide { std.sys.Host } {
+        let e = fetch_error(provider_kit.reply(200, fixture("read_target_404.json")?))
+        assert e.kind == .Refused && e.message == "jina: target returned 404" && e.may_have_billed
+    }
+    assert fetch_error(provider_kit.reply(200, "{\"data\":{\"content\":\"x\",\"warning\":\"first\\nTarget URL returned error 503\"}}")).message == "jina: target returned 503"
+    assert fetch_error(provider_kit.reply(200, "{\"data\":{\"content\":\"x\",\"httpStatus\":403}}")).message == "jina: target returned 403"
+}
+
+test "jina_other_warning_keeps_page" {
+    for warning in ["This is a cached snapshot", "Target URL returned error ", "Target URL returned error 304: Not Modified", "Target URL returned error 99999999999999999999", "see Target URL returned error 404"] {
+        assert page(core.FetchRequest { url: "https://a.com/" }, "{\"data\":{\"content\":\"x\",\"warning\":\"$warning\",\"httpStatus\":200}}")?.value.text == "x"
+    }
+}
+
+test "jina_empty_content_is_refused" {
+    for body in ["{\"data\":{}}", "{\"data\":{\"content\":null}}", "{\"data\":{\"content\":\" \\n\"}}"] {
+        let e = fetch_error(provider_kit.reply(200, body))
+        assert e.kind == .Refused && e.message == "jina: no content" && e.may_have_billed
+    }
+}
+
+test "jina_browser_fetch_is_refused_without_a_call" {
+    let ran = run_fetch(core.FetchRequest { url: "https://a.com/", browser: true }, provider_kit.reply(200, "{}"))
+    assert ran.sent.is_empty()
+    assert provider_kit.error_of(ran.got.clone()).kind == .Unsupported
+}
+
+test "jina_tier_402_is_refused" {
+    assert search_error(coded(402, 40202)).kind == .Refused
+    assert fetch_error(coded(402, 40202)).kind == .Refused
+    assert search_error(coded(402, 40203)).kind == .QuotaExhausted
+}
+
+test "jina_over_budget_409_is_refused" {
+    let e = fetch_error(coded(409, 40904))
+    assert e.kind == .Refused && !e.may_have_billed
+    assert fetch_error(provider_kit.reply(409, "busy")).kind == .Refused
+}
+
+test "jina_413_and_451_are_refused" {
+    assert fetch_error(coded(413, 41302)).kind == .Refused
+    assert fetch_error(coded(451, 45101)).kind == .Refused
+}
+
+test "jina_balance_parsed_from_text" {
+    provide { std.sys.Host } {
+        let ran = run_quota(provider_kit.reply(200, fixture("balance_ok.txt")?))
+        assert ran.sent[0].method == .Get && ran.sent[0].url == "https://r.jina.ai/" && ran.sent[0].body is .Empty
+        assert ran.sent[0].headers.get("Authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
+        assert ran.sent[0].headers.get("Accept") == .Some("text/plain")
+        assert ran.sent[0].timeout.total_ms == 10_000
+        assert good(ran.got.clone())? == core.OfficialQuota { unit: .Token, remaining: 7_500_000 }
+    }
+    assert good(run_quota(provider_kit.reply(200, "[Balance left]   -12\n")).got.clone())?.remaining == 0
+}
+
+test "jina_balance_line_missing_is_bad_reply" {
+    for body in ["hello", "[Balance left]", "[Balance left] lots", "[Balance left] 9,983", "[Balance left] 99999999999999999999"] {
+        let e = quota_error(provider_kit.reply(200, body))
+        assert e.kind == .BadReply && e.message == "jina: no balance in the reply"
+    }
+}

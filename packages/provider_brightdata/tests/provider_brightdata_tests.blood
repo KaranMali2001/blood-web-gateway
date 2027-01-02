@@ -1,0 +1,239 @@
+namespace provider_brightdata
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("packages/provider_brightdata/tests/fixtures/$name.json") ?? ""
+}
+
+priv fn run(move reply: http.StubReply, req: core.SearchRequest) -> (std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError>, Vec<http.ClientRequest>) {
+    provide { http.Client.Stub(provider_kit.stub(move reply)) } {
+        let r = try search(provider_kit.test_config(), req)
+        (move r, http.ClientStubCtrl.requests())
+    }
+}
+
+priv fn ok(name: str, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { std.sys.Fs } fails { core.ProviderError } {
+    let (r, _) = run(provider_kit.reply(200, fixture(name)), req)
+    r?
+}
+
+priv fn body_of(req: core.SearchRequest) -> str needs { std.sys.Fs } {
+    let (_, sent) = run(provider_kit.reply(200, fixture("search_ok")), req)
+    if sent[0].body is .Json { data } { data.clone() } else { "" }
+}
+
+priv fn wrapped(headers: Vec<(str, str)>) -> core.ProviderError fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    for p in headers {
+        h.set(p.0, p.1)?
+    }
+    let (r, _) = run(.Ok { status: 200, headers: move h }, core.SearchRequest { query: "q" })
+    provider_kit.error_of(move r)
+}
+
+priv fn no_key(text: str) -> bool {
+    !text.contains(provider_kit.TEST_KEY) && !text.contains("test-key-Zx91%2F%2B%3D")
+}
+
+test "shared error cases: search" {
+    let cases = provider_kit.error_cases()
+    cases.push(provider_kit.ErrorCase { name: "no parts", reply: provider_kit.reply(200, "{}"), kind: .BadReply })
+    for c in cases {
+        let (r, _) = run(c.reply.clone(), core.SearchRequest { query: "q" })
+        assert provider_kit.error_problem(c, provider_kit.error_of(move r)) == .None
+    }
+}
+
+test "shared error cases: official_quota" {
+    let cases = provider_kit.error_cases()
+    cases.push(provider_kit.ErrorCase { name: "no count", reply: provider_kit.reply(200, "{\"is_enabled\":true}"), kind: .BadReply })
+    for c in cases {
+        provide { http.Client.Stub(provider_kit.stub(c.reply.clone())) } {
+            let e = provider_kit.error_of(try official_quota(provider_kit.test_config()))
+            assert provider_kit.error_problem(c, e) == .None
+        }
+    }
+}
+
+test "capabilities match the provider's documents" {
+    assert capabilities() == core.Capabilities {
+        search: core.OpCaps {
+            supported: true, browser: false, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
+            max_results: 10, max_parallel: 4, per_minute: .Some(1_000), resumable: false,
+        },
+    }
+    for patient in [true, false] {
+        assert estimate_search(core.SearchRequest { query: "q", patient }) == [core.Usage { unit: .Request, amount: 1, exact: false }]
+    }
+}
+
+test "search sends the exact body" {
+    provide { std.sys.SystemFs } {
+        let req = core.SearchRequest {
+            query: "rust async", country: .Some("IN"), language: .Some("EN"), freshness_days: .Some(7), include_domains: ["a.com"], exclude_domains: ["b.com"],
+            timeout_ms: 9_000,
+        }
+        let (_, sent) = run(provider_kit.reply(200, fixture("search_ok")), req)
+        assert sent.len() == 1 && sent[0].url == "https://ub.api.brightdata.com/request" && sent[0].method == .Post && sent[0].timeout.total_ms == 9_000
+        assert sent[0].headers.get("authorization") == .Some("Bearer ${provider_kit.TEST_KEY}")
+        assert body_of(req) == "{\"zone\":\"test_zone\",\"url\":\"https://www.google.com/search?q=rust+async+site%3Aa.com+-site%3Ab.com&brd_json=1&gl=in&hl=en&tbs=qdr%3Aw\",\"format\":\"raw\"}"
+    }
+}
+
+test "patient sends resolve header and 45 s" {
+    provide { std.sys.SystemFs } {
+        let (_, sent) = run(provider_kit.reply(200, fixture("search_ok")), core.SearchRequest { query: "q", patient: true })
+        assert sent[0].timeout.total_ms == 45_000 && sent[0].url == "https://api.brightdata.com/request"
+        assert body_of(core.SearchRequest { query: "q", patient: true }).ends_with("\"format\":\"raw\",\"headers\":{\"x-unblock-resolve-links\":\"5\"}}")
+    }
+}
+
+test "default sends no headers" {
+    provide { std.sys.SystemFs } {
+        let (_, sent) = run(provider_kit.reply(200, fixture("search_ok")), core.SearchRequest { query: "q" })
+        assert !sent[0].headers.contains("x-unblock-resolve-links") && sent[0].timeout.total_ms == 15_000 && sent[0].url == "https://ub.api.brightdata.com/request"
+        assert !body_of(core.SearchRequest { query: "q" }).contains("headers")
+    }
+}
+
+test "search maps the reply" {
+    provide { std.sys.SystemFs } {
+        let r = ok("search_ok", core.SearchRequest { query: "bread" })?
+        assert r.value[0] == core.SearchHit {
+            title: "Bread House", url: "https://www.example.com/", snippet: "See what we bake...", rank: 1, provider: .BrightData,
+        }
+        assert r.value.len() == 2 && r.maybe_provider_cached && r.usage.is_empty() && r.request_id == .None && r.dropped == 0
+        assert ok("search_empty", core.SearchRequest { query: "q" })?.value.is_empty()
+        let missing = ok("search_missing_fields", core.SearchRequest { query: "q" })?
+        assert missing.dropped == 1 && missing.value.len() == 1 && missing.value[0].title == "https://a.com/x"
+    }
+}
+
+test "goto links are dropped and counted" {
+    provide { std.sys.SystemFs } {
+        let r = ok("search_goto", core.SearchRequest { query: "q" })?
+        assert r.dropped == 2 && r.value.len() == 2
+        assert !"$r".contains("goto") && !"$r".contains("bakery-ten")
+        assert is_goto("https://www.google.com/goto?url=x") && !is_goto("https://www.google.com/maps")
+        assert !is_goto("https://a.com/goto?url=x")
+    }
+}
+
+test "ranks restart after drops" {
+    provide { std.sys.SystemFs } {
+        let r = ok("search_goto", core.SearchRequest { query: "q" })?
+        assert r.value[1].url == "https://en.example.org/wiki/Bread" && r.value[1].rank == 2
+        let only = ok("search_goto", core.SearchRequest { query: "q", include_domains: ["example.org"] })?
+        assert only.value.len() == 1 && only.value[0].rank == 1 && only.dropped == 3 && only.post_filtered == ["include_domains"]
+    }
+}
+
+test "freshness buckets" {
+    provide { std.sys.SystemFs } {
+        let want: Vec<(u32, str, bool)> = [
+            (0, "", true), (1, "qdr%3Ad", true), (3, "qdr%3Aw", false), (7, "qdr%3Aw", true), (30, "qdr%3Am", true), (100, "qdr%3Ay", false),
+            (365, "qdr%3Ay", true), (400, "", false),
+        ]
+        for w in want {
+            let req = core.SearchRequest { query: "q", freshness_days: .Some(w.0) }
+            let body = body_of(req)
+            assert if w.1.is_empty() { !body.contains("tbs") } else { body.contains("&tbs=${w.1}\"") }
+            assert ok("search_ok", req)?.not_applied.is_empty() == w.2
+        }
+    }
+}
+
+test "bad country and language are not applied" {
+    provide { std.sys.SystemFs } {
+        let req = core.SearchRequest { query: "q", country: .Some("1N"), language: .Some("toolong-x"), freshness_days: .Some(3) }
+        assert ok("search_ok", req)?.not_applied == ["country", "language", "freshness_days"]
+    }
+}
+
+test "wrapped error in 200 uses x-brd-status-code" {
+    let want: Vec<(str, core.ErrorKind)> = [
+        ("400", .BadRequest), ("401", .AuthInvalid), ("403", .Refused), ("407", .Refused), ("429", .RateLimited), ("502", .ServerError),
+    ]
+    for w in want {
+        let e = wrapped([("x-brd-status-code", w.0.clone()), ("x-brd-error-code", "some_code"), ("x-brd-error", "text ${provider_kit.TEST_KEY}")])?
+        assert e.kind == w.1 && !e.may_have_billed && "${e.http_status ?? 0}" == w.0 && e.message == "some_code text <REDACTED>"
+    }
+    let plain = wrapped([("x-brd-error-code", "odd")])?
+    assert plain.kind == .ServerError && plain.http_status == .Some(200) && !plain.may_have_billed
+    let client = wrapped([("x-brd-status-code", "429"), ("x-brd-err-code", "client_10110"), ("x-brd-err-msg", "slow down"), ("x-brd-rate-limit-period-ms", "700")])?
+    assert client.kind == .RateLimited && client.message == "client_10110 slow down" && client.retry_after_ms == .Some(700)
+}
+
+test "a 2xx wrapped status is a success" {
+    provide { std.sys.SystemFs } {
+        let h = http.ClientHeaders.new()
+        h.set("x-brd-status-code", "200")?
+        let (r, _) = run(.Ok { status: 200, headers: move h, body: std.bytes.of_str(fixture("search_ok")) }, core.SearchRequest { query: "q" })
+        assert (r?).value.len() == 2
+    }
+}
+
+test "a banned query is refused, and only a real rate limit counts as one" {
+    for code in ["failed_query_rejected", "repeat_query_rejected"] {
+        let e = wrapped([("x-brd-status-code", "429"), ("x-brd-error-code", code.clone())])?
+        assert e.kind == .Refused && e.retry_after_ms == .Some(15_000) && !e.may_have_billed
+    }
+    let limit = wrapped([("x-brd-status-code", "429"), ("x-brd-error-code", "sr_rate_limit")])?
+    assert limit.kind == .RateLimited && limit.retry_after_ms == .None
+}
+
+test "empty body is a bad reply" {
+    for body in ["", "<html></html>"] {
+        let (r, _) = run(provider_kit.reply(200, body), core.SearchRequest { query: "q" })
+        let e = provider_kit.error_of(move r)
+        assert e.kind == .BadReply && e.may_have_billed
+    }
+}
+
+test "no zone is unsupported with no call" {
+    let cfg = core.ProviderConfig { key: std.Redacted.new("k") }
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        assert provider_kit.error_of(try search(cfg, core.SearchRequest { query: "q" })).kind == .Unsupported
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "fetch is unsupported with no call" {
+    let req = core.FetchRequest { url: "https://a.com" }
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))) } {
+        assert provider_kit.error_of(try fetch(provider_kit.test_config(), req)).kind == .Unsupported
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    assert estimate_fetch(req).is_empty() && !capabilities().fetch.supported
+}
+
+priv fn quota(body: str) -> core.OfficialQuota fails { core.ProviderError } {
+    provide { http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))) } {
+        let q = official_quota(provider_kit.test_config())?
+        assert http.ClientStubCtrl.requests()[0].url == "https://api.brightdata.com/trials/free_tier"
+        q
+    }
+}
+
+test "official quota reads the counts" {
+    provide { std.sys.SystemFs } {
+        assert quota(fixture("free_tier"))? == core.OfficialQuota { unit: .Request, remaining: 4_800, used: .Some(200) }
+        assert quota("{\"is_enabled\":true,\"included_credits\":5,\"used_credits\":7,\"left_credits\":-2}")?.remaining == 0
+    }
+}
+
+test "disabled free tier means zero left" {
+    assert quota("{\"is_enabled\":false,\"included_credits\":5000,\"used_credits\":200,\"left_credits\":4800}")?.remaining == 0
+}
+
+test "no key in any error, reply or url" {
+    provide { std.sys.SystemFs } {
+        for name in ["search_ok", "search_goto", "search_empty"] {
+            let (r, sent) = run(provider_kit.reply(200, fixture(name)), core.SearchRequest { query: "q" })
+            assert no_key("${r?}") && no_key(sent[0].url) && no_key(body_of(core.SearchRequest { query: "q" }))
+        }
+        for status in [400u16, 401, 403, 429, 502] {
+            let (r, _) = run(provider_kit.reply(status, "${provider_kit.TEST_KEY} test-key-Zx91%2F%2B%3D"), core.SearchRequest { query: "q" })
+            assert no_key("${provider_kit.error_of(move r)}")
+        }
+    }
+}

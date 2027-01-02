@@ -1,64 +1,198 @@
 namespace gatewayd
 
 priv const NO_QUOTA: str = "no quota left"
+priv const CHARGED: str = "stopped after a charged call"
 priv const WAIT_MS: u64 = 40_000
 priv const REFRESH_EVERY_NS: u64 = 60_000_000_000
-priv const QUOTA_EVERY_NS: u64 = 3_600_000_000_000
+priv const QUOTA_EVERY_NS: u64 = 900_000_000_000
+/// Below the 90 seconds after which the bridge gives a call up.
+priv const ANSWER_NS: u64 = 85_000_000_000
+/// Between looks for the id of a job that is still being made.
+priv const JOB_LOOK_NS: u64 = 50_000_000
 
 /// What the workers and the quota loop share.
 pub struct ToolContext {
     pub settings: Settings,
     priv redactor: safety.Redactor,
-    priv slots: std.sync.Semaphore,
-    priv used: std.sync.Atomic<bool>,
+    /// One permit for each call that may be here, running or waiting.
+    priv room: std.sync.Semaphore,
+    /// Asks the quota loop for a round now.
+    priv wanted: std.sync.Atomic<bool>,
+    priv rounds_begun: std.sync.Atomic<u64>,
+    priv rounds_done: std.sync.Atomic<u64>,
     priv check_started_ns: std.sync.Atomic<u64>,
     priv checked_at_ms: std.sync.Atomic<i64>,
     priv started_ms: i64,
 }
 
 pub fn ToolContext.new(move settings: Settings, move redactor: safety.Redactor, started_ms: i64) -> ToolContext {
-    let slots = std.sync.Semaphore.new(settings.workers)
+    let room = std.sync.Semaphore.new(settings.queue.room.to_u64())
     ToolContext {
         settings: move settings,
         redactor: move redactor,
-        slots: move slots,
-        used: std.sync.Atomic.new(false),
+        room: move room,
+        wanted: std.sync.Atomic.new(false),
+        rounds_begun: std.sync.Atomic.new(0),
+        rounds_done: std.sync.Atomic.new(0),
         check_started_ns: std.sync.Atomic.new(0),
         checked_at_ms: std.sync.Atomic.new(0),
         started_ms,
     }
 }
 
-/// What a finished call adds to the log.
+/// What a finished call adds to the log and to its record.
 priv struct Done {
     result: mcp.Tool.Result,
     provider: str = "",
     attempts: u64 = 0,
     from_cache: bool = false,
+    level: str = "normal",
+    wait_ms: u64 = 0,
+    cache: core.CacheResult = .Skipped,
 }
 
-pub fn run_tool(call: mcp.Tool.Call, ctx: ToolContext) -> mcp.Tool.Result
-    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, std.Log, std.sys.Clock, std.sys.Random }
+/// One call for the tool workers. The answer goes to `reply`, whoever still listens there.
+pub linear struct Work { call: mcp.Tool.Call, caller: str, later: Option<Later>, reply: std.sync.Sink<mcp.Tool.Result> }
+
+pub enum ToolAnswer {
+    Now { result: mcp.Tool.Result },
+    /// The client is told to come back for the result.
+    Task { body: mcp.JsonObject, kind: str },
+}
+
+pub fn drop_work(move w: Work) needs { std.sys.Clock } {
+    let Work { later, reply, .. } = move w
+    if move later is .Some(l) {
+        let _ = std.sync.Shared.with_mutex(l.desk) { mut d => d.finish(l.id, mcp.Tool.Result.error(ToolFailure.internal("").to_json())) }
+        end_later(move l)
+    }
+    std.sync.Sink.release(move reply)
+}
+
+/// Runs on the thread of the request. The work itself is done by a `tool_worker`, so that it can outlive the request.
+pub fn answer_tool(call: mcp.Tool.Call, caller: str, ctx: ToolContext, work: std.sync.Channel<Work>, desk: std.sync.Shared<std.sync.Mutex<LateDesk>>) -> ToolAnswer
+    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, core.Places, core.Telemetry, std.Log, std.sys.Clock, std.sys.Random }
+{
+    if needs_no_room(call) { return .Now { result: run_tool(call, caller, ctx, true, .None) } }
+    if !ctx.room.try_acquire_one() { return .Now { result: run_tool(call, caller, ctx, false, .None) } }
+    let replies = std.sync.Channel.new<mcp.Tool.Result>(1)
+    defer std.sync.Channel.release(move replies)
+    let later = open_later(call, ctx, desk)
+    let id: Option<str> = if later is .Some(l) { .Some(l.id.clone()) } else { .None }
+    let started = std.sys.Clock.now()
+    match work.send(Work { call: call.clone(), caller: caller.clone(), later: move later, reply: replies.sink() }) {
+        .Ok(_) => {},
+        .Err(.Closed { item }) | .Err(.Full { item }) => {
+            drop_work(move item)
+            ctx.room.release(1)
+        }
+    }
+    let first = replies.recv_timeout(if id is .Some(_) { std.num.min(ctx.settings.queue.late_after_ms * 1_000_000, ANSWER_NS) } else { ANSWER_NS })
+    if first is .Err(.Timeout) && id is .Some(id) {
+        while first is .Err(.Timeout) && std.sync.Shared.with_mutex(desk, { mut d => d.awaits_job(id) }) && std.sys.Clock.now() - started < ANSWER_NS {
+            first = replies.recv_timeout(JOB_LOOK_NS)
+        }
+    }
+    if first is .Err(.Timeout) && id is .Some(id) {
+        if std.sync.Shared.with_mutex(desk, { mut d => d.tell(id) }) is .Some((body, kind)) { return .Task { body, kind } }
+        first = replies.recv_timeout(ANSWER_NS.saturating_sub(std.sys.Clock.now() - started))
+    }
+    match move first {
+        .Ok(result) => .Now { result: move result },
+        .Err(_) => {
+            std.Log.error("no_answer", [.Str("tool", known_name(call))])
+            .Now { result: mcp.Tool.Result.error(ToolFailure.internal("").to_json()) }
+        }
+    }
+}
+
+/// These stay usable while every place is taken, so an agent can still cancel a job.
+priv fn needs_no_room(call: mcp.Tool.Call) -> bool {
+    call.name == "web_job" || (call.name == "gateway_status" && !flag_of(std.json.Value.parse(call.arguments_raw) ?? .Null, "refresh"))
+}
+
+/// As many workers as there is room, so a call in the room never waits for one. Ends when `work` is closed and empty.
+pub fn run_tool_workers(room: u64, work: std.sync.Channel<Work>, ctx: std.sync.Shared<ToolContext>)
+    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, core.Places, core.Telemetry, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    scope {
+        // `for_n_bounded` starts at most 64.
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..room {
+            let worker: std.tasks.Task<(), std.tasks.NoError> = fork { tool_worker(work, ctx) }
+            workers.push_linear(move worker)
+        }
+        for w in move workers { std.tasks.Task.join_ok<()>(move w) }
+    }
+}
+
+priv fn tool_worker(work: std.sync.Channel<Work>, ctx: std.sync.Shared<ToolContext>)
+    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, core.Places, core.Telemetry, std.Log, std.sys.Clock, std.sys.Random }
+{
+    loop {
+        let .Ok(w) = (try work.recv()) else { break }
+        let Work { call, caller, later, reply } = move w
+        let result = std.sync.Shared.with(ctx) { c =>
+            defer c.room.release(1)
+            if later is .Some(l) { run_tool(call, caller, c, true, .Some(l)) } else { run_tool(call, caller, c, true, .None) }
+        }
+        let is_late = if later is .Some(l) { std.sync.Shared.with_mutex(l.desk) { mut d => d.finish(l.id, result) } } else { false }
+        if move later is .Some(l) { end_later(move l) }
+        if !is_late { let _ = reply.send(move result) }
+        std.sync.Sink.release(move reply)
+    }
+}
+
+/// The name comes from the client and must not carry text into the log or the records.
+priv fn known_name(call: mcp.Tool.Call) -> str {
+    if tool_specs().any({ t => t.name == call.name }) { call.name.clone() } else { "unknown" }
+}
+
+priv fn run_tool(call: mcp.Tool.Call, caller: str, ctx: ToolContext, has_room: bool, later: Option<view Later>) -> mcp.Tool.Result
+    needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, core.Places, core.Telemetry, std.Log, std.sys.Clock, std.sys.Random }
 {
     let started = std.sys.Clock.now()
-    ctx.used.store(true, std.sync.Ordering.SeqCst)
-    let answer = try dispatch(call, ctx)
+    let queue = core.Places.view()
+    let id: Option<str> = try { std.enc.hex_str(std.sys.Random.bytes(16)?) }
+    let asker = Asker { caller: caller.clone(), trace_id: id ?? "" }
+    let record = core.CallRecord {
+        trace_id: asker.trace_id.clone(), caller: caller.clone(), started_ms: wall_ms(), result: "ok",
+        tool: known_name(call),
+        line: if call.name == "web_research" || call.name == "web_crawl" { .Slow } else { .Quick },
+        running: queue.running, waiting: queue.waiting_quick.saturating_add(queue.waiting_slow),
+    }
+    let answer: Result<Done, ToolFailure> = if has_room { try dispatch(call, asker, ctx, later) } else { .Err(ToolFailure.busy(core.Places.retry_after_s())) }
     let ms = (std.sys.Clock.now() - started) / 1_000_000
-    match move answer {
+    record.total_ms = ms
+    let reply = match move answer {
         .Ok(done) => {
-            let Done { result, provider, attempts, from_cache } = move done
-            log_tool(call.name, ms, "", provider, attempts, from_cache)
+            let Done { result, provider, attempts, from_cache, level, wait_ms, cache } = move done
+            log_tool(record.tool, ms, "", provider, attempts, from_cache)
+            record.level = level
+            record.wait_ms = wait_ms
+            record.cache = cache
+            record.providers_tried = attempts.to_u32()
             redacted(result, ctx.redactor)
         }
         .Err(f) => {
             if !f.detail.is_empty() {
-                std.Log.error("internal_error", [.Str("tool", call.name), .Str("message", f.detail)])
+                std.Log.error("internal_error", [.Str("tool", record.tool), .Str("message", f.detail)])
             }
             let provider = if f.attempts.is_empty() { "" } else { f.attempts[f.attempts.len() - 1].provider.name() }
-            log_tool(call.name, ms, f.code, provider, f.attempts.len(), false)
+            log_tool(record.tool, ms, f.code, provider, f.attempts.len(), false)
+            record.level = if member(std.json.Value.parse(call.arguments_raw) ?? .Null, "level").as_str() == .Some("premium") { "premium" } else { "normal" }
+            record.result = f.code.clone()
+            record.wait_ms = if f.code == "busy" { ms } else { f.wait_ms }
+            record.providers_tried = f.attempts.len().to_u32()
             redacted(mcp.Tool.Result.error(f.to_json()), ctx.redactor)
         }
     }
+    for block in reply.content {
+        if block is .Text { text } { record.reply_bytes += text.len() }
+    }
+    if later is .Some(l) { record.late = std.sync.Shared.with_mutex(l.desk) { mut d => d.was_told(l.id) } }
+    core.Telemetry.call(record)
+    reply
 }
 
 /// Adapters hide their own key already. This also covers text that reached a reply another way.
@@ -79,7 +213,7 @@ priv fn log_tool(tool: str, ms: u64, error: str, provider: str, attempts: u64, f
     ])
 }
 
-priv fn dispatch(call: mcp.Tool.Call, ctx: ToolContext) -> Done
+priv fn dispatch(call: mcp.Tool.Call, asker: Asker, ctx: ToolContext, later: Option<view Later>) -> Done
     needs { core.Router, core.Jobs, core.Store, core.Providers, core.UrlGuard, std.Log, std.sys.Clock, std.sys.Random }
     fails { ToolFailure }
 {
@@ -91,55 +225,74 @@ priv fn dispatch(call: mcp.Tool.Call, ctx: ToolContext) -> Done
         fail ToolFailure { code: "invalid_input", message: "unknown tool" }
     }
     let args = check_args(schema, call.arguments_raw)?
-    // These two stay usable when every slot is taken, so an agent can cancel a job.
-    if call.name == "web_job" { return web_job(args)? }
-    if call.name == "gateway_status" && !flag_of(args, "refresh") { return gateway_status(ctx)? }
-    if !ctx.slots.try_acquire_one() { fail ToolFailure.busy() }
-    defer ctx.slots.release(1)
     match call.name {
-        "web_search" => web_search(args)?,
-        "web_fetch" => web_fetch(args)?,
-        "web_research" => web_research(args)?,
-        "web_crawl" => web_crawl(args)?,
+        "web_search" => web_search(args, asker, later)?,
+        "web_fetch" => web_fetch(args, asker, later)?,
+        "web_research" => web_research(args, asker, later)?,
+        "web_crawl" => web_crawl(args, asker, later)?,
+        "web_job" => web_job(args)?,
         _ => {
-            if !ctx.checked_within(REFRESH_EVERY_NS) { ctx.refresh_quotas() }
+            if flag_of(args, "refresh") { ctx.wait_for_round() }
             gateway_status(ctx)?
         }
     }
 }
 
 priv fn done_with<T>(move result: mcp.Tool.Result, a: core.Answer<T>) -> Done {
-    Done { result: move result, provider: a.provider.name(), attempts: a.attempts.len(), from_cache: a.from_cache }
+    Done { result: move result, provider: a.provider.name(), attempts: a.attempts.len(), from_cache: a.from_cache, level: a.level.clone(), wait_ms: a.wait_ms, cache: a.cache }
 }
 
-priv fn web_search(args: std.json.Value) -> Done needs { core.Router } fails { ToolFailure } {
-    let choice = choice_of(args)?
+priv fn choice_for(args: std.json.Value, asker: Asker, later: Option<view Later>) -> core.Choice from { later } {
+    match later {
+        .Some(l) => core.Choice { late: true, cancel: .Some(l.cancel), ..choice_of(args, asker) },
+        .None => choice_of(args, asker),
+    }
+}
+
+priv fn web_search(args: std.json.Value, asker: Asker, later: Option<view Later>) -> Done needs { core.Router } fails { ToolFailure } {
     let req = search_request(args)?
-    let answer = core.Router.search(req, choice) catch { e => fail ToolFailure.from_gateway(e) }
-    done_with(mcp.Tool.Result.text(search_json(answer)), answer)
+    let answer = core.Router.search(req, choice_for(args, asker, later)) catch { e => fail ToolFailure.from_gateway(e) }
+    let shape = Shape { details: flag_of(args, "details"), level: text_of(args, "level") ?? "normal", request_id: asker.trace_id.clone() }
+    done_with(mcp.Tool.Result.text(search_json(answer, shape)), answer)
 }
 
-priv fn web_fetch(args: std.json.Value) -> Done needs { core.Router, core.UrlGuard, std.sys.Random } fails { ToolFailure } {
-    let choice = choice_of(args)?
+/// A copy of any age, without asking a provider. A call that is cancelled from the start still gets what is saved.
+priv fn saved_page(req: core.FetchRequest, choice: core.Choice) -> Option<core.Answer<core.FetchedPage>> needs { core.Router } {
+    let over = core.Cancel.new()
+    defer core.Cancel.release(move over)
+    over.cancel()
+    (try core.Router.fetch(core.FetchRequest { max_age_s: .None, ..req.clone() }, core.Choice { cancel: .Some(over), ..choice.clone() })).ok()
+}
+
+priv fn web_fetch(args: std.json.Value, asker: Asker, later: Option<view Later>) -> Done needs { core.Router, core.UrlGuard, std.sys.Random } fails { ToolFailure } {
     let req = fetch_request(args)?
-    let answer = core.Router.fetch(req, choice) catch { e => fail ToolFailure.from_gateway(e) }
-    done_with(fetch_result(answer, page_range(args))?, answer)
+    let range = page_range(args)
+    // Another read could bring another version of the page, whose parts don't fit the first one.
+    let saved: Option<core.Answer<core.FetchedPage>> = if range.offset > 0 { saved_page(req, choice_of(args, asker)) } else { .None }
+    let answer = match move saved {
+        .Some(a) => a,
+        .None => core.Router.fetch(req, choice_for(args, asker, later)) catch { e => fail ToolFailure.from_gateway(e) },
+    }
+    let shape = Shape { details: flag_of(args, "details"), level: if req.browser { "browser" } else { "normal" }, request_id: asker.trace_id.clone() }
+    done_with(fetch_result(answer, text_of(args, "find"), range, shape)?, answer)
 }
 
-priv fn web_research(args: std.json.Value) -> Done needs { core.Jobs } fails { ToolFailure } {
-    let job = core.Jobs.research(research_request(args), text_of(args, "idempotency_key"), WAIT_MS) catch {
+priv fn web_research(args: std.json.Value, asker: Asker, later: Option<view Later>) -> Done needs { core.Jobs, std.Log, std.sys.Clock } fails { ToolFailure } {
+    let req = research_request(args, asker)
+    let job = core.Jobs.research(req, text_of(args, "idempotency_key"), if later is .Some(_) { 0 } else { WAIT_MS }) catch {
         e => fail ToolFailure.from_gateway(e)
     }
-    Done { result: mcp.Tool.Result.text(job_json(job, true)?) }
+    if later is .Some(l) { job = follow_job(move job, l) }
+    Done { result: mcp.Tool.Result.text(job_json(job, true, Shape { details: flag_of(args, "details") })?) }
 }
 
-priv fn web_crawl(args: std.json.Value) -> Done needs { core.Jobs, core.UrlGuard } fails { ToolFailure } {
-    let choice = choice_of(args)?
+priv fn web_crawl(args: std.json.Value, asker: Asker, later: Option<view Later>) -> Done needs { core.Jobs, core.UrlGuard, std.Log, std.sys.Clock } fails { ToolFailure } {
     let req = crawl_request(args)?
-    let job = core.Jobs.crawl(req, choice, text_of(args, "idempotency_key"), WAIT_MS) catch {
+    let job = core.Jobs.crawl(req, choice_of(args, asker), text_of(args, "idempotency_key"), if later is .Some(_) { 0 } else { WAIT_MS }) catch {
         e => fail ToolFailure.from_gateway(e)
     }
-    Done { result: mcp.Tool.Result.text(job_json(job, true)?) }
+    if later is .Some(l) { job = follow_job(move job, l) }
+    Done { result: mcp.Tool.Result.text(job_json(job, true, Shape { details: flag_of(args, "details") })?) }
 }
 
 priv fn web_job(args: std.json.Value) -> Done needs { core.Jobs, std.sys.Random } fails { ToolFailure } {
@@ -152,10 +305,10 @@ priv fn web_job(args: std.json.Value) -> Done needs { core.Jobs, std.sys.Random 
     }
     if action == "result" && job.result_json is .Some(_) && is_finished(job.status) {
         if whole_of(args, "page") is .Some(number) {
-            return Done { result: job_page(job, number, page_range(args))? }
+            return Done { result: job_page(job, number, page_range(args), flag_of(args, "details"))? }
         }
     }
-    Done { result: mcp.Tool.Result.text(job_json(job, action == "result")?) }
+    Done { result: mcp.Tool.Result.text(job_json(job, action == "result", Shape { details: flag_of(args, "details") })?) }
 }
 
 priv fn ToolContext.checked_within(ctx: ToolContext, limit_ns: u64) -> bool needs { std.sys.Clock } {
@@ -163,31 +316,54 @@ priv fn ToolContext.checked_within(ctx: ToolContext, limit_ns: u64) -> bool need
     last != 0 && std.sys.Clock.now().saturating_sub(last) < limit_ns
 }
 
-priv fn ToolContext.refresh_quotas(ctx: ToolContext) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
-    ctx.check_started_ns.store(std.num.max(std.sys.Clock.now(), 1), std.sync.Ordering.SeqCst)
-    check_quotas(ctx.settings)
-    ctx.checked_at_ms.store(wall_ms(), std.sync.Ordering.SeqCst)
+/// Waits for a round that runs already, or for a new one. At most one new round a minute.
+priv fn ToolContext.wait_for_round(ctx: ToolContext) needs { std.sys.Clock } {
+    let begun = ctx.rounds_begun.load(std.sync.Ordering.SeqCst)
+    let wanted_round = begun
+    if begun <= ctx.rounds_done.load(std.sync.Ordering.SeqCst) {
+        if ctx.checked_within(REFRESH_EVERY_NS) { return }
+        ctx.wanted.store(true, std.sync.Ordering.SeqCst)
+        wanted_round = begun + 1
+    }
+    let until = std.sys.Clock.now() + WAIT_MS * 1_000_000
+    while ctx.rounds_done.load(std.sync.Ordering.SeqCst) < wanted_round && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
 }
 
-/// Checks at the start, then every hour, but only after a tool was used since the last check.
-priv fn quota_tick(ctx: ToolContext) needs { core.Providers, core.Store, std.sys.Clock, std.Log } {
-    let first = ctx.check_started_ns.load(std.sync.Ordering.SeqCst) == 0
-    if first || (!ctx.checked_within(QUOTA_EVERY_NS) && ctx.used.load(std.sync.Ordering.SeqCst)) {
-        ctx.used.store(false, std.sync.Ordering.SeqCst)
-        ctx.refresh_quotas()
+/// Nobody waits for a round after the last one.
+pub fn ToolContext.end_rounds(ctx: ToolContext) { ctx.rounds_done.store(std.u64.MAX, std.sync.Ordering.SeqCst) }
+
+/// Only the quota loop calls this, so two rounds never overlap.
+pub fn quota_tick(ctx: ToolContext, routing: std.sync.Shared<std.sync.Mutex<router.State>>, mut seen: Readings, stop: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { core.Providers, core.Store, core.Telemetry, std.sys.Clock, std.Log }
+{
+    let begun = ctx.rounds_begun.load(std.sync.Ordering.SeqCst)
+    let all = begun == 0 || ctx.wanted.load(std.sync.Ordering.SeqCst)
+    if !all && ctx.checked_within(QUOTA_EVERY_NS) { return }
+    ctx.check_started_ns.store(std.num.max(std.sys.Clock.now(), 1), std.sync.Ordering.SeqCst)
+    ctx.rounds_begun.store(begun + 1, std.sync.Ordering.SeqCst)
+    ctx.wanted.store(false, std.sync.Ordering.SeqCst)
+    check_quotas(ctx.settings, routing, mut seen, all, stop)
+    if (try refresh_shares(ctx.settings, routing)) is .Err(e) {
+        let message = "$e"
+        std.Log.error("quota_refresh", [.Str("message", message)])
     }
+    ctx.checked_at_ms.store(wall_ms(), std.sync.Ordering.SeqCst)
+    ctx.rounds_done.store(begun + 1, std.sync.Ordering.SeqCst)
 }
 
 priv fn gateway_status(ctx: ToolContext) -> Done needs { core.Providers, core.Store, std.sys.Clock } fails { ToolFailure } {
     let now = wall_ms()
     let quota = core.Store.quota(now) catch { e => fail ToolFailure.from_store(e) }
+    let paid = paid_blocks(ctx.settings, now)?
     let providers: Vec<std.json.Value> = []
-    for p in core.ProviderId.all() {
-        let states: Vec<(core.ProviderId, core.Operation, core.ProviderState)> = []
+    for a in ctx.settings.accounts {
+        let states: Vec<(str, core.Operation, core.ProviderState)> = []
         for op in ALL_OPERATIONS {
-            states.push((p, op, core.Store.provider_state(p, op) catch { e => fail ToolFailure.from_store(e) }))
+            states.push((a.id.clone(), op, core.Store.provider_state(a.id, op) catch { e => fail ToolFailure.from_store(e) }))
         }
-        providers.push(provider_json(ctx.settings, p, quota, states, now))
+        providers.push(provider_json(ctx.settings, a, quota, states, paid, now))
     }
     let checked = ctx.checked_at_ms.load(std.sync.Ordering.SeqCst)
     let o = std.json.object()
@@ -197,20 +373,36 @@ priv fn gateway_status(ctx: ToolContext) -> Done needs { core.Providers, core.St
     Done { result: mcp.Tool.Result.text(o.finish().encode()) }
 }
 
-priv fn provider_json(s: Settings, p: core.ProviderId, quota: Vec<core.QuotaView>, states: Vec<(core.ProviderId, core.Operation, core.ProviderState)>, now: i64) -> std.json.Value
+/// The accounts stopped after a charged call, each with its end.
+priv fn paid_blocks(s: Settings, now: i64) -> std.Map<str, i64> needs { core.Store } fails { ToolFailure } {
+    let out: std.Map<str, i64> = std.Map.new()
+    for a in s.accounts {
+        let until = router.paid_until_ms(a.id, now) catch { e => fail ToolFailure.from_store(e) }
+        if until is .Some(ms) { out.insert(a.id.clone(), ms) }
+    }
+    out
+}
+
+/// The id is shown only where the provider's name is not enough.
+priv fn push_account(mut o: std.json.ObjectBuilder, id: str, p: core.ProviderId) {
+    o.push("provider", text(p.name()))
+    if id != core.Account.main(p).id { o.push("account", text(id)) }
+}
+
+priv fn provider_json(s: Settings, a: core.Account, quota: Vec<core.QuotaView>, states: Vec<(str, core.Operation, core.ProviderState)>, paid: std.Map<str, i64>, now: i64) -> std.json.Value
     needs { core.Providers }
 {
     let limits: Vec<std.json.Value> = []
     let empty = false
     for q in quota {
-        if q.provider == p {
+        if q.account == a.id {
             limits.push(quota_json(q))
             empty = empty || q.available == 0
         }
     }
-    let base = s.off_reason(p)
+    let base = s.off_reason(a.id)
     if base is .None && limits.is_empty() { base = .Some("no limit is configured") }
-    let caps = core.Providers.capabilities(p)
+    let caps = core.Providers.capabilities(a.provider)
     let operations: Vec<std.json.Value> = []
     let any_on = false
     let first_reason: Option<str> = .None
@@ -218,10 +410,11 @@ priv fn provider_json(s: Settings, p: core.ProviderId, quota: Vec<core.QuotaView
         if !caps.of(op).supported { continue }
         let state = core.ProviderState {}
         for known in states {
-            if known.0 == p && known.1 == op { state = known.2 }
+            if known.0 == a.id && known.1 == op { state = known.2 }
         }
         let resting = state.off_until_ms > now
-        let reason: Option<str> = if base is .Some(_) { base.clone() } else if resting { .Some(state_reason(state)) } else if empty { .Some(NO_QUOTA) } else { .None }
+        let charged: Option<i64> = if resting { paid.get_cloned(a.id) } else { .None }
+        let reason: Option<str> = if base is .Some(_) { base.clone() } else if charged is .Some(_) { .Some(CHARGED) } else if resting { .Some(state_reason(state)) } else if empty { .Some(NO_QUOTA) } else { .None }
         if reason is .None { any_on = true }
         if first_reason is .None { first_reason = reason.clone() }
         let o = std.json.object()
@@ -229,11 +422,11 @@ priv fn provider_json(s: Settings, p: core.ProviderId, quota: Vec<core.QuotaView
         o.push("on", flag(reason is .None))
         o.push("reason", maybe_text(reason))
         o.push("failures", count(state.failures.to_u64()))
-        o.push("off_until", if resting { time_json(state.off_until_ms) } else { .Null })
+        o.push("off_until", if resting { time_json(charged ?? state.off_until_ms) } else { .Null })
         operations.push(o.finish())
     }
     let o = std.json.object()
-    o.push("provider", text(p.name()))
+    push_account(mut o, a.id, a.provider)
     o.push("on", flag(any_on))
     o.push("reason", if any_on { .Null } else { maybe_text(first_reason) })
     o.push("operations", json_list(move operations))
@@ -262,21 +455,28 @@ priv fn state_reason(state: core.ProviderState) -> str {
 priv fn unit_text(unit: core.Unit) -> str {
     match unit {
         .MicroUsd => "micro_usd",
-        .Credit => "credit",
+        .MilliCredit => "credit",
         .Request => "request",
         .Token => "token",
     }
 }
 
+/// Credits are counted in thousandths and shown with one decimal.
+priv fn amount_json(unit: core.Unit, n: u64) -> std.json.Value {
+    if unit != .MilliCredit { return count(n) }
+    let tenths = n.saturating_add(50) / 100
+    if tenths % 10 == 0 { count(tenths / 10) } else { std.json.Value.from_f64(tenths.to_f64() / 10.0) }
+}
+
 priv fn quota_json(q: core.QuotaView) -> std.json.Value {
     let o = std.json.object()
     o.push("unit", text(unit_text(q.unit)))
-    o.push("cap", count(q.cap))
-    o.push("used", count(q.used))
-    o.push("available", count(q.available))
+    o.push("cap", amount_json(q.unit, q.cap))
+    o.push("used", amount_json(q.unit, q.used))
+    o.push("available", amount_json(q.unit, q.available))
     o.push("estimated", flag(q.estimated))
     o.push("official_remaining", match q.official_remaining {
-        .Some(n) => count(n),
+        .Some(n) => amount_json(q.unit, n),
         .None => .Null,
     })
     o.push("official_read_at", match q.official_read_at_ms {

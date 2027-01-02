@@ -1,0 +1,67 @@
+namespace places
+
+test "the view counts the waiting calls of every caller" {
+    let s = LineState { limit: 20, running: 20 }
+    s.quick.order = ["a", "b"]
+    s.quick.waiting.insert("a", [1, 2])
+    s.quick.waiting.insert("b", [3])
+    assert s.view() == core.PlacesView { running: 20, waiting_quick: 3, waiting_slow: 0, limit: 20 }
+}
+
+/// Asks `calls` times for each caller and returns the callers by ticket; ticket 1 is at index 0.
+priv fn ask_all(mut s: LineState, callers: Vec<str>, calls: u64, line: core.Line) -> Vec<str> {
+    let by_ticket: Vec<str> = []
+    for _ in 0..calls {
+        for caller in callers {
+            let _ = s.ask(caller, line)
+            by_ticket.push(caller.clone())
+        }
+    }
+    by_ticket
+}
+
+test "callers take turns once all places are taken" {
+    let s = LineState.of(20)
+    let callers: Vec<str> = ["a", "b", "c", "d", "e"]
+    let by_ticket = ask_all(mut s, callers, 10, .Quick)
+    assert s.view() == core.PlacesView { running: 20, waiting_quick: 30, waiting_slow: 0, limit: 20 }
+    let served: Vec<str> = []
+    for _ in 0..30 {
+        for t in s.done() { served.push(by_ticket[t - 1].clone()) }
+    }
+    assert served.len() == 30
+    for i in 0..26 {
+        for caller in callers { assert [c.clone() for c in served[i..i + 5] if c == caller].len() == 1 }
+    }
+}
+
+test "one call of a second caller does not wait behind thirty of the first" {
+    let s = LineState.of(1)
+    let _ = ask_all(mut s, ["busy"], 30, .Quick)
+    assert s.ask("single", .Quick) == .Wait(31)
+    let next = s.done()
+    next.append_move(s.done())
+    assert next.contains(31)
+}
+
+test "the slow line gets one of five places while quick calls wait" {
+    let s = LineState.of(1)
+    let _ = ask_all(mut s, ["a"], 31, .Quick)
+    let _ = ask_all(mut s, ["job"], 30, .Slow)
+    let slow: u32 = 0
+    for _ in 0..20 {
+        for t in s.done() { if t > 31 { slow += 1 } }
+    }
+    assert slow == 4
+}
+
+test "a changed limit never lets in more than it allows, and a higher one fills up at once" {
+    let s = LineState.of(20)
+    let _ = ask_all(mut s, ["a", "b"], 20, .Quick)
+    assert s.set_limit(4).is_empty()
+    for _ in 0..16 { assert s.done().is_empty() }
+    assert s.running == 4
+    assert s.done().len() == 1
+    assert s.set_limit(20).len() == 16
+    assert s.view() == core.PlacesView { running: 20, waiting_quick: 3, waiting_slow: 0, limit: 20 }
+}

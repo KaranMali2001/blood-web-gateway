@@ -1,0 +1,52 @@
+namespace core
+
+test "the in-memory store follows the contract" {
+    let state = std.sync.Shared.new_mutex<MemoryState>(MemoryState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { Store.Memory(state) } {
+        let broken = store_contract()?
+        assert std.text.join(broken, "; ") == ""
+    }
+}
+
+test "the in-memory store keeps accounts apart" {
+    let state = std.sync.Shared.new_mutex<MemoryState>(MemoryState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { Store.Memory(state) } {
+        assert std.text.join(account_contract()?, "; ") == ""
+    }
+}
+
+test "the in-memory dashboard follows the contract" {
+    let state = std.sync.Shared.new_mutex<MemoryState>(MemoryState.new())
+    defer std.sync.Shared.release_mutex(move state)
+    provide { Store.Memory(state) } {
+        assert std.text.join(dashboard_contract()?, "; ") == ""
+    }
+}
+
+test "periods start on the right day" {
+    let mar_1: i64 = 1_803_859_200_000
+    assert Reset.MonthStart.period_start_ms(mar_1 + 5) == mar_1
+    assert Reset.MonthDay { day: 31 }.period_start_ms(mar_1 + 5) == mar_1 - 86_400_000
+    assert Reset.MonthDay { day: 31 }.next_period_ms(mar_1 + 5) == .Some(mar_1 + 30 * 86_400_000)
+    assert Reset.MonthStart.next_period_ms(mar_1 + 5) == .Some(mar_1 + 31 * 86_400_000)
+}
+
+test "return inside with_mutex leaves only the closure and keeps the write" {
+    let state = std.sync.Shared.new_mutex<u64>(1)
+    defer std.sync.Shared.release_mutex(move state)
+    assert early(state, true) == 28
+    assert early(state, false) == 21
+}
+
+priv fn early(state: std.sync.Shared<std.sync.Mutex<u64>>, leave: bool) -> u64 {
+    let after = std.sync.Shared.with_mutex(state) { mut n =>
+        n += 1
+        if leave {
+            return 10
+        }
+        n
+    }
+    after + 18
+}

@@ -5,9 +5,11 @@ priv const MAX_CAP: u64 = 1_000_000_000_000
 priv const MAX_TTL_MS: u64 = 2_592_000_000
 /// There are four units and none may repeat, so more entries than this are never valid.
 priv const LIMIT_SLOTS: u64 = 16
+priv const BLOCK_KEYS: [str; 5] = ["provider", "enabled", "serp_zone", "unlocker_zone", "limits"]
+priv const LIMIT_KEYS: [str; 7] = ["unit", "cap", "usd_per_unit", "period", "day", "expires", "keep_for_crawl"]
 
-pub struct ProviderSettings {
-    pub provider: core.ProviderId,
+pub struct AccountSettings {
+    pub account: core.Account,
     /// `.None`: may be used.
     pub off_reason: Option<str>,
     /// `.None` when there is no key.
@@ -16,15 +18,24 @@ pub struct ProviderSettings {
     pub limits: Vec<core.Limit>,
 }
 
+@derive(std.Eq, std.Show, Copy)
+pub struct QueueSettings {
+    /// Calls at once. The dashboard's number, kept in the store, wins over this one.
+    pub running: u32,
+    /// Running and waiting.
+    pub room: u32,
+    pub wait_ms: u64,
+    /// 0 turns late results off.
+    pub late_after_ms: u64,
+    pub late_wait_ms: u64,
+}
+
 pub struct Settings {
     pub port: u16,
     pub workers: u32,
     pub call_timeout_ms: u64,
     pub attempt_timeout_ms: u64,
-    pub search: Vec<core.ProviderId>,
-    pub fetch: Vec<core.ProviderId>,
-    pub fetch_browser: Vec<core.ProviderId>,
-    pub crawl: Vec<core.ProviderId>,
+    pub queue: QueueSettings,
     pub max_attempts: u32,
     pub allow_paid: bool,
     pub cache_enabled: bool,
@@ -32,8 +43,10 @@ pub struct Settings {
     pub time_sensitive_ttl_ms: i64,
     pub search_ttl_ms: i64,
     pub page_ttl_ms: i64,
-    /// All nine, in `ProviderId.all()` order.
-    pub providers: Vec<ProviderSettings>,
+    /// In `ProviderId.all()` order, and every provider has at least one.
+    pub accounts: Vec<AccountSettings>,
+    /// Always the five of `level_names()`, in that order.
+    pub levels: Vec<core.Level>,
     /// For gateway_status and the log.
     pub warnings: Vec<str>,
 }
@@ -152,33 +165,6 @@ priv fn soft<T>(snap: config.Snapshot, key: str, move fallback: T, read: |str| -
     fallback
 }
 
-priv fn route(snap: config.Snapshot, key: str, move fallback: Vec<core.ProviderId>, mut warnings: Vec<str>) -> Vec<core.ProviderId> {
-    if snap.contains(key) {
-        warnings.push("bad setting: $key; using the default")
-        return fallback
-    }
-    let out: Vec<core.ProviderId> = []
-    let i: u64 = 0
-    while raw(snap, "$key.$i") is .Some(name) {
-        match core.ProviderId.parse(name) {
-            .Some(p) => if out.contains(p) {
-                warnings.push("repeated provider left out: $key.$i")
-            } else {
-                out.push(p)
-            },
-            .None => warnings.push("unknown provider left out: $key.$i"),
-        }
-        i += 1
-    }
-    if !out.is_empty() {
-        return out
-    }
-    if i > 0 {
-        warnings.push("no usable provider in $key; using the default")
-    }
-    fallback
-}
-
 @derive(std.Eq, std.Show)
 priv struct BadKey { key: str }
 
@@ -222,45 +208,60 @@ priv fn reset_of(snap: config.Snapshot, at: str) -> core.Reset fails { BadKey } 
     }
 }
 
-priv fn limit_of(snap: config.Snapshot, provider: core.ProviderId, at: str) -> core.Limit fails { BadKey } {
-    let (unit_key, cap_key, price_key) = ("$at.unit", "$at.cap", "$at.usd_per_unit")
+priv fn limit_of(snap: config.Snapshot, account: core.Account, at: str) -> core.Limit fails { BadKey } {
+    let (unit_key, cap_key, price_key, keep_key) = ("$at.unit", "$at.cap", "$at.usd_per_unit", "$at.keep_for_crawl")
     let unit: core.Unit = match need(snap, unit_key)? {
         "usd" => .MicroUsd,
-        "credit" => .Credit,
+        "credit" => .MilliCredit,
         "request" => .Request,
         "token" => .Token,
         _ => fail BadKey { key: unit_key },
     }
     let is_usd = unit == .MicroUsd
-    let .Some(cap) = scaled_decimal(need(snap, cap_key)?, if is_usd { 6 } else { 0 }) else { fail BadKey { key: cap_key } }
+    // The file speaks in dollars and whole credits; core counts micro-dollars and thousandths.
+    let scale: i64 = match unit {
+        .MicroUsd => 6,
+        .MilliCredit => 3,
+        _ => 0,
+    }
+    let .Some(cap) = scaled_decimal(need(snap, cap_key)?, scale) else { fail BadKey { key: cap_key } }
     if !cap.exact || cap.value == 0 || cap.value > MAX_CAP {
         fail BadKey { key: cap_key }
     }
-    let .Some(price) = scaled_decimal(need(snap, price_key)?, 9) else { fail BadKey { key: price_key } }
-    if is_usd && price != (Scaled { value: 1_000_000_000, exact: true }) {
+    let .Some(price) = scaled_decimal(need(snap, price_key)?, 9 - scale) else { fail BadKey { key: price_key } }
+    if is_usd && price != (Scaled { value: 1_000, exact: true }) {
         fail BadKey { key: price_key }
     }
+    let .Some(kept) = scaled_decimal(raw(snap, keep_key) ?? "0", scale) else { fail BadKey { key: keep_key } }
+    if !kept.exact || kept.value > cap.value {
+        fail BadKey { key: keep_key }
+    }
     core.Limit {
-        provider: provider,
+        account: account.id.clone(),
+        provider: account.provider,
         unit: unit,
         cap: cap.value,
         reset: reset_of(snap, at)?,
-        nano_usd_per_unit: if is_usd { 1_000 } else { price.value },
+        nano_usd_per_unit: price.value,
+        keep_for_crawl: kept.value,
     }
 }
 
-priv fn limits_of(snap: config.Snapshot, provider: core.ProviderId) -> Vec<core.Limit> fails { BadKey } {
-    let list = "providers.${provider.name()}.limits"
+priv fn has_limit(snap: config.Snapshot, at: str) -> bool {
+    LIMIT_KEYS.any({ f => snap.contains("$at.$f") })
+}
+
+priv fn limits_of(snap: config.Snapshot, account: core.Account, block: str) -> Vec<core.Limit> fails { BadKey } {
+    let list = "$block.limits"
     refuse_if_set(snap, list)?
     let out: Vec<core.Limit> = []
     for i in 0..LIMIT_SLOTS {
         let at = "$list.$i"
         refuse_if_set(snap, at)?
-        let fields = ["unit", "cap", "usd_per_unit", "period", "day", "expires"]
-        if !fields.any({ f => snap.contains("$at.$f") }) {
+        if !has_limit(snap, at) {
             continue
         }
-        let limit = limit_of(snap, provider, at)?
+        let limit = limit_of(snap, account, at)?
         if out.any({ l => l.unit == limit.unit }) {
             fail BadKey { key: "$at.unit" }
         }
@@ -269,14 +270,15 @@ priv fn limits_of(snap: config.Snapshot, provider: core.ProviderId) -> Vec<core.
     out
 }
 
-priv fn provider_of(snap: config.Snapshot, secrets: Secrets, provider: core.ProviderId) -> ProviderSettings {
-    let block = "providers.${provider.name()}"
+/// `block` is `accounts.<id>`, or `providers.<name>` in a file of version 1.
+priv fn account_of(snap: config.Snapshot, secrets: Secrets, move account: core.Account, block: str) -> AccountSettings {
+    let provider = account.provider
     let enabled_key = "$block.enabled"
     let enabled = bool_of(raw(snap, enabled_key) ?? "true")
     let zone = if provider == .BrightData { raw(snap, "$block.serp_zone") ?? "" } else { "" }
     let limits: Vec<core.Limit> = []
     let bad: Option<str> = if enabled.is_none() { .Some(enabled_key) } else { .None }
-    match try limits_of(snap, provider) {
+    match try limits_of(snap, account, block) {
         .Ok(found) => if bad.is_none() {
             limits = found.clone()
         },
@@ -284,7 +286,7 @@ priv fn provider_of(snap: config.Snapshot, secrets: Secrets, provider: core.Prov
             bad = .Some(e.key.clone())
         },
     }
-    let key = secrets.key(provider)
+    let key = secrets.key(account)
     let off_reason: Option<str> = if enabled == .Some(false) {
         .Some("turned off in gateway.toml")
     } else if bad is .Some(name) {
@@ -302,7 +304,141 @@ priv fn provider_of(snap: config.Snapshot, secrets: Secrets, provider: core.Prov
         .Some(k) => .Some(core.ProviderConfig { key: k, zone: zone }),
         .None => .None,
     }
-    ProviderSettings { provider: provider, off_reason: off_reason, config: settings, limits: limits }
+    AccountSettings { account: account, off_reason: off_reason, config: settings, limits: limits }
+}
+
+priv fn is_block_set(snap: config.Snapshot, block: str) -> bool {
+    if BLOCK_KEYS.any({ f => snap.contains("$block.$f") }) {
+        return true
+    }
+    for i in 0..LIMIT_SLOTS {
+        if snap.contains("$block.limits.$i") || has_limit(snap, "$block.limits.$i") {
+            return true
+        }
+    }
+    false
+}
+
+/// A snapshot cannot list its keys, so every word of the file is tried as one.
+priv fn words_of(text: str) -> Vec<str> {
+    let bytes: [u8] = text
+    let out: Vec<str> = []
+    let tried: std.Map<str, bool> = std.Map.new()
+    let start: u64 = 0
+    for i in 0..bytes.len() + 1 {
+        let b: u8 = if i < bytes.len() { bytes[i] } else { 0 }
+        if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45 || b == 95 {
+            continue
+        }
+        let word = text[start..i].clone()
+        start = i + 1
+        if word.is_empty() || tried.contains(word) {
+            continue
+        }
+        tried.insert(word.clone(), true)
+        out.push(word)
+    }
+    out
+}
+
+priv fn unknown_keys(words: Vec<str>, snap: config.Snapshot, block: str) -> Vec<str> {
+    let places: Vec<str> = []
+    for i in 0..LIMIT_SLOTS {
+        let at = "$block.limits.$i"
+        places.push(at.clone())
+        if !has_limit(snap, at) { break }
+    }
+    let out: Vec<str> = []
+    for word in words {
+        let key = "$block.$word"
+        if !BLOCK_KEYS.any({ k => k == word }) && (snap.contains(key) || snap.contains("$key.0") || has_limit(snap, key) || has_limit(snap, "$key.0")) {
+            out.push(key)
+        }
+        if LIMIT_KEYS.any({ k => k == word }) { continue }
+        for at in places {
+            if snap.contains("$at.$word") { out.push("$at.$word") }
+        }
+    }
+    out
+}
+
+priv fn listed_accounts(words: Vec<str>, snap: config.Snapshot) -> Vec<core.Account> fails { SetupError } {
+    let out: Vec<core.Account> = []
+    for word in words {
+        let block = "accounts.$word"
+        let is_scalar = snap.contains(block)
+        if !is_scalar && !is_block_set(snap, block) {
+            continue
+        }
+        let .Some(id) = core.Account.parse_id(word) else {
+            fail bad_file("[accounts] must be followed by names of 1 to 40 of a-z, 0-9 and -")
+        }
+        if is_scalar {
+            fail bad_file("$block must be a table")
+        }
+        let .Some(provider) = core.ProviderId.parse(raw(snap, "$block.provider") ?? "") else {
+            let names: Vec<str> = []
+            for p in core.ProviderId.all() {
+                names.push(p.name())
+            }
+            fail bad_file("$block.provider must be one of ${std.text.join(names, ", ")}")
+        }
+        // The main account may use the key with the bare name too, so one key would spend two caps.
+        if core.ProviderId.parse(id) is .Some(_) {
+            fail bad_file("$block has the bare name of a provider; call it ${provider.name()}-main or ${provider.name()}-2")
+        }
+        // Otherwise it would be given that provider's key.
+        if core.ProviderId.all().any({ p => p != provider && id == core.Account.main(p).id }) {
+            fail bad_file("$block has the name of another provider")
+        }
+        let unknown = unknown_keys(words, snap, block)
+        if !unknown.is_empty() {
+            fail bad_file("unknown key ${std.text.join(unknown, ", ")}")
+        }
+        out.push(core.Account { id: id, provider: provider })
+    }
+    out
+}
+
+priv fn accounts_of(text: str, snap: config.Snapshot, secrets: Secrets, mut warnings: Vec<str>) -> Vec<AccountSettings> fails { SetupError } {
+    refuse_scalar(snap, "accounts", "table")?
+    let words = words_of(text)
+    let listed = listed_accounts(words, snap)?
+    let out: Vec<AccountSettings> = []
+    for p in core.ProviderId.all() {
+        let old = "providers.${p.name()}"
+        for key in unknown_keys(words, snap, old) {
+            warnings.push("unknown key $key is ignored")
+        }
+        let found = false
+        for a in listed {
+            if a.provider != p {
+                continue
+            }
+            let block = "accounts.${a.id}"
+            if is_block_set(snap, old) {
+                fail bad_file("$old and $block are both set; keep only [accounts.*] for ${p.name()}")
+            }
+            found = true
+            out.push(account_of(snap, secrets, a.clone(), block))
+        }
+        if !found {
+            out.push(account_of(snap, secrets, core.Account.main(p), old))
+        }
+    }
+    out
+}
+
+priv fn queue_of(snap: config.Snapshot, workers: u64, call_timeout_ms: u64, mut warnings: Vec<str>) -> QueueSettings {
+    let default_running: u64 = if snap.contains("daemon.workers") { std.num.min(std.num.max(workers, 4), 40) } else { 20 }
+    let running = soft(snap, "queue.running", default_running, { t => in_range(t, 4, 40) }, mut warnings)
+    QueueSettings {
+        running: running.to_u32(),
+        room: soft(snap, "queue.room", 100, { t => in_range(t, running, 200) }, mut warnings).to_u32(),
+        wait_ms: soft(snap, "queue.wait_ms", std.num.min(15_000, call_timeout_ms), { t => in_range(t, 0, call_timeout_ms) }, mut warnings),
+        late_after_ms: soft(snap, "queue.late_after_ms", 5_000, { t => in_range(t, 0, 600_000) }, mut warnings),
+        late_wait_ms: soft(snap, "queue.late_wait_ms", 60_000, { t => in_range(t, 0, 600_000) }, mut warnings),
+    }
 }
 
 pub fn parse_settings(text: str, secrets: Secrets) -> Settings fails { SetupError } {
@@ -315,30 +451,33 @@ pub fn parse_settings(text: str, secrets: Secrets) -> Settings fails { SetupErro
     let warnings: Vec<str> = []
     let call_timeout_ms = daemon_number(snap, "daemon.call_timeout_ms", 45_000, 1_000, 600_000)?
     let default_attempt_ms = std.num.min(15_000, call_timeout_ms)
-    let providers: Vec<ProviderSettings> = []
-    for p in core.ProviderId.all() {
-        providers.push(provider_of(snap, secrets, p))
-    }
+    let workers = daemon_number(snap, "daemon.workers", 16, 1, 64)?
+    let accounts = accounts_of(text, snap, secrets, mut warnings)?
+    let most_attempts = accounts.len()
     if !(raw(snap, "providers.brightdata.unlocker_zone") ?? "").is_empty() {
         warnings.push("unlocker_zone is not supported yet")
     }
+    refuse_scalar(snap, "queue", "table")?
+    let queue = queue_of(snap, workers, call_timeout_ms, mut warnings)
+    let levels = levels_of(snap, accounts, mut warnings)?
+    if ["search", "fetch", "fetch_browser", "crawl"].any({ k => snap.contains("routing.$k") || snap.contains("routing.$k.0") }) {
+        warnings.push("routing lists are no longer used; see [levels]")
+    }
     Settings {
         port: daemon_number(snap, "daemon.port", 43_127, 1_024, 65_535)?.to_u16(),
-        workers: daemon_number(snap, "daemon.workers", 16, 1, 64)?.to_u32(),
+        workers: workers.to_u32(),
         call_timeout_ms: call_timeout_ms,
         attempt_timeout_ms: daemon_number(snap, "daemon.attempt_timeout_ms", default_attempt_ms, 1_000, call_timeout_ms)?,
-        search: route(snap, "routing.search", [.Exa, .Octen, .Brave, .You, .Tavily, .Firecrawl, .SerpApi, .BrightData, .Jina], mut warnings),
-        fetch: route(snap, "routing.fetch", [.Tavily, .Exa, .You, .Firecrawl, .Jina], mut warnings),
-        fetch_browser: route(snap, "routing.fetch_browser", [.Firecrawl], mut warnings),
-        crawl: route(snap, "routing.crawl", [.Firecrawl, .Tavily], mut warnings),
-        max_attempts: soft(snap, "routing.max_attempts", 3, { t => in_range(t, 1, 9) }, mut warnings).to_u32(),
+        queue: queue,
+        max_attempts: soft(snap, "routing.max_attempts", most_attempts, { t => in_range(t, 1, most_attempts) }, mut warnings).to_u32(),
         allow_paid: soft(snap, "routing.allow_paid", false, { t => bool_of(t) }, mut warnings),
         cache_enabled: soft(snap, "cache.enabled", true, { t => bool_of(t) }, mut warnings),
         cache_max_bytes: soft(snap, "cache.max_bytes", 1_073_741_824, { t => in_range(t, 1_048_576, std.u64.MAX) }, mut warnings),
         time_sensitive_ttl_ms: soft(snap, "cache.time_sensitive_ttl", 600_000, { t => duration_ms(t) }, mut warnings),
         search_ttl_ms: soft(snap, "cache.search_ttl", 3_600_000, { t => duration_ms(t) }, mut warnings),
         page_ttl_ms: soft(snap, "cache.page_ttl", 21_600_000, { t => duration_ms(t) }, mut warnings),
-        providers: providers,
+        accounts: accounts,
+        levels: levels,
         warnings: warnings,
     }
 }

@@ -1,0 +1,108 @@
+namespace picker
+
+const APR_1: i64 = 1_806_537_600_000
+const DAY: i64 = 86_400_000
+
+priv fn level(weights: Vec<u64>) -> Vec<Weighted> {
+    let out: Vec<Weighted> = []
+    for i in 0..weights.len() { out.push(Weighted { account: "a$i", weight: weights[i] }) }
+    out
+}
+
+priv fn picks(mut t: Turn, members: Vec<Weighted>, n: u64, away: str = "") -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..n {
+        if t.pick(members, |m| m.account != away) is .Some(i) { out.push(i) }
+    }
+    out
+}
+
+priv fn count(order: Vec<u64>, member: u64) -> u64 {
+    let n: u64 = 0
+    for i in order { if i == member { n += 1 } }
+    n
+}
+
+priv fn limit(account: str, reset: core.Reset, unit: core.Unit = .Request) -> core.Limit {
+    core.Limit { account: account.clone(), provider: .Exa, unit, cap: 1_000, reset, nano_usd_per_unit: 0 }
+}
+
+priv fn record(account: str, left: u64, unit: core.Unit = .Request) -> core.QuotaRecord {
+    core.QuotaRecord {
+        account: account.clone(), unit, left, limit: 1_000, usd_left_micro: 0,
+        renews_at_ms: .None, ends_at_ms: .None, source: .Counted, read_at_ms: .None,
+    }
+}
+
+test "shares 55, 25, 10, 5, 5 repeat one mixed order of 20" {
+    let t = Turn {}
+    let order: Vec<u64> = [0, 1, 0, 2, 0, 1, 0, 0, 3, 0, 1, 0, 4, 0, 1, 0, 2, 0, 1, 0]
+    for _ in 0..3 { assert picks(mut t, level([55, 25, 10, 5, 5]), 20) == order }
+}
+
+test "halfway through the month Parallel's 65 moves towards Exa" {
+    let now = APR_1 + 15 * DAY
+    let limits: Vec<core.Limit> = [limit("parallel", .MonthStart), limit("exa", .MonthStart)]
+    let records: Vec<core.QuotaRecord> = [record("parallel", 250), record("exa", 600)]
+    let members: Vec<Weighted> = [
+        Weighted.paced(core.Member { account: "parallel", share: 65 }, limits, records, now),
+        Weighted.paced(core.Member { account: "exa", share: 35 }, limits, records, now),
+    ]
+    let t = Turn {}
+    let order = picks(mut t, members, 675)
+    assert (count(order, 0), count(order, 1)) == (325, 350)
+}
+
+test "a member that was away gets no burst" {
+    let members = level([55, 25, 10, 5, 5])
+    let normal: Vec<u64> = [11, 5, 2, 1, 1]
+    for m in 0..5 {
+        let t = Turn {}
+        assert count(picks(mut t, members, 100, "a$m"), m) == 0
+        let got = count(picks(mut t, members, 20), m)
+        assert got >= normal[m] && got <= normal[m] + 1
+    }
+}
+
+priv fn once_weight(left: u64, ends_at_ms: i64) -> u64 {
+    let m = core.Member { account: "you", share: 55 }
+    Weighted.paced(m, [limit("you", .Once { at_ms: ends_at_ms })], [record("you", left)], APR_1).weight
+}
+
+test "one-time credit keeps its full share until it is used up or expires" {
+    assert once_weight(50, 0) == 550_000
+    assert once_weight(50, APR_1) == 0
+    let t = Turn {}
+    assert count(picks(mut t, level([once_weight(0, 0), 1]), 20), 0) == 0
+}
+
+priv fn two_unit_weight(requests: u64, credits: u64, now_ms: i64) -> u64 {
+    let m = core.Member { account: "exa", share: 10 }
+    let limits: Vec<core.Limit> = [limit("exa", .MonthStart), limit("exa", .MonthStart, .MilliCredit)]
+    Weighted.paced(m, limits, [record("exa", requests), record("exa", credits, .MilliCredit)], now_ms).weight
+}
+
+test "the lowest pace of an account counts, and the last hour of a month is safe" {
+    assert two_unit_weight(1_000, 250, APR_1 + 15 * DAY) == 50_000
+    assert two_unit_weight(1_000, 0, APR_1 + 15 * DAY) == 0
+    assert two_unit_weight(20, 20, APR_1 + 30 * DAY - 3_600_000) == 100_000
+}
+
+test "a monthly account with almost nothing left still weighs 1" {
+    let m = core.Member { account: "exa", share: 10 }
+    let r = core.QuotaRecord { limit: 1_000_000, ..record("exa", 1) }
+    assert Weighted.paced(m, [limit("exa", .MonthStart)], [r], APR_1).weight == 1
+}
+
+test "an old score does not cause a run after new weights" {
+    let t = Turn {}
+    assert picks(mut t, level([1_000_000, 1_000_000]), 1) == [0]
+    let members = level([100, 100])
+    t.reweigh(members)
+    assert picks(mut t, members, 6) == [1, 1, 0, 1, 0, 1]
+}
+
+test "nobody available is no pick" {
+    let t = Turn {}
+    assert t.pick(level([55, 25]), |_| false) == .None
+}

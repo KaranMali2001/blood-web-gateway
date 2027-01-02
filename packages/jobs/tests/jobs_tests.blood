@@ -1,0 +1,569 @@
+namespace jobs
+
+priv const T0: i64 = 1_798_761_600_000
+
+/// Scripted router answers. Lists are used front to back, and `calls` holds every call in order.
+priv struct Script {
+    hits: std.Map<str, Vec<core.SearchHit>> = std.Map.new(),
+    pages: std.Map<str, str> = std.Map.new(),
+    moved: std.Map<str, str> = std.Map.new(),
+    starts: Vec<core.CrawlStart> = [],
+    polls: Vec<core.CrawlBatch> = [],
+    maps: Vec<Vec<str>> = [],
+    cost: u64 = 0,
+    /// During the call with this text: cancel the job, stop the daemon, or kill it and start a new one.
+    cancel_at: str = "-",
+    stop_at: str = "-",
+    /// What a crawl start gets that was stopped while it waited for its place.
+    stopped_with: Option<core.GatewayError> = .None,
+    kill_at: str = "-",
+    then_kill_at: str = "-",
+    /// How many times the `kill_at` call is killed.
+    kills: u64 = 1,
+    job: str = "",
+    calls: Vec<str> = [],
+    /// Who each paid call was for: caller, trace and line, and `late` when it may wait longer for its place.
+    askers: Vec<str> = [],
+}
+
+priv shareable service Scene {
+    fn calls() -> Vec<str>
+    fn askers() -> Vec<str>
+    fn running() -> std.sync.Shared<std.sync.Mutex<Running>>
+    fn stop() -> std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Like the real router: every call has a ledger row, which a kill leaves at its estimate.
+priv fn reserve(provider: core.ProviderId, cost: u64, job_id: Option<str>) -> u64 needs { core.Store, std.sys.Clock } {
+    let estimate: Vec<core.Usage> = [core.Usage { unit: .MicroUsd, amount: cost, exact: false }]
+    let row: Option<u64> = try core.Store.reserve(core.Reservation { account: core.Account.main(provider).id, provider, operation: .Search, estimate, job_id: job_id.clone() }, now_ms())
+    row ?? 0
+}
+
+priv fn no_answer(row: u64) -> core.GatewayError needs { core.Store, std.sys.Clock } {
+    let _ = try core.Store.settle(row, .Released, [], core.AttemptNote {}, now_ms())
+    .AllFailed { attempts: [], skipped: [] }
+}
+
+priv fn answer<T>(move value: T, provider: core.ProviderId, cost: u64, row: u64) -> core.Answer<T> needs { core.Store, std.sys.Clock } {
+    let _ = try core.Store.settle(row, .Settled, [core.Usage { unit: .MicroUsd, amount: cost, exact: true }], core.AttemptNote {}, now_ms())
+    core.Answer {
+        value: move value, provider, account: core.Account.main(provider).id, fetched_at_ms: now_ms(),
+        attempts: [core.Attempt { account: core.Account.main(provider).id, provider, cost_micro_usd: cost, cost_exact: true }],
+    }
+}
+
+priv fn note(
+    script: std.sync.Shared<std.sync.Mutex<Script>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    call: str,
+    job_id: Option<str>,
+) -> Script needs { core.Store, std.sys.Clock } {
+    let now = std.sync.Shared.with_mutex(script) { mut s =>
+        s.calls.push(call.clone())
+        if job_id is .Some(id) { s.job = id.clone() }
+        s.clone()
+    }
+    let times = now.calls.filter({ c => c == call }).len()
+    if now.cancel_at == call {
+        let _ = try core.Store.job_cancel(now.job, now_ms())
+    }
+    if now.stop_at == call && times == 1 {
+        std.sync.Shared.with(stop, { s => s.store(true, std.sync.Ordering.SeqCst) })
+    }
+    if (now.kill_at == call && times <= now.kills) || now.then_kill_at == call {
+        let _ = try core.Store.repair_on_start(now_ms())
+    }
+    now
+}
+
+priv fn note_paid(
+    script: std.sync.Shared<std.sync.Mutex<Script>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    call: str,
+    choice: core.Choice,
+) -> Script needs { core.Store, std.sys.Clock } {
+    std.sync.Shared.with_mutex(script) { mut s => s.askers.push("${choice.caller}/${choice.trace_id}/${std.json.encode(choice.line)}${if choice.late { "/late" } else { "" }}") }
+    note(script, stop, call, choice.job_id)
+}
+
+priv fn shared_script(s: Script) -> std.sync.Shared<std.sync.Mutex<Script>> {
+    std.sync.Shared.new_mutex<Script>(s.clone())
+}
+
+priv fn nothing_running() -> std.sync.Shared<std.sync.Mutex<Running>> {
+    std.sync.Shared.new_mutex<Running>(Running {})
+}
+
+priv fn not_stopped() -> std.sync.Shared<std.sync.Atomic<bool>> {
+    std.sync.Shared.new_atomic<bool>(false)
+}
+
+priv layer Stage(first: Script): core.Router, Scene needs { core.Store, std.sys.Clock } {
+    let script: std.sync.Shared<std.sync.Mutex<Script>> = shared_script(first)
+    let held: std.sync.Shared<std.sync.Mutex<Running>> = nothing_running()
+    let flag: std.sync.Shared<std.sync.Atomic<bool>> = not_stopped()
+
+    fn calls() -> Vec<str> { std.sync.Shared.with_mutex(script) { mut s => s.calls.clone() } }
+    fn askers() -> Vec<str> { std.sync.Shared.with_mutex(script) { mut s => s.askers.clone() } }
+    fn running() -> std.sync.Shared<std.sync.Mutex<Running>> { held.share() }
+    fn stop() -> std.sync.Shared<std.sync.Atomic<bool>> { flag.share() }
+
+    fn search(req: core.SearchRequest, choice: core.Choice) -> core.Answer<Vec<core.SearchHit>> fails { core.GatewayError } {
+        let row = reserve(.Exa, first.cost, choice.job_id)
+        let s = note_paid(script, flag, "search ${req.query}", choice)
+        if s.stop_at == "search ${req.query}" && is_set(flag) {
+            fail no_answer(row)
+        }
+        let .Some(hits) = s.hits.lookup(req.query) else { fail no_answer(row) }
+        answer(move hits, .Exa, s.cost, row)
+    }
+    fn fetch(req: core.FetchRequest, choice: core.Choice) -> core.Answer<core.FetchedPage> fails { core.GatewayError } {
+        let row = reserve(.Tavily, first.cost, choice.job_id)
+        let s = note_paid(script, flag, "fetch ${req.url}", choice)
+        let .Some(text) = s.pages.lookup(req.url) else { fail no_answer(row) }
+        answer(core.FetchedPage { url: req.url.clone(), final_url: s.moved.get_cloned(req.url), text }, .Tavily, s.cost, row)
+    }
+    fn map(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<Vec<str>> fails { core.GatewayError } {
+        let row = reserve(.Firecrawl, first.cost, choice.job_id)
+        let s = note_paid(script, flag, "map ${req.url}", choice)
+        let next: Option<Vec<str>> = std.sync.Shared.with_mutex(script) { mut s => try s.maps.remove(0) }
+        let .Some(urls) = move next else { fail no_answer(row) }
+        answer(move urls, .Firecrawl, s.cost, row)
+    }
+    fn crawl_start(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<core.CrawlStart> fails { core.GatewayError } {
+        let row = reserve(.Firecrawl, first.cost, choice.job_id)
+        let s = note_paid(script, flag, "start ${req.url}", choice)
+        if s.stop_at == "start ${req.url}" && is_set(flag) {
+            let none = no_answer(row)
+            fail s.stopped_with ?? none
+        }
+        let .Some(started) = s.starts.get_cloned(0) else { fail no_answer(row) }
+        if started is .Running { .. } {
+            return core.Answer {
+                value: move started, provider: .Firecrawl, account: "firecrawl-main", fetched_at_ms: now_ms(),
+                attempts: [core.Attempt { account: "firecrawl-main", provider: .Firecrawl, cost_micro_usd: s.cost }],
+            }
+        }
+        answer(move started, .Tavily, s.cost, row)
+    }
+    fn crawl_poll(_handle: core.CrawlHandle, cursor: Option<str>) -> core.CrawlBatch fails { core.GatewayError } {
+        let _ = note(script, flag, "poll ${cursor ?? "first"}", .None)
+        let next: Option<core.CrawlBatch> = std.sync.Shared.with_mutex(script) { mut s => try s.polls.remove(0) }
+        let .Some(batch) = move next else { fail no_answer(0) }
+        batch
+    }
+    fn crawl_cancel(_handle: core.CrawlHandle) fails { core.GatewayError } {
+        let _ = note(script, flag, "cancel crawl", .None)
+    }
+}
+
+/// The Mac sleeps past the lease before the call is sent, and another worker takes the job meanwhile.
+priv layer core.Router.Asleep: core.Router needs { core.Router, core.Store, core.UrlGuard, Scene, std.sys.Clock } {
+    fn crawl_start(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<core.CrawlStart> fails { core.GatewayError } {
+        std.sys.Clock.sleep(std.time.millis(61_000))
+        let running = Scene.running()
+        defer std.sync.Shared.release_mutex(move running)
+        let stop = Scene.stop()
+        defer std.sync.Shared.release_atomic(move stop)
+        assert (try run_next(Config {}, running, stop)) == .Ok(true)
+        core.Router.crawl_start(req, choice)?
+    }
+    ..
+}
+
+/// The daemon is told to stop while a provider works on its answer, so no fallback is asked.
+priv layer core.Router.StopsMeanwhile: core.Router needs { core.Router, Scene } {
+    fn map(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<Vec<str>> fails { core.GatewayError } {
+        set_stop()
+        core.Router.map(req, choice)?
+    }
+    fn crawl_start(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<core.CrawlStart> fails { core.GatewayError } {
+        set_stop()
+        core.Router.crawl_start(req, choice)?
+    }
+    ..
+}
+
+priv fn set_stop() needs { Scene } {
+    let stop = Scene.stop()
+    defer std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.with(stop, { s => s.store(true, std.sync.Ordering.SeqCst) })
+}
+
+priv layer core.UrlGuard.NoPrivate: core.UrlGuard {
+    fn input(url: str, _allow_sensitive: bool) -> Option<str> {
+        if url.contains("private") { .Some("the URL is private") } else { .None }
+    }
+    fn final_url(_url: str) -> Option<str> { .None }
+}
+
+/// One worker turn in a daemon that just started.
+priv fn work() needs { Scene, core.Router, core.Store, core.UrlGuard, std.sys.Clock } fails { core.StoreError } {
+    let running = Scene.running()
+    defer std.sync.Shared.release_mutex(move running)
+    let stop = Scene.stop()
+    defer std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.with(stop, { s => s.store(false, std.sync.Ordering.SeqCst) })
+    let limits: Vec<core.Limit> = []
+    for provider in [core.ProviderId.Exa, core.ProviderId.Tavily, core.ProviderId.Firecrawl] {
+        limits.push(core.Limit { account: core.Account.main(provider).id, provider, unit: .MicroUsd, cap: 1_000_000, reset: .Once { at_ms: 0 }, nano_usd_per_unit: 1_000 })
+    }
+    core.Store.set_limits(limits)?
+    core.Store.repair_on_start(now_ms())?
+    assert run_next(Config {}, running, stop)?
+}
+
+/// The same JSON without the layout of the literal.
+priv fn compact(json: str) -> str fails { std.json.Bad } {
+    std.json.encode(std.json.decode<std.json.Value>(json)?)
+}
+
+test "research returns merged sources with exact quotes and reads no private link" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { cost: 7_000 }
+    s.hits.insert("forêt", [
+        core.SearchHit { title: "Old", url: "https://a.com/old", snippet: "s", rank: 1, provider: .Exa },
+        core.SearchHit { title: "Forest", url: "https://b.com/f?utm_source=x", snippet: "s", rank: 2, provider: .Exa },
+        core.SearchHit { title: "Key", url: "https://private.com/k", snippet: "s", rank: 3, provider: .Exa },
+        core.SearchHit { title: "Forest", url: "https://c.com/moved", snippet: "s", rank: 4, provider: .Exa },
+    ])
+    s.hits.insert("forest", [
+        core.SearchHit { title: "Forest", url: "http://www.b.com/f/#top", snippet: "s", rank: 1, provider: .Brave, published_at: .Some("2026-05-01") },
+    ])
+    s.pages.insert("https://b.com/f?utm_source=x", "Été\n\nLa forêt éternelle est très grande et très vieille.\n\nThis paragraph is long enough but is about something else.")
+    s.pages.insert("https://c.com/moved", "La forêt éternelle est très grande et très vieille.")
+    s.moved.insert("https://c.com/moved", "https://www.b.com/f")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        std.sys.Clock.sleep(std.time.millis(T0))
+        let req = core.ResearchRequest { question: "Où est la forêt ?", queries: ["forêt", "forest"] }
+        let id = core.Jobs.research(req, .None, 0)?.id
+        work()?
+        let job = core.Jobs.get(id)?
+        assert job.status == .Completed
+        let want = """
+            {"kind": "research", "question": "Où est la forêt ?",
+             "queries": [
+                {"id": 1, "query": "forêt", "provider": "exa", "results": 4, "error": null},
+                {"id": 2, "query": "forest", "provider": "exa", "results": 1, "error": null}],
+             "sources": [{
+                "id": 1, "url": "https://b.com/f?utm_source=x", "title": "Forest", "published_at": null,
+                "fetched_at": "2027-01-01T00:00:00Z", "provider": "tavily",
+                "found_by": [{"query_id": 1, "provider": "exa", "rank": 2}, {"query_id": 2, "provider": "brave", "rank": 1}],
+                "quotes": [{"text": "La forêt éternelle est très grande et très vieille.", "start_char": 5}],
+                "total_chars": 116}],
+             "other_results": [],
+             "failed_pages": [{"url": "https://a.com/old", "error": "no provider answered"}],
+             "skipped_urls": 1, "limit_reached": null, "cost_usd": 0.028, "cost_exact": true}
+            """
+        assert (job.result_json ?? "") == compact(want)?
+    }
+}
+
+test "a killed research job goes on without paying again for finished steps" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { cost: 300, kill_at: "fetch https://b.com/" }
+    s.hits.insert("q", [core.fake_hit(.Exa, "https://${h}.com/", 1) for h in ["a", "b", "c"]])
+    for h in ["a", "b", "c"] {
+        s.pages.insert("https://${h}.com/", "A page with enough text in it to be worth quoting.")
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let req = core.ResearchRequest { question: "q", queries: ["q"], choice: core.Choice { max_cost_micro_usd: .Some(900) } }
+        let id = core.Jobs.research(req, .None, 0)?.id
+        work()?
+        assert core.Jobs.get(id)?.status == .Running
+        work()?
+        assert Scene.calls() == ["search q", "fetch https://a.com/", "fetch https://b.com/"]
+        let job = core.Jobs.get(id)?
+        assert job.status == .Partial
+        let pack = std.json.decode<EvidencePack>(job.result_json ?? "")?
+        assert pack.limit_reached == .Some("cost")
+        assert pack.sources.len() == 1
+        assert pack.cost_usd == 0.0009
+        assert !pack.cost_exact
+    }
+}
+
+test "a cancelled research job starts no new call and keeps what it read" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { cancel_at: "fetch https://a.com/" }
+    s.hits.insert("q", [core.fake_hit(.Exa, "https://a.com/", 1), core.fake_hit(.Exa, "https://b.com/", 2)])
+    s.pages.insert("https://a.com/", "A page with enough text in it to be worth quoting.")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.research(core.ResearchRequest { question: "q", queries: ["q"] }, .None, 0)?.id
+        work()?
+        assert Scene.calls() == ["search q", "fetch https://a.com/"]
+        let job = core.Jobs.get(id)?
+        assert job.status == .Cancelled
+        let pack = std.json.decode<EvidencePack>(job.result_json ?? "")?
+        assert pack.limit_reached == .Some("cancelled")
+        assert pack.sources.len() == 1
+    }
+}
+
+priv fn firecrawl_start() -> core.CrawlStart {
+    .Running { handle: core.CrawlHandle { account: "firecrawl-main", provider: .Firecrawl, provider_job_id: "c1" } }
+}
+
+priv fn batch(paths: Vec<str>, cursor: Option<str>, done: bool) -> core.CrawlBatch {
+    core.CrawlBatch {
+        pages: [core.FetchedPage { url: "https://a.com/$p", text: "text of $p" } for p in paths],
+        cursor: cursor.clone(), done,
+    }
+}
+
+priv fn crawl_result(job: core.Job) -> CrawlResult fails { std.json.Bad } {
+    std.json.decode<CrawlResult>(job.result_json ?? "")?
+}
+
+test "cancelling a crawl stops it at the provider and keeps its pages" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { starts: [firecrawl_start()], polls: [batch(["1"], .Some("next"), false)], cancel_at: "poll first" }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5 }, core.Choice {}, .None, 0)?.id
+        work()?
+        assert Scene.calls() == ["start https://a.com", "poll first", "cancel crawl"]
+        let job = core.Jobs.get(id)?
+        assert job.status == .Cancelled
+        assert crawl_result(job)?.pages.len() == 1
+    }
+}
+
+test "a one-reply crawl cut off by a restart fails and is not paid for twice" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { starts: [.Finished { batch: batch(["1"], .None, true) }], cost: 16_000, kill_at: "start https://a.com" }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5 }, core.Choice {}, .None, 0)?.id
+        work()?
+        work()?
+        assert Scene.calls() == ["start https://a.com"]
+        let job = core.Jobs.get(id)?
+        assert job.status == .Failed
+        assert job.result_json == .Some("{\"kind\":\"crawl\",\"cost_usd\":0.016,\"cost_exact\":false}")
+    }
+}
+
+test "a crawl that a stopping daemon never sent is started at the next start" {
+    let without_a_place: Vec<Option<core.GatewayError>> = [.None, .Some(.Busy { retry_after_s: 5 }), .Some(.Internal { message: "stopped" })]
+    for stopped_with in without_a_place {
+        let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+        defer std.sync.Shared.release_mutex(move store)
+        let s = Script { starts: [.Finished { batch: batch(["1"], .None, true) }], cost: 16_000, stop_at: "start https://a.com", stopped_with: stopped_with.clone() }
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+            let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5 }, core.Choice {}, .None, 0)?.id
+            work()?
+            assert core.Jobs.get(id)?.status == .Running
+            work()?
+            let job = core.Jobs.get(id)?
+            assert job.status == .Completed
+            assert crawl_result(job)?.cost_usd == 0.016
+        }
+    }
+}
+
+test "a crawl taken over by another worker before its call is sent is started only once" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { starts: [.Finished { batch: batch(["1"], .None, true) }], cost: 16_000 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Router.Asleep, core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5 }, core.Choice {}, .None, 0)?.id
+        work()?
+        assert Scene.calls() == ["start https://a.com"]
+        assert core.Jobs.get(id)?.status == .Failed
+    }
+}
+
+test "a paid map without links during a stop fails" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { maps: [[], ["https://a.com/1"]], cost: 1_000 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Router.StopsMeanwhile, core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5, map_only: true }, core.Choice {}, .None, 0)?.id
+        work()?
+        let job = core.Jobs.get(id)?
+        assert job.status == .Failed
+        assert job.result_json == .Some("{\"kind\":\"map\",\"cost_usd\":0.001,\"cost_exact\":true}")
+    }
+}
+
+test "a map cut off by a restart fails and is not paid for twice" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { maps: [["https://a.com/1"], ["https://a.com/1"]], cost: 1_000, kill_at: "map https://a.com" }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5, map_only: true }, core.Choice {}, .None, 0)?.id
+        work()?
+        work()?
+        assert Scene.calls() == ["map https://a.com"]
+        let job = core.Jobs.get(id)?
+        assert job.status == .Failed && (job.error ?? "").contains("not repeated")
+        assert job.result_json == .Some("{\"kind\":\"map\",\"cost_usd\":0.001,\"cost_exact\":false}")
+    }
+}
+
+test "research goes on without the step that a restart cut off and does not repeat it" {
+    for (kill_at, failed_queries, failed_pages, sources) in [("search one", 1u64, 0u64, 2u64), ("fetch https://a.com/", 0u64, 1u64, 1u64)] {
+        let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+        defer std.sync.Shared.release_mutex(move store)
+        let s = Script { kill_at: kill_at.clone() }
+        for q in ["one", "two"] {
+            s.hits.insert(q.clone(), [core.fake_hit(.Exa, "https://a.com/", 1), core.fake_hit(.Exa, "https://b.com/", 2)])
+        }
+        for h in ["a", "b"] {
+            s.pages.insert("https://${h}.com/", "A page with enough text in it to be worth quoting.")
+        }
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+            let id = core.Jobs.research(core.ResearchRequest { question: "q", queries: ["one", "two"] }, .None, 0)?.id
+            work()?
+            work()?
+            assert Scene.calls() == ["search one", "search two", "fetch https://a.com/", "fetch https://b.com/"]
+            let job = core.Jobs.get(id)?
+            assert job.status == .Completed
+            let pack = std.json.decode<EvidencePack>(job.result_json ?? "")?
+            assert pack.queries.count({ q => (q.error ?? "").contains("not repeated") }) == failed_queries
+            assert pack.failed_pages.count({ x => x.error.contains("not repeated") }) == failed_pages
+            assert pack.sources.len() == sources
+        }
+    }
+}
+
+test "a paid crawl without pages during a stop fails" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { starts: [.Finished { batch: batch([], .None, true) }], cost: 16_000 }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Router.StopsMeanwhile, core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5 }, core.Choice {}, .None, 0)?.id
+        work()?
+        let job = core.Jobs.get(id)?
+        assert job.status == .Failed
+        assert job.result_json == .Some("{\"kind\":\"crawl\",\"cost_usd\":0.016,\"cost_exact\":true}")
+    }
+}
+
+test "a stopped daemon goes on with the same provider crawl and keeps to the page limit" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script {
+        starts: [firecrawl_start()],
+        polls: [batch(["1"], .Some("p2"), false), batch(["1", "2", "3", "4"], .Some("p3"), false)],
+        cost: 40_000, stop_at: "poll first",
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let choice = core.Choice { max_cost_micro_usd: .Some(40_000) }
+        let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 3 }, choice, .None, 0)?.id
+        work()?
+        assert Scene.calls() == ["start https://a.com", "poll first"]
+        assert core.Jobs.get(id)?.status == .Running
+        work()?
+        assert Scene.calls() == ["start https://a.com", "poll first", "poll p2", "cancel crawl"]
+        let job = core.Jobs.get(id)?
+        assert job.status == .Partial
+        let result = crawl_result(job)?
+        assert [p.url.clone() for p in result.pages] == ["https://a.com/1", "https://a.com/2", "https://a.com/3"]
+        assert result.limit_reached == .Some("pages")
+        assert result.cost_usd == 0.04
+    }
+}
+
+test "a search cut off by a stopping daemon is done again, not saved as failed" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { stop_at: "search q" }
+    s.hits.insert("q", [core.fake_hit(.Exa, "https://a.com/", 1)])
+    s.pages.insert("https://a.com/", "A page with enough text in it to be worth quoting.")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.research(core.ResearchRequest { question: "q", queries: ["q"] }, .None, 0)?.id
+        work()?
+        assert core.Jobs.get(id)?.status == .Running
+        work()?
+        assert core.Jobs.get(id)?.status == .Completed
+    }
+}
+
+test "a crawl stopped twice is cancelled at the provider and keeps its saved pages" {
+    for (kill_at, status) in [("poll p2", core.JobStatus.Partial), ("poll first", core.JobStatus.Failed)] {
+        let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+        defer std.sync.Shared.release_mutex(move store)
+        let polls = [batch([p.clone()], .Some("p2"), false) for p in ["1", "2", "3"]]
+        let s = Script { starts: [firecrawl_start()], polls, kill_at: kill_at.clone(), kills: 2 }
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+            let id = core.Jobs.crawl(core.CrawlRequest { url: "https://a.com", max_pages: 5 }, core.Choice {}, .None, 0)?.id
+            work()?
+            work()?
+            assert core.Jobs.get(id)?.status == .Running
+            let expected = Scene.calls()
+            expected.push("cancel crawl")
+            work()?
+            assert Scene.calls() == expected
+            let job = core.Jobs.get(id)?
+            assert job.status == status
+            assert job.error == .Some("stopped twice before finishing")
+            if status == .Partial {
+                assert [p.url.clone() for p in crawl_result(job)?.pages] == ["https://a.com/1"]
+            }
+        }
+    }
+}
+
+test "research stopped twice returns what it read and calls no provider" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { kill_at: "fetch https://b.com/", then_kill_at: "fetch https://c.com/" }
+    s.hits.insert("q", [core.fake_hit(.Exa, "https://${h}.com/", 1) for h in ["a", "b", "c", "d"]])
+    for h in ["a", "b", "c", "d"] {
+        s.pages.insert("https://${h}.com/", "A page with enough text in it to be worth quoting.")
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let id = core.Jobs.research(core.ResearchRequest { question: "q", queries: ["q"] }, .None, 0)?.id
+        work()?
+        work()?
+        let before = Scene.calls()
+        work()?
+        assert Scene.calls() == before
+        let job = core.Jobs.get(id)?
+        assert job.status == .Partial
+        let pack = std.json.decode<EvidencePack>(job.result_json ?? "")?
+        assert [source.url.clone() for source in pack.sources] == ["https://a.com/"]
+    }
+}
+
+test "every step of a research job is asked on the slow line for the caller that created it" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script {}
+    s.hits.insert("q", [core.fake_hit(.Exa, "https://a.com/", 1)])
+    s.pages.insert("https://a.com/", "A page with enough text in it to be worth quoting.")
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let choice = core.Choice { caller: "c1", trace_id: "t1" }
+        let _ = core.Jobs.research(core.ResearchRequest { question: "q", queries: ["q"], choice }, .None, 0)?
+        work()?
+        assert Scene.calls() == ["search q", "fetch https://a.com/"]
+        assert Scene.askers() == ["c1/t1/\"Slow\"/late", "c1/t1/\"Slow\"/late"]
+    }
+}
+
+test "jobs saved by version 1 still run and keep their cost limit" {
+    let store = std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new())
+    defer std.sync.Shared.release_mutex(move store)
+    let s = Script { cost: 300, starts: [.Finished { batch: batch(["1"], .None, true) }] }
+    s.hits.insert("q", [core.fake_hit(.Exa, "https://a.com/", 1)])
+    let choice = "{\"mode\":\"Auto\",\"provider\":null,\"policy\":\"OnError\",\"fallback\":[],\"max_cost_micro_usd\":300,\"job_id\":null}"
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
+        let research = "{\"question\":\"q\",\"queries\":[\"q\"],\"max_searches\":3,\"max_pages\":5,\"choice\":$choice}"
+        let _ = core.Store.job_create("j1", "research", research, .None, now_ms())?
+        work()?
+        let pack = std.json.decode<EvidencePack>(core.Jobs.get("j1")?.result_json ?? "")?
+        assert pack.limit_reached == .Some("cost")
+        let crawl = "{\"req\":{\"url\":\"https://a.com\",\"max_pages\":5,\"max_depth\":2,\"map_only\":false,\"timeout_ms\":15000},\"choice\":$choice}"
+        let _ = core.Store.job_create("j2", "crawl", crawl, .None, now_ms())?
+        work()?
+        assert core.Jobs.get("j2")?.status == .Completed
+        assert Scene.calls() == ["search q", "start https://a.com"]
+        assert Scene.askers() == ["//\"Slow\"/late", "//\"Slow\"/late"]
+    }
+}

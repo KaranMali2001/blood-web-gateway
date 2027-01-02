@@ -1,0 +1,210 @@
+namespace telemetry
+
+pub struct SaverConfig {
+    /// `telemetry.sqlite` in the data folder.
+    pub path: str,
+    pub every_ms: u64 = 2_000,
+    /// How long a write waits for another program. A stop waits for this too.
+    pub busy_ms: u64 = 1_000,
+    pub retry_ms: u64 = 300_000,
+    pub keep_ms: i64 = 7_776_000_000,
+}
+
+priv const DAY_MS: i64 = 86_400_000
+priv const PRUNE_ROWS: i64 = 5_000
+
+priv const SCHEMA: str = r#"CREATE TABLE IF NOT EXISTS spans(trace_id BLOB NOT NULL, span_id BLOB NOT NULL, parent_id BLOB, name TEXT NOT NULL, kind INTEGER NOT NULL,
+  start_ms INTEGER NOT NULL, duration_us INTEGER NOT NULL, status INTEGER NOT NULL, attributes TEXT NOT NULL,
+  PRIMARY KEY(trace_id, span_id)) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS spans_by_time ON spans(start_ms);
+CREATE TABLE IF NOT EXISTS minutes(minute_ms INTEGER NOT NULL, name TEXT NOT NULL, labels TEXT NOT NULL, count INTEGER NOT NULL, sum INTEGER NOT NULL, max INTEGER NOT NULL,
+  PRIMARY KEY(minute_ms, name, labels)) STRICT, WITHOUT ROWID;"#
+
+@derive(Copy)
+priv enum Ended { Stopped, FileGone }
+
+@derive(Copy)
+priv struct Tally {
+    count: i64 = 0,
+    sum: i64 = 0,
+    max: i64 = 0,
+}
+
+@derive(std.Eq, std.Hash)
+priv struct MinuteKey {
+    minute_ms: i64,
+    name: str,
+    label: str,
+}
+
+/// What the saver remembers while it opens the file again.
+priv struct Pending {
+    minutes: std.Map<MinuteKey, Tally> = std.Map.new(),
+    written_minute: i64 = 0,
+    dropped: u64 = 0,
+    prune_at: i64 = 0,
+    warned: bool = false,
+}
+
+/// Saves what `r` receives until `Recorder.stop`, then once more. Run it in a task of its own: it opens its own connection.
+pub fn saver(r: Recorder, cfg: SaverConfig) needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    defer {
+        let left = r.spans.shutdown()
+        if !left.is_empty() { r.spans.record_export_error(left.len()) }
+    }
+    let p = Pending {}
+    loop {
+        match try save_until_stop(r, cfg, mut p) {
+            .Ok(.Stopped) => return,
+            .Ok(.FileGone) => {},
+            .Err(e) => {
+                warn(mut p, e)
+                if stopping_within(r, cfg.retry_ms) { return }
+            },
+        }
+    }
+}
+
+priv fn save_until_stop(r: Recorder, cfg: SaverConfig, mut p: Pending) -> Ended needs { std.Log, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { sql.Error } {
+    // Open makes a missing file readable for everyone; -wal and -shm copy its mode.
+    match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(cfg.path), .CreateNew, 0o600u32) {
+        .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+        .Err(_) => {},
+    }
+    provide { sql.sqlite.Open(cfg.path, busy_ms: cfg.busy_ms) } {
+        sql.exec_script(SCHEMA)?
+        loop {
+            let last = stopping_within(r, cfg.every_ms)
+            // A deleted file stays writable: without this check every later record would be lost silently.
+            if !((try std.sys.Fs.exists(cfg.path)).ok() ?? false) { return .FileGone }
+            match try save_round(r, cfg, mut p, last) {
+                .Ok(_) => { p.warned = false },
+                .Err(.Busy) => warn(mut p, .Busy),
+                .Err(e) => fail e,
+            }
+            if last { return .Stopped }
+        }
+    }
+}
+
+priv fn warn(mut p: Pending, e: sql.Error) needs { std.Log } {
+    if p.warned { return }
+    p.warned = true
+    std.Log.warn("telemetry_not_saved", [.Str("error", error_kind(e))])
+}
+
+priv fn error_kind(e: sql.Error) -> str {
+    match e {
+        .Busy => "busy",
+        .Connection => "connection",
+        .Timeout => "timeout",
+        .Syntax { .. } => "syntax",
+        _ => "database",
+    }
+}
+
+priv fn save_round(r: Recorder, cfg: SaverConfig, mut p: Pending, last: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    loop {
+        let batch = r.spans.take_batch(0)
+        if batch.is_empty() { break }
+        match try save_spans(batch) {
+            .Ok(_) => r.spans.record_export_ok(batch.len(), 0),
+            .Err(e) => {
+                r.spans.record_export_error(batch.len())
+                fail e
+            },
+        }
+        for s in batch { add_call(mut p, s) }
+    }
+    while r.gauges.try_recv() is .Ok(g) { add(mut p, g.at_ms, g.name, g.label, whole(g.value)) }
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let minute = now - now % 60_000
+    if minute != p.written_minute || last {
+        write_minutes(r, mut p, now)?
+        p.written_minute = minute
+    }
+    if now >= p.prune_at && !last {
+        // One step a round, so that a long clean-up never holds up saving or a stop.
+        if prune(now - cfg.keep_ms)? { p.prune_at = now + DAY_MS }
+    }
+}
+
+priv fn save_spans(batch: [otel.SpanData]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            for s in batch {
+                let trace = s.context.span.trace_id.to_bytes().to_vec()
+                let span = s.context.span.span_id.to_bytes().to_vec()
+                let parent: Option<Vec<u8>> = if s.parent_span_id is .Some(id) { .Some(id.to_bytes().to_vec()) } else { .None }
+                let (name, kind, attributes) = (s.name.clone(), s.kind.to_i32().to_i64(), attributes_json(s.attributes))
+                let (start_ms, duration_us) = (whole(s.start_time_unix_nano / 1_000_000), whole(s.duration_ns() / 1_000))
+                let status: i64 = match s.status { .Unset => 0, .Ok => 1, .Error(_) => 2 }
+                // A record sent twice must not cost the whole batch.
+                let _ = sql"INSERT INTO spans(trace_id, span_id, parent_id, name, kind, start_ms, duration_us, status, attributes) VALUES($trace, $span, $parent, $name, $kind, $start_ms, $duration_us, $status, $attributes) ON CONFLICT DO NOTHING".exec()?
+            }
+        }
+    }?
+}
+
+priv fn add_call(mut p: Pending, s: otel.SpanData) {
+    if s.kind != .Server { return }
+    let at_ms = whole(s.end_time_unix_nano / 1_000_000)
+    for a in s.attributes {
+        match a.value {
+            .Int(n) if a.key == "gateway.wait_ms" => add(mut p, at_ms, QUEUE_WAIT_MS, "", n),
+            .Str(result) if a.key == "gateway.cache" => add(mut p, at_ms, CACHE_RESULT, result, 1),
+            _ => {},
+        }
+    }
+}
+
+priv fn add(mut p: Pending, at_ms: i64, name: str, label: str, n: i64) {
+    let key = MinuteKey { minute_ms: at_ms - at_ms % 60_000, name: name.clone(), label: label.clone() }
+    let t = p.minutes.lookup(key) ?? Tally {}
+    p.minutes.insert(move key, Tally { count: t.count + 1, sum: t.sum.saturating_add(n), max: if n > t.max { n } else { t.max } })
+}
+
+priv fn write_minutes(r: Recorder, mut p: Pending, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let total = r.dropped()
+    let rows = std.Map.new<MinuteKey, Tally>()
+    p.minutes.for_each() { k, t => rows.insert(k.clone(), t) }
+    if total > p.dropped {
+        let n = whole(total - p.dropped)
+        rows.insert(MinuteKey { minute_ms: now_ms - now_ms % 60_000, name: SPANS_DROPPED.clone(), label: "" }, Tally { count: 1, sum: n, max: n })
+    }
+    if rows.len() == 0 { return }
+    sql.tx_write() { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            for key in rows.keys_view() {
+                let t = rows.lookup(key) ?? Tally {}
+                let (minute, name, label) = (key.minute_ms, key.name.clone(), key.label.clone())
+                let (count, sum, max) = (t.count, t.sum, t.max)
+                let _ = sql"INSERT INTO minutes(minute_ms, name, labels, count, sum, max) VALUES($minute, $name, $label, $count, $sum, $max) ON CONFLICT(minute_ms, name, labels) DO UPDATE SET count = count + excluded.count, sum = sum + excluded.sum, max = max(max, excluded.max)".exec()?
+            }
+        }
+    }?
+    p.dropped = total
+    p.minutes = std.Map.new()
+}
+
+/// True when nothing older than `before_ms` is left.
+priv fn prune(before_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let spans = sql"DELETE FROM spans WHERE (trace_id, span_id) IN (SELECT trace_id, span_id FROM spans WHERE start_ms < $before_ms ORDER BY start_ms LIMIT $PRUNE_ROWS)".exec()?
+    let minutes = sql"DELETE FROM minutes WHERE (minute_ms, name, labels) IN (SELECT minute_ms, name, labels FROM minutes WHERE minute_ms < $before_ms ORDER BY minute_ms LIMIT $PRUNE_ROWS)".exec()?
+    spans < PRUNE_ROWS && minutes < PRUNE_ROWS
+}
+
+priv fn attributes_json(attrs: [otel.Attribute]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for a in attrs {
+        match a.value {
+            .Str(s) => w.field_str(a.key, s),
+            .Int(n) => w.field_i64(a.key, n),
+            .Bool(b) => w.field_bool(a.key, b),
+            _ => {},
+        }
+    }
+    w.end_object()
+    w.finish()
+}

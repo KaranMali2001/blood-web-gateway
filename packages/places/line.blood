@@ -1,0 +1,132 @@
+namespace places
+
+/// The callers waiting in one line, in turn, each with its tickets, oldest first.
+@derive(std.Eq, std.Show)
+pub struct Lane {
+    pub order: Vec<str> = [],
+    pub waiting: std.Map<str, Vec<u64>> = std.Map.new(),
+}
+
+@derive(std.Eq, std.Show)
+pub struct LineState {
+    pub limit: u32,
+    pub running: u32 = 0,
+    pub quick: Lane = Lane {},
+    pub slow: Lane = Lane {},
+    /// Places given to the quick line while the slow one waited, since the slow one got its last.
+    pub since_slow: u32 = 0,
+    pub next_ticket: u64 = 1,
+    pub stopped: bool = false,
+}
+
+pub fn Lane.count(l: Lane) -> u32 {
+    let n: u64 = 0
+    for caller in l.order {
+        if l.waiting.get_view(caller) is .Some(tickets) { n += tickets.len() }
+    }
+    n.to_u32()
+}
+
+pub fn LineState.view(s: LineState) -> core.PlacesView {
+    core.PlacesView { running: s.running, waiting_quick: s.quick.count(), waiting_slow: s.slow.count(), limit: s.limit }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Asked { Now(u64), Wait(u64), Stopped }
+
+const QUICK_BEFORE_SLOW: u32 = 4
+
+/// At least one call may run, or the gateway would stand still.
+pub fn LineState.of(limit: u32) -> LineState {
+    LineState { limit: std.num.max(limit, 1) }
+}
+
+/// A ticket is either waiting in a lane or counted in `running`, never both.
+pub fn LineState.ask(mut s: LineState, caller: str, line: core.Line) -> Asked {
+    if s.stopped { return .Stopped }
+    let ticket = s.next_ticket
+    s.next_ticket += 1
+    if s.running < s.limit && s.quick.order.is_empty() && s.slow.order.is_empty() {
+        s.running += 1
+        return .Now(ticket)
+    }
+    match line {
+        .Quick => s.quick.add(caller, ticket),
+        .Slow => s.slow.add(caller, ticket),
+    }
+    .Wait(ticket)
+}
+
+/// Gives one place back. The tickets in the answer are let in and already counted.
+pub fn LineState.done(mut s: LineState) -> Vec<u64> {
+    s.running = s.running.saturating_sub(1)
+    s.let_in()
+}
+
+/// False when the ticket was already let in: its place must then be given back with `done`.
+pub fn LineState.give_up(mut s: LineState, ticket: u64) -> bool {
+    s.quick.drop_ticket(ticket) || s.slow.drop_ticket(ticket)
+}
+
+pub fn LineState.set_limit(mut s: LineState, n: u32) -> Vec<u64> {
+    s.limit = std.num.max(n, 1)
+    s.let_in()
+}
+
+/// Waiting tickets stay in their lane until they give up, so that `give_up` still tells them they were not let in.
+pub fn LineState.stop(mut s: LineState) {
+    s.stopped = true
+}
+
+priv fn LineState.let_in(mut s: LineState) -> Vec<u64> {
+    let tickets: Vec<u64> = []
+    while !s.stopped && s.running < s.limit {
+        let .Some(ticket) = s.take_next() else { break }
+        s.running += 1
+        tickets.push(ticket)
+    }
+    tickets
+}
+
+priv fn LineState.take_next(mut s: LineState) -> Option<u64> {
+    if s.slow.order.is_empty() { return s.quick.take_next() }
+    if s.quick.order.is_empty() || s.since_slow >= QUICK_BEFORE_SLOW {
+        s.since_slow = 0
+        return s.slow.take_next()
+    }
+    s.since_slow += 1
+    s.quick.take_next()
+}
+
+priv fn Lane.add(mut l: Lane, caller: str, ticket: u64) {
+    if !l.waiting.contains(caller) { l.order.push(caller.clone()) }
+    l.waiting.push_entry(caller.clone(), ticket)
+}
+
+priv fn Lane.take_next(mut l: Lane) -> Option<u64> {
+    let .Some(caller) = l.order.try_remove(0) else { return .None }
+    let tickets = l.waiting.remove(caller) ?? []
+    let first = tickets.try_remove(0)
+    if !tickets.is_empty() {
+        l.waiting.insert(caller.clone(), move tickets)
+        l.order.push(move caller)
+    }
+    first
+}
+
+priv fn Lane.drop_ticket(mut l: Lane, ticket: u64) -> bool {
+    for i in 0..l.order.len() {
+        let caller = l.order[i].clone()
+        let tickets = l.waiting.get_cloned(caller) ?? []
+        let .Some(at) = tickets.find_index() { t => t == ticket } else { continue }
+        let _ = tickets.try_remove(at)
+        if tickets.is_empty() {
+            let _ = l.waiting.remove(caller)
+            let _ = l.order.try_remove(i)
+        } else {
+            l.waiting.insert(caller.clone(), move tickets)
+        }
+        return true
+    }
+    false
+}

@@ -15,7 +15,7 @@ pub fn capabilities() -> core.Capabilities {
     core.Capabilities {
         search: core.OpCaps {
             supported: true, include_domains: true, exclude_domains: true, freshness: true, country: true, language: true,
-            max_results: 10, max_parallel: 4, per_minute: .Some(10),
+            max_results: 10, max_parallel: 4, per_minute: .Some(10), per_hour: .Some(50),
         },
     }
 }
@@ -30,6 +30,7 @@ priv fn special(status: u16, body: str) -> Option<core.ErrorKind> {
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client } fails { core.ProviderError } {
+    provider_kit.check_mode(.SerpApi, req.mode, [])?
     let include = provider_kit.clean_domains(req.include_domains)?
     let exclude = provider_kit.clean_domains(req.exclude_domains)?
     let not_applied: Vec<str> = []

@@ -21,14 +21,14 @@ priv const PAGE_STYLE: str = r#"
   --bg: #f5f6f5; --panel: #ffffff; --ink: #1b211e; --soft: #58625d; --line: #d9dedb; --track: #e5e9e7;
   --accent: #1f6f5c; --good: #1b6b45; --warn: #8a5200; --bad: #ab2f24;
   --exa: #2c5fa8; --octen: #c0661a; --tavily: #23806a; --brave: #b5382c; --you: #7a51a8;
-  --jina: #8a6d0f; --serpapi: #35879e; --brightdata: #a8487c; --firecrawl: #6a7340;
+  --jina: #8a6d0f; --serpapi: #35879e; --brightdata: #a8487c; --firecrawl: #6a7340; --parallel: #4b5bbd; --keenable: #3f7d2f;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #141816; --panel: #1c211e; --ink: #e5eae7; --soft: #a0aba5; --line: #323a36; --track: #2d3431;
     --accent: #6cc4ac; --good: #74c99a; --warn: #e3ad5b; --bad: #f08d80;
     --exa: #7aa7e6; --octen: #e9a061; --tavily: #63c2a8; --brave: #ee8376; --you: #b995e0;
-    --jina: #d3b650; --serpapi: #78c4da; --brightdata: #e28fbb; --firecrawl: #aeb878;
+    --jina: #d3b650; --serpapi: #78c4da; --brightdata: #e28fbb; --firecrawl: #aeb878; --parallel: #a3aef5; --keenable: #8fce7c;
   }
 }
 * { box-sizing: border-box; }
@@ -51,14 +51,15 @@ h2 { font-size: 14px; font-weight: 650; margin: 0; }
 #notice { border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 6px; background: var(--panel); padding: 12px 16px; margin: 0 0 16px; }
 #notice code { font: 13px ui-monospace, Menlo, monospace; }
 .choose { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 10px; }
-.total { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 4px 40px; padding: 0 16px 14px; }
-.total b { display: block; font-size: 44px; line-height: 1.1; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
-.total .second b { font-size: 28px; }
-.stack { padding: 0 16px; }
-.stack svg { display: block; width: 100%; height: 36px; }
+.totals { display: grid; grid-template-columns: 1fr 1fr; }
+.totals > div { min-width: 0; padding: 4px 16px 14px; }
+.totals > div + div { border-left: 1px solid var(--line); }
+h3 { font-size: 14px; font-weight: 650; margin: 0; }
+.totals b { display: block; font-size: 44px; line-height: 1.1; font-weight: 650; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.stack { display: block; width: 100%; height: 36px; margin: 10px 0 8px; }
 .stack rect { fill: var(--c); }
 .stack .cap { opacity: .25; }
-.split { display: flex; flex-wrap: wrap; gap: 2px 24px; padding: 8px 16px 14px; }
+.group { padding: 12px 16px; border-top: 1px solid var(--line); background: var(--bg); }
 .cards { display: grid; grid-template-columns: repeat(3, 1fr); list-style: none; margin: 0; padding: 0; }
 .cards li { position: relative; display: flex; gap: 14px; align-items: flex-start; padding: 14px 16px; border-top: 1px solid var(--line); min-width: 0; }
 .cards li > div { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
@@ -69,6 +70,13 @@ h2 { font-size: 14px; font-weight: 650; margin: 0; }
 .ring .track { opacity: .22; }
 .ring text { fill: var(--ink); font-size: 14px; font-weight: 650; text-anchor: middle; }
 .ring.high { --c: var(--warn); } .ring.full { --c: var(--bad); } .ring.off { --c: var(--soft); }
+#limit-form { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 12px 16px; }
+#limit-form label { flex: 1 1 100%; }
+#limit { flex: 1 1 200px; min-width: 0; height: 28px; margin: 0; accent-color: var(--accent); }
+#limit-now { font-size: 24px; font-weight: 600; min-width: 2ch; text-align: right; font-variant-numeric: tabular-nums; }
+#limit-form button { font: inherit; font-weight: 600; color: var(--panel); background: var(--accent); border: 0; border-radius: 7px; padding: 7px 18px; cursor: pointer; }
+#limit-form p { flex: 1 1 100%; margin: 0; }
+#limit-said { min-height: 1.45em; }
 .numbers { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin: 0 0 16px; }
 .numbers > div { padding: 12px 16px; border-left: 1px solid var(--line); min-width: 0; }
 .numbers > div:first-child { border-left: 0; }
@@ -93,6 +101,7 @@ td { font-variant-numeric: tabular-nums; }
 .bar { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin: 5px 0 4px; }
 .bar svg { display: block; width: 100%; height: 6px; }
 .bar rect { fill: var(--accent); }
+.share .bar { min-width: 90px; } .share .bar rect { fill: var(--c); }
 .bar.high rect { fill: var(--warn); } .bar.full rect { fill: var(--bad); } .bar.off rect { fill: var(--soft); }
 .note { padding: 8px 16px 12px; margin: 0; border-top: 1px solid var(--line); }
 .empty { padding: 10px 16px 16px; margin: 0; color: var(--soft); border-top: 1px solid var(--line); }
@@ -101,7 +110,7 @@ td { font-variant-numeric: tabular-nums; }
 .chart text { fill: var(--soft); font-size: 11px; }
 .chart .grid { stroke: var(--line); }
 .exa { --c: var(--exa); } .octen { --c: var(--octen); } .tavily { --c: var(--tavily); } .brave { --c: var(--brave); } .you { --c: var(--you); }
-.jina { --c: var(--jina); } .serpapi { --c: var(--serpapi); } .brightdata { --c: var(--brightdata); } .firecrawl { --c: var(--firecrawl); }
+.jina { --c: var(--jina); } .serpapi { --c: var(--serpapi); } .brightdata { --c: var(--brightdata); } .firecrawl { --c: var(--firecrawl); } .parallel { --c: var(--parallel); } .keenable { --c: var(--keenable); } .others { --c: var(--soft); }
 .chart rect { fill: var(--c); stroke: var(--panel); stroke-width: 1; }
 .calls { display: block; width: 100%; min-width: 130px; height: 12px; margin: 4px 0; overflow: visible; }
 .calls rect { fill: var(--c); }
@@ -114,7 +123,8 @@ footer { color: var(--soft); font-size: 13px; padding-bottom: 32px; }
 footer p { margin: 0 0 6px; max-width: 80ch; }
 @media (max-width: 960px) { .cards { grid-template-columns: 1fr 1fr; } }
 @media (max-width: 700px) {
-  .cards { grid-template-columns: 1fr; } .total b { font-size: 36px; }
+  .cards { grid-template-columns: 1fr; } .totals { grid-template-columns: 1fr; } .totals b { font-size: 36px; }
+  .totals > div + div { border-left: 0; border-top: 1px solid var(--line); padding-top: 12px; }
   header, main, footer { padding-left: 12px; padding-right: 12px; }
   .periods { margin-left: 0; width: 100%; } .periods button { flex: 1; }
   .numbers { grid-template-columns: 1fr 1fr; }
@@ -135,11 +145,32 @@ priv const PAGE_BODY: str = r#"<body>
 <header><h1>Gateway usage</h1><span id="live">Connecting</span></header>
 <main><p id="notice" role="status" hidden></p>
 <div id="all" hidden>
-<section aria-labelledby="h-total"><div class="top"><h2 id="h-total">Free quota left, all providers</h2></div>
-<div class="total"><div><b id="left"></b><span class="soft" id="left-of"></span></div><div class="second"><b id="searches"></b><span class="soft">searches left, if all of it goes to searches</span></div></div>
-<div class="stack"><svg id="stack" role="img"></svg></div>
-<div class="split soft"><span id="renewing"></span><span id="once"></span></div></section>
-<section aria-labelledby="h-cards"><div class="top"><h2 id="h-cards">By provider</h2></div><ul class="cards" id="cards"></ul></section>
+<section aria-labelledby="h-total"><div class="top"><h2 id="h-total">Free quota left</h2><span class="soft">In dollars at list price</span></div>
+<div class="totals"><div><h3>Premium</h3><p class="soft">Used only when Claude asks for a premium search.</p><b id="left-premium"></b><span class="soft" id="left-of-premium"></span><svg class="stack" id="stack-premium" role="img"></svg>
+<div class="soft" id="searches-premium"></div><div class="soft" id="split-premium"></div></div>
+<div><h3>Normal</h3><p class="soft">Used for everything else.</p><b id="left-normal"></b><span class="soft" id="left-of-normal"></span><svg class="stack" id="stack-normal" role="img"></svg>
+<div class="soft" id="searches-normal"></div><div class="soft" id="split-normal"></div></div></div></section>
+<div class="choose"><h2 id="h-queue">Calls running and waiting</h2></div>
+<dl class="numbers">
+<div><dt>Running now</dt><dd class="big" id="busy"></dd><dd class="bar" aria-hidden="true"><svg><rect id="busy-bar" width="0%" height="100%"></rect></svg></dd></div>
+<div><dt>Waiting, quick</dt><dd class="big" id="quick"></dd><dd class="small">searches and single pages</dd></div>
+<div><dt>Waiting, slow</dt><dd class="big" id="slow"></dd><dd class="small">research and whole sites</dd></div>
+<div><dt>Refused today</dt><dd class="big" id="refused"></dd><dd class="small">waited too long or no room</dd></div></dl>
+<section aria-label="Calls at once"><form id="limit-form"><label for="limit"><strong>Calls at once</strong> <span class="soft">How many may run at the same time, 4 to 40. It works at once and stays after a restart.</span></label>
+<input type="range" id="limit" min="4" max="40" step="1" aria-describedby="limit-said"><output id="limit-now" for="limit"></output><button type="submit">Apply</button><p class="soft" id="limit-said" role="status"></p></form></section>
+<div class="choose"><h2>Requests today</h2><span class="soft">Everything Claude asked the gateway. Counted again every minute.</span></div>
+<dl class="numbers">
+<div><dt>Answered from the cache</dt><dd class="big" id="t-hits"></dd><dd class="small" id="t-hits-more"></dd></div>
+<div><dt>Had to wait</dt><dd class="big" id="t-waited"></dd><dd class="small" id="t-waited-more"></dd></div>
+<div><dt>Answer sent later</dt><dd class="big" id="t-late"></dd><dd class="small">because it took long</dd></div>
+<div><dt>Errors</dt><dd class="big" id="t-errors"></dd><dd class="small" id="t-errors-more"></dd></div></dl>
+<section aria-labelledby="h-cards"><div class="top"><h2 id="h-cards">Accounts</h2></div>
+<div id="group-premium"><div class="group"><h3>Premium</h3><span class="soft">Counted in the premium total.</span></div><ul class="cards" id="cards-premium"></ul></div>
+<div id="group-normal"><div class="group"><h3>Normal</h3><span class="soft">Counted in the normal total.</span></div><ul class="cards" id="cards-normal"></ul></div>
+<div id="group-spare"><div class="group"><h3>Backups</h3><span class="soft">Used only when the accounts of a level can't answer. In neither total.</span></div><ul class="cards" id="cards-spare"></ul></div></section>
+<section aria-labelledby="h-shares"><div class="top"><h2 id="h-shares">Who gets the calls</h2></div>
+<div class="box" tabindex="0" role="region" aria-label="Shares table"><table><thead><tr><th scope="col">Used for</th><th scope="col">Account</th><th scope="col">Wanted</th><th scope="col">Now</th><th scope="col">Last 7 days</th></tr></thead><tbody id="shares"></tbody></table></div>
+<p class="note soft">Wanted is the share in the settings. Now is lower for an account that uses its quota faster than the month passes, and others get more. The last 7 days are the real answers: a full or resting account is passed over, so they can differ.</p></section>
 <div class="choose"><h2>Calls and cost</h2><div class="periods" role="group" aria-label="Period"><button type="button" data-p="today">Today</button><button type="button" data-p="7d">7 days</button><button type="button" data-p="30d">30 days</button></div></div>
 <dl class="numbers">
 <div><dt>Estimated cost</dt><dd class="big" id="cost"></dd><dd class="small" id="cost-more"></dd></div>
@@ -167,9 +198,16 @@ priv const PAGE_SCRIPT: str = r#"
 (function () {
   var STORE = 'gateway-dashboard-key';
   var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  var NAMES = { exa: 'Exa', octen: 'Octen', tavily: 'Tavily', brave: 'Brave', you: 'You.com', jina: 'Jina', serpapi: 'SerpApi', brightdata: 'Bright Data', firecrawl: 'Firecrawl' };
+  var NAMES = { exa: 'Exa', octen: 'Octen', tavily: 'Tavily', brave: 'Brave', you: 'You.com', jina: 'Jina', serpapi: 'SerpApi', brightdata: 'Bright Data', firecrawl: 'Firecrawl', parallel: 'Parallel', keenable: 'Keenable' };
+  function idOf(x) { return x.account || x.provider; }
+  function nameOf(x) { return NAMES[x.provider] + (x.account ? ' (' + x.account + ')' : ''); }
+  var LEVELS = { 'search normal': 'Search, normal', 'search premium': 'Search, premium', 'fetch normal': 'Reading pages', 'fetch browser': 'Reading pages in a browser', 'crawl normal': 'Reading whole sites' };
+  var ERRORS = { invalid_input: 'wrong request', all_providers_failed: 'no account could answer', not_found: 'not found', internal: 'fault in the gateway' };
+  var REASONS = { 'no key in secrets.json': 'it has no key', 'turned off in gateway.toml': 'turned off in the settings' };
+  function plain(reason) { return REASONS[reason] || reason; }
   var PERIODS = { today: 'today', '7d': 'in the last 7 days', '30d': 'in the last 30 days' };
-  var period = 'today', key = null, timer = 0, busy = false, again = false, lastCpu = null, cpuText = '', chartSeen = '', chartPlaced = false, stackSeen = '';
+  var period = 'today', key = null, timer = 0, busy = false, again = false, lastCpu = null, cpuText = '', chartSeen = '', chartPlaced = false;
+  var savedLimit = null, touched = false, applying = false, changes = 0;
 
   function $(id) { return document.getElementById(id); }
   function put(node, text) { text = String(text); if (node.textContent !== text) node.textContent = text; }
@@ -217,31 +255,34 @@ priv const PAGE_SCRIPT: str = r#"
     return num(n) + ' ' + unit + (n === 1 ? '' : 's');
   }
 
-  // Keeps the row of each key, so that a selection and the scroll position survive an update.
-  function rows(body, list, keyOf, columns, fill) {
-    var old = body.keyed || {}, next = {}, seen = {}, heads = body.parentNode.querySelectorAll('th');
+  // Keeps the element of each key, so that a selection and the scroll position survive an update.
+  function keep(parent, list, keyOf, make, fill) {
+    var old = parent.keyed || {}, next = {}, seen = {};
     list.forEach(function (item, i) {
       var k = keyOf(item);
       seen[k] = (seen[k] || 0) + 1;
       k += '|' + seen[k];
-      var row = old[k];
-      if (!row) {
-        row = document.createElement('tr');
-        row.setAttribute('role', 'row');
-        columns.forEach(function (c, n) {
-          var td = document.createElement('td');
-          if (c) td.className = c;
-          td.setAttribute('role', 'cell');
-          td.setAttribute('data-label', heads[n].textContent);
-          row.appendChild(td);
-        });
-      }
-      next[k] = row;
-      fill(row.children, item);
-      if (body.children[i] !== row) body.insertBefore(row, body.children[i] || null);
+      var node = next[k] = old[k] || make(item);
+      fill(node, item);
+      if (parent.children[i] !== node) parent.insertBefore(node, parent.children[i] || null);
     });
-    while (body.children.length > list.length) body.removeChild(body.lastChild);
-    body.keyed = next;
+    while (parent.children.length > list.length) parent.removeChild(parent.lastChild);
+    parent.keyed = next;
+  }
+  function rows(body, list, keyOf, columns, fill) {
+    var heads = body.parentNode.querySelectorAll('th');
+    keep(body, list, keyOf, function () {
+      var row = document.createElement('tr');
+      row.setAttribute('role', 'row');
+      columns.forEach(function (c, n) {
+        var td = document.createElement('td');
+        if (c) td.className = c;
+        td.setAttribute('role', 'cell');
+        td.setAttribute('data-label', heads[n].textContent);
+        row.appendChild(td);
+      });
+      return row;
+    }, function (row, item) { fill(row.children, item); });
   }
   function lines(cell, count, make) {
     while (cell.children.length > count) cell.removeChild(cell.lastChild);
@@ -265,7 +306,7 @@ priv const PAGE_SCRIPT: str = r#"
     var found = { on: [], off: {}, resting: {} };
     p.operations.forEach(function (o) {
       if (o.on) { found.on.push(o.operation); return; }
-      var why = o.reason + (o.off_until ? ', until ' + soon(Date.parse(o.off_until)) : '');
+      var why = plain(o.reason) + (o.off_until ? ', until ' + soon(Date.parse(o.off_until)) : '');
       (found.off[why] = found.off[why] || []).push(o.operation);
       if (o.off_until) found.resting[why] = true;
     });
@@ -276,9 +317,9 @@ priv const PAGE_SCRIPT: str = r#"
     return r.expires_ms ? (r.expires_ms <= now ? 'Ended ' : 'Ends ') + day(r.expires_ms) : 'Given once, no end date';
   }
   // The cards and the limits table both take the state of a limit from here.
-  function limitState(d, provider, q) {
-    if (d.totals.not_counted.some(function (p) { return p.provider === provider; })) return { look: 'off', note: '', text: 'Not counted' };
-    var ended = d.renewals.find(function (r) { return q && r.provider === provider && r.unit === q.unit && r.expires_ms && r.expires_ms <= d.now_ms; });
+  function limitState(d, id, q) {
+    if (d.totals.not_counted.some(function (p) { return idOf(p) === id; })) return { look: 'off', note: '', text: 'Not counted' };
+    var ended = d.renewals.find(function (r) { return q && idOf(r) === id && r.unit === q.unit && r.expires_ms && r.expires_ms <= d.now_ms; });
     if (ended) return { look: 'full', note: 'Ended', text: renewal(ended, d.now_ms) };
     var guess = q && q.estimated ? ', partly estimated' : '';
     if (!q || q.available === 0) return { look: 'full', note: 'Used up', text: 'Used up' + guess };
@@ -287,19 +328,20 @@ priv const PAGE_SCRIPT: str = r#"
     return { look: '', note: '', text: left + guess };
   }
 
-  function total(t) {
-    put($('left'), dollars(t.left_usd));
-    put($('left-of'), t.providers.length ? 'left of ' + dollars(t.cap_usd) + ', ' + percent(t.cap_usd ? t.left_usd / t.cap_usd : 0) : 'No provider can be used now');
-    put($('searches'), 'about ' + num(t.searches_left > 1000 ? Math.round(t.searches_left / 100) * 100 : t.searches_left));
-    put($('renewing'), dollars(t.renewing_usd) + ' of it renews every month');
-    put($('once'), dollars(t.once_usd) + ' was given once');
+  function total(g, all) {
+    var own = all.filter(function (p) { return p.cap_usd > 0 && g.accounts.some(function (a) { return idOf(a) === idOf(p); }); });
+    var n = g.searches_left, pic = $('stack-' + g.name);
+    put($('left-' + g.name), dollars(g.left_usd));
+    put($('left-of-' + g.name), own.length ? 'left of ' + dollars(g.cap_usd) + ', ' + percent(g.left_usd / g.cap_usd) : 'No account can be used now');
+    put($('searches-' + g.name), 'About ' + num(n > 1000 ? Math.round(n / 100) * 100 : n) + ' searches, if all of it goes to searches');
+    put($('split-' + g.name), dollars(g.renewing_usd) + ' renews every month, ' + dollars(g.once_usd) + ' was given once');
 
-    var seen = JSON.stringify(t.providers);
-    if (seen === stackSeen) return;
-    stackSeen = seen;
+    var seen = JSON.stringify(own);
+    if (seen === pic.seen) return;
+    pic.seen = seen;
     var x = 0, said = [];
-    $('stack').replaceChildren.apply($('stack'), t.providers.filter(function (p) { return p.cap_usd > 0; }).map(function (p) {
-      var share = p.cap_usd / t.cap_usd * 100, wide = Math.max(share - 0.3, 0.2), text = NAMES[p.provider] + ': ' + dollars(p.left_usd) + ' of ' + dollars(p.cap_usd) + ' left';
+    pic.replaceChildren.apply(pic, own.map(function (p) {
+      var share = p.cap_usd / g.cap_usd * 100, wide = Math.max(share - 0.3, 0.2), text = nameOf(p) + ': ' + dollars(p.left_usd) + ' of ' + dollars(p.cap_usd) + ' left';
       var part = svg('g', { 'class': p.provider });
       part.append(svg('title', {}, text), svg('rect', { 'class': 'cap', x: x + '%', width: wide + '%', height: 36 }),
         svg('rect', { x: x + '%', width: wide * p.left_usd / p.cap_usd + '%', height: 36 }));
@@ -307,45 +349,121 @@ priv const PAGE_SCRIPT: str = r#"
       said.push(text);
       return part;
     }));
-    attr($('stack'), 'aria-label', 'Free quota by provider. ' + said.join('. '));
+    attr(pic, 'aria-label', 'Quota by account. ' + said.join('. '));
+  }
+
+  function limit(n) {
+    savedLimit = n;
+    if (!touched) $('limit').value = n;
+    put($('limit-now'), $('limit').value);
+  }
+  function queue(q, today) {
+    put($('busy'), num(q.running) + ' of ' + num(q.limit));
+    attr($('busy-bar'), 'width', Math.min(q.running / q.limit * 100, 100).toFixed(1) + '%');
+    put($('quick'), num(q.waiting_quick));
+    put($('slow'), num(q.waiting_slow));
+    put($('refused'), today ? num(today.refused) : 'Not known');
+  }
+  function seconds(ms) { return ms < 1000 ? ms + ' ms' : (ms / 1000).toFixed(1) + ' s'; }
+  function today(t) {
+    if (!t) {
+      ['t-hits', 't-waited', 't-late', 't-errors'].forEach(function (id) { put($(id), 'Not known'); });
+      ['t-hits-more', 't-waited-more', 't-errors-more'].forEach(function (id) { put($(id), 'the records are not read yet'); });
+      return;
+    }
+    put($('t-hits'), num(t.cache_hits));
+    put($('t-hits-more'), 'of ' + plural(t.calls, 'request', 'requests'));
+    put($('t-waited'), num(t.waited));
+    put($('t-waited-more'), t.calls ? 'all requests: ' + seconds(t.wait_avg_ms) + ' on average, 95 of 100 at most ' + seconds(t.wait_p95_ms) : 'no requests yet');
+    put($('t-late'), num(t.late));
+    put($('t-errors'), num(t.errors.reduce(function (a, e) { return a + e.count; }, 0)));
+    put($('t-errors-more'), t.errors.map(function (e) { return num(e.count) + ' ' + (ERRORS[e.name] || e.name.replace(/_/g, ' ')); }).join(', ') || 'none');
+  }
+
+  function shareCell(td, provider, share, text) {
+    if (!td.firstChild) {
+      var bar = div(), pic = svg('svg', {});
+      bar.className = 'bar';
+      bar.setAttribute('aria-hidden', 'true');
+      pic.appendChild(svg('rect', { width: '0%', height: '100%' }));
+      bar.appendChild(pic);
+      td.append(div(), bar);
+      cls(td, 'share ' + provider);
+    }
+    put(td.children[0], text || percent(share));
+    attr(td.children[1].firstChild.firstChild, 'width', (share * 100).toFixed(1) + '%');
+    show(td.children[1], !text);
+  }
+  function shares(d) {
+    var off = d.totals.not_counted.map(idOf), list = [];
+    function sum(items, name) { return items.reduce(function (a, m) { return a + m[name]; }, 0); }
+    d.shares.forEach(function (l) {
+      var on = l.members.filter(function (m) { return off.indexOf(idOf(m)) < 0; });
+      var wanted = sum(l.members, 'share'), now = sum(on, 'weight'), real = sum(l.members, 'answered') + l.others;
+      var label = LEVELS[l.operation + ' ' + l.level] || l.operation + ', ' + l.level;
+      function done(n) { return { share: real ? n / real : 0, text: !l.known ? 'Not known' : real ? '' : 'No calls' }; }
+      l.members.forEach(function (m) {
+        var twice = l.members.filter(function (o) { return idOf(o) === idOf(m); }).length > 1;
+        list.push({ key: label + idOf(m) + (m.mode || ''), label: label, name: nameOf(m) + (twice && m.mode ? ', ' + m.mode : ''), provider: m.provider,
+          wanted: m.share / wanted, now: on.indexOf(m) < 0 || !now ? 0 : m.weight / now, off: on.indexOf(m) < 0, done: done(m.answered) });
+      });
+      if (l.others) list.push({ key: label + '|', label: label, name: 'Backups', provider: 'others', wanted: 0, now: 0, backup: true, done: done(l.others) });
+    });
+    rows($('shares'), list, function (r) { return r.key; }, ['', 'name', '', '', ''], function (td, r) {
+      put(td[0], r.label); put(td[1], r.name);
+      shareCell(td[2], r.provider, r.wanted, r.backup ? 'None' : '');
+      shareCell(td[3], r.provider, r.now, r.backup ? 'If needed' : r.off ? 'Off' : '');
+      shareCell(td[4], r.provider, r.done.share, r.done.text);
+    });
   }
 
   var AROUND = 2 * Math.PI * 27;
-  function card(provider) {
+  function card(p) {
     var li = document.createElement('li'), ring = svg('svg', { viewBox: '0 0 64 64', 'aria-hidden': 'true' }), words = div();
-    li.className = provider;
+    li.className = p.provider;
     ring.append(svg('circle', { 'class': 'track', cx: 32, cy: 32, r: 27 }), svg('circle', { cx: 32, cy: 32, r: 27, transform: 'rotate(-90 32 32)' }), svg('text', { x: 32, y: 37 }));
-    words.append(document.createElement('strong'), div(), div(), div());
-    words.children[0].textContent = NAMES[provider];
-    words.children[2].className = 'soft';
+    words.append(document.createElement('strong'), div(), div(), div(), div());
+    words.children[0].textContent = nameOf(p);
+    words.children[2].className = words.children[3].className = 'soft';
     li.append(ring, words);
     return li;
   }
+  function readFrom(r) {
+    return r.source === 'provider' ? 'Read from ' + NAMES[r.provider] + ': ' + soon(r.read_ms) : 'Counted by the gateway';
+  }
   function cards(d) {
-    var left = {}, unused = {};
-    d.totals.providers.forEach(function (p) { left[p.provider] = p; });
-    d.totals.not_counted.forEach(function (p) { unused[p.provider] = p.reason; });
-    d.providers.forEach(function (p, i) {
-      var li = $('cards').children[i] || $('cards').appendChild(card(p.provider));
-      var ring = li.children[0], line = li.children[1].children, own = left[p.provider], why = unused[p.provider];
-      var ends = d.renewals.filter(function (r) { return r.provider === p.provider; });
-      var states = (p.quota.length ? p.quota : [null]).map(function (q) { return limitState(d, p.provider, q); });
-      var state = ['off', 'full', 'high', ''].map(function (look) { return states.find(function (s) { return s.look === look; }); }).find(Boolean);
-      var share = state.look === 'off' || state.look === 'full' ? 0 : Math.min.apply(null, p.quota.map(function (q) { return q.available / q.cap; }));
-      var notes = state.note ? [state.note] : [];
-      if (share > 0) {
-        var ops = operations(p);
-        Object.keys(ops.off).forEach(function (reason) { notes.push((ops.resting[reason] ? 'Resting: ' : 'Off: ') + ops.off[reason].join(', ') + ' (' + reason + ')'); });
-      }
-      attr(ring, 'class', 'ring ' + state.look);
-      attr(ring.children[1], 'stroke-dasharray', (AROUND * share).toFixed(2) + ' ' + AROUND.toFixed(2));
-      put(ring.children[2], own ? percent(share) : 'Off');
-      put(line[1], !own ? 'Off' : own.searches_left === null ? 'No searches' : plural(own.searches_left, 'search left', 'searches left'));
-      cls(line[1], own ? '' : 'heard');
-      put(line[2], own ? dollars(own.left_usd) + (own.cap_usd ? ' of ' + dollars(own.cap_usd) : '') + ' left. ' + ends.map(function (r) { return renewal(r, d.now_ms); }).join(', ') : 'Not counted: ' + why);
-      put(line[3], notes.join('. '));
-      cls(line[3], state.look === 'full' ? 'bad' : 'warn');
-      show(line[3], notes.length > 0);
+    var left = {}, unused = {}, known = {};
+    d.totals.providers.forEach(function (p) { left[idOf(p)] = p; });
+    d.totals.not_counted.forEach(function (p) { unused[idOf(p)] = plain(p.reason) + (p.until_ms ? ', until ' + day(p.until_ms) : ''); });
+    d.providers.forEach(function (p) { known[idOf(p)] = p; });
+    d.totals.groups.forEach(function (g) {
+      show($('group-' + g.name), g.accounts.length > 0);
+      keep($('cards-' + g.name), g.accounts, idOf, card, function (li, a) {
+        var id = idOf(a), p = known[id], own = left[id];
+        var ring = li.children[0], line = li.children[1].children;
+        var ends = d.renewals.filter(function (r) { return idOf(r) === id; });
+        var states = (p.quota.length ? p.quota : [null]).map(function (q) { return limitState(d, id, q); });
+        var state = ['off', 'full', 'high', ''].map(function (look) { return states.find(function (s) { return s.look === look; }); }).find(Boolean);
+        var share = state.look === 'off' || state.look === 'full' ? 0 : Math.min.apply(null, p.quota.map(function (q) { return q.available / q.cap; }));
+        var notes = state.note ? [state.note] : [];
+        if (share > 0) {
+          var ops = operations(p);
+          Object.keys(ops.off).forEach(function (reason) { notes.push((ops.resting[reason] ? 'Resting: ' : 'Off: ') + ops.off[reason].join(', ') + ' (' + reason + ')'); });
+        }
+        attr(ring, 'class', 'ring ' + state.look);
+        attr(ring.children[1], 'stroke-dasharray', (AROUND * share).toFixed(2) + ' ' + AROUND.toFixed(2));
+        put(ring.children[2], own ? percent(share) : 'Off');
+        put(line[1], !own ? 'Off' : own.searches_left === null ? 'No searches' : plural(own.searches_left, 'search left', 'searches left'));
+        cls(line[1], own ? '' : 'heard');
+        var units = p.quota.map(function (q) { return (q.unit === 'micro_usd' ? amount(q.available, q.unit) : num(q.available)) + ' of ' + amount(q.cap, q.unit) + ' left'; });
+        var worth = p.quota.some(function (q) { return q.unit !== 'micro_usd'; });
+        put(line[2], own ? units.join(', ') + (worth ? ', worth ' + dollars(own.left_usd) : '') : 'Not counted: ' + unused[id]);
+        put(line[3], own ? ends.map(function (r) { return renewal(r, d.now_ms) + '. ' + readFrom(r); }).join('. ') : '');
+        show(line[3], Boolean(own));
+        put(line[4], notes.join('. '));
+        cls(line[4], state.look === 'full' ? 'bad' : 'warn');
+        show(line[4], notes.length > 0);
+      });
     });
   }
 
@@ -362,8 +480,8 @@ priv const PAGE_SCRIPT: str = r#"
   }
 
   function providers(d) {
-    rows($('providers'), d.providers, function (p) { return p.provider; }, ['name', 'why', '', 'w', 'w'], function (td, p) {
-      put(td[0], NAMES[p.provider]);
+    rows($('providers'), d.providers, idOf, ['name', 'why', '', 'w', 'w'], function (td, p) {
+      put(td[0], nameOf(p));
       var ops = operations(p), on = ops.on, off = ops.off;
       var text = on.length ? [['good', 'On: ' + on.join(', ')]] : [];
       Object.keys(off).forEach(function (why) { text.push(['bad', 'Off: ' + off[why].join(', ') + ' (' + why + ')']); });
@@ -371,9 +489,9 @@ priv const PAGE_SCRIPT: str = r#"
       text.forEach(function (t, i) { cls(parts[i], t[0]); put(parts[i], t[1]); });
 
       var boxes = lines(td[2], Math.max(p.quota.length, 1), limitBox);
-      if (!p.quota.length) { put(boxes[0].children[0], 'No limit set'); show(boxes[0].children[1], false); put(boxes[0].children[2], limitState(d, p.provider, null).text); }
+      if (!p.quota.length) { put(boxes[0].children[0], 'No limit set'); show(boxes[0].children[1], false); put(boxes[0].children[2], limitState(d, idOf(p), null).text); }
       p.quota.forEach(function (q, i) {
-        var box = boxes[i].children, state = limitState(d, p.provider, q), share = q.cap ? Math.min(q.used / q.cap, 1) : 1;
+        var box = boxes[i].children, state = limitState(d, idOf(p), q), share = q.cap ? Math.min(q.used / q.cap, 1) : 1;
         put(box[0], amount(q.used, q.unit) + ' of ' + amount(q.cap, q.unit));
         show(box[1], true);
         cls(box[1], 'bar ' + state.look);
@@ -383,7 +501,7 @@ priv const PAGE_SCRIPT: str = r#"
         put(box[2], state.text);
       });
 
-      var ends = d.renewals.filter(function (r) { return r.provider === p.provider; });
+      var ends = d.renewals.filter(function (r) { return idOf(r) === idOf(p); });
       var end = lines(td[3], ends.length, div);
       ends.forEach(function (r, i) {
         put(end[i], renewal(r, d.now_ms));
@@ -408,9 +526,10 @@ priv const PAGE_SCRIPT: str = r#"
     if (seen === chartSeen) return;
     chartSeen = seen;
     var order = Object.keys(NAMES), by = {}, used = {}, all = 0, top = 0;
-    d.usage.days.forEach(function (c) { (by[c.start_ms] = by[c.start_ms] || {})[c.provider] = c; used[c.provider] = true; });
+    d.usage.days.forEach(function (c) { (by[c.start_ms] = by[c.start_ms] || []).push(c); used[idOf(c)] = c; });
+    var ranked = function (a, b) { return order.indexOf(a.provider) - order.indexOf(b.provider) || (idOf(a) < idOf(b) ? -1 : 1); };
     var list = starts.map(function (at) {
-      var parts = order.filter(function (p) { return by[at] && by[at][p]; }).map(function (p) { return by[at][p]; });
+      var parts = (by[at] || []).sort(ranked);
       var sum = parts.reduce(function (a, c) { return a + c.cost_usd; }, 0);
       all += sum; top = Math.max(top, sum);
       return { at: at, parts: parts, cost_usd: sum, exact: parts.every(function (c) { return c.exact; }) };
@@ -434,22 +553,22 @@ priv const PAGE_SCRIPT: str = r#"
         if (h <= 0) return;
         y -= h;
         var bar = svg('rect', { 'class': part.provider, x: x, y: y, width: step - 6, height: h });
-        bar.appendChild(svg('title', {}, day(c.at) + ', ' + NAMES[part.provider] + ': ' + cost(part)));
+        bar.appendChild(svg('title', {}, day(c.at) + ', ' + nameOf(part) + ': ' + cost(part)));
         pic.appendChild(bar);
       });
       if (i % 7 === 1) pic.appendChild(svg('text', { x: x + step / 2 - 3, y: H - 6, 'text-anchor': 'middle' }, new Date(c.at).getDate() + ' ' + MONTHS[new Date(c.at).getMonth()]));
     });
     $('chart').replaceChildren(pic);
-    $('key').replaceChildren.apply($('key'), order.filter(function (p) { return used[p]; }).map(function (p) {
-      var li = document.createElement('li'); li.className = p; li.textContent = NAMES[p]; return li;
+    $('key').replaceChildren.apply($('key'), Object.keys(used).map(function (id) { return used[id]; }).sort(ranked).map(function (c) {
+      var li = document.createElement('li'); li.className = c.provider; li.textContent = nameOf(c); return li;
     }));
     rows($('days'), list.slice().reverse(), function (c) { return c.at; }, ['w', 'n', 'why'], function (td, c) {
       put(td[0], day(c.at)); put(td[1], cost(c));
-      put(td[2], c.parts.map(function (p) { return NAMES[p.provider] + ' ' + money(p.cost_usd); }).join(', ') || 'No calls');
+      put(td[2], c.parts.map(function (p) { return nameOf(p) + ' ' + money(p.cost_usd); }).join(', ') || 'No calls');
     });
   }
 
-  function draw(d, starts) {
+  function draw(d, starts, current) {
     var t = { calls: 0, failed: 0, cost_usd: 0, imported: 0, exact: true };
     d.usage.providers.forEach(function (u) { t.calls += u.calls; t.failed += u.failed; t.cost_usd += u.cost_usd; t.imported += u.imported_usd; t.exact = t.exact && u.exact; });
     put($('cost'), cost(t));
@@ -461,8 +580,12 @@ priv const PAGE_SCRIPT: str = r#"
     put($('hits-more'), looked ? num(d.cache.hits) + ' of ' + plural(looked, 'lookup', 'lookups') : 'no lookups ' + PERIODS[period]);
     put($('running'), num(d.jobs.running));
     put($('running-more'), d.jobs.queued ? num(d.jobs.queued) + ' waiting' : 'none waiting');
-    total(d.totals);
+    d.totals.groups.forEach(function (g) { if (g.name !== 'spare') total(g, d.totals.providers); });
+    queue(d.queue, d.today);
+    if (current) limit(d.queue.limit);
+    today(d.today);
     cards(d);
+    shares(d);
     providers(d);
 
     var order = Object.keys(NAMES);
@@ -471,16 +594,16 @@ priv const PAGE_SCRIPT: str = r#"
     show($('use-box'), use.length > 0); show($('use-empty'), use.length === 0);
     put($('use-empty'), period === 'today' ? 'No calls yet today.' : 'No calls ' + PERIODS[period] + '.');
     var most = Math.max.apply(null, use.map(function (u) { return u.calls; }));
-    rows($('usage'), use, function (u) { return u.provider; }, ['name', '', 'n', 'n', 'n', 'n'], function (td, u) {
-      put(td[0], NAMES[u.provider]); callBar(td[1], u, most); put(td[2], num(u.calls)); put(td[3], num(u.failed));
+    rows($('usage'), use, idOf, ['name', '', 'n', 'n', 'n', 'n'], function (td, u) {
+      put(td[0], nameOf(u)); callBar(td[1], u, most); put(td[2], num(u.calls)); put(td[3], num(u.failed));
       cls(td[3], u.failed ? 'n bad' : 'n');
       put(td[4], cost(u)); put(td[5], u.imported_usd ? money(u.imported_usd) : 'None');
     });
     days(d, starts);
 
     show($('calls-box'), d.recent.length > 0); show($('calls-empty'), d.recent.length === 0);
-    rows($('recent'), d.recent, function (c) { return c.at_ms + c.provider + c.operation; }, ['w', 'name', '', 'w', 'n', 'n', '', 'why'], function (td, c) {
-      put(td[0], when(c.at_ms)); put(td[1], NAMES[c.provider]); put(td[2], c.operation);
+    rows($('recent'), d.recent, function (c) { return c.at_ms + idOf(c) + c.operation; }, ['w', 'name', '', 'w', 'n', 'n', '', 'why'], function (td, c) {
+      put(td[0], when(c.at_ms)); put(td[1], nameOf(c)); put(td[2], c.operation);
       put(td[3], c.result === 'ok' || c.result === 'running' ? c.result : 'failed: ' + words(c.result));
       cls(td[3], 'w ' + (c.result === 'ok' ? 'good' : c.result === 'running' ? 'warn' : 'bad'));
       put(td[4], c.result === 'running' ? 'running' : c.ms === null ? 'Unknown' : c.ms < 1000 ? c.ms + ' ms' : (c.ms / 1000).toFixed(1) + ' s');
@@ -548,7 +671,7 @@ priv const PAGE_SCRIPT: str = r#"
     if (busy) { again = true; return; }
     if (!key || document.hidden) return;
     busy = true; again = false;
-    var starts = midnights(), asked = period, used = key, wait = 2000;
+    var starts = midnights(), asked = period, used = key, wait = 2000, before = changes;
     ask('/dashboard/data?period=' + asked + '&days=' + starts.join(','), { headers: { Authorization: 'Bearer ' + used } }).then(function (r) {
       if (r.status === 401) {
         if (key !== used) { again = true; return; }
@@ -559,7 +682,8 @@ priv const PAGE_SCRIPT: str = r#"
       }
       if (!r.body) throw new Error('HTTP ' + r.status);
       if (asked !== period) return;
-      draw(r.body, starts);
+      // An answer that was asked for before a change still has the old number.
+      draw(r.body, starts, before === changes && !applying);
       notice('');
       live('on', 'Live, updated ' + clock(r.body.now_ms));
     }).catch(function (e) {
@@ -578,6 +702,29 @@ priv const PAGE_SCRIPT: str = r#"
     refresh();
   }
   document.querySelector('.periods').addEventListener('click', function (e) { if (e.target.dataset.p) pick(e.target.dataset.p); });
+  $('limit').addEventListener('input', function () {
+    touched = Number($('limit').value) !== savedLimit;
+    put($('limit-now'), $('limit').value);
+    put($('limit-said'), touched ? 'Not applied yet. Now it is ' + savedLimit + '.' : '');
+  });
+  $('limit-form').addEventListener('submit', function (e) {
+    e.preventDefault();
+    if (applying || !key) return;
+    var n = Number($('limit').value), said;
+    applying = true; changes++;
+    ask('/dashboard/limit', { method: 'POST', headers: { Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' }, body: JSON.stringify({ running: n }) }).then(function (r) {
+      if (!r.body) { said = 'Not saved. It is still ' + savedLimit + '.'; return; }
+      savedLimit = r.body.running;
+      said = 'Saved. Up to ' + savedLimit + ' calls run at once.';
+    }).catch(function () {
+      said = 'The gateway gave no answer. The number shown is the last one known.';
+    }).finally(function () {
+      applying = touched = false; changes++;
+      limit(savedLimit);
+      put($('limit-said'), said);
+      refresh();
+    });
+  });
   document.addEventListener('visibilitychange', function () {
     if (document.hidden) { clearTimeout(timer); if (key) live('', 'Paused'); } else refresh();
   });

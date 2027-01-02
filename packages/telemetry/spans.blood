@@ -1,0 +1,12 @@
+namespace telemetry
+
+priv const MOST_WAITING: u64 = 2_048
+priv const BATCH: u64 = 512
+
+/// Where finished spans wait for the saver. A span that finds it full is dropped and counted.
+pub fn span_list() -> otel.SharedBatchProcessor {
+    otel.SharedBatchProcessor.new(
+        otel.Resource.with_service_name("blood-web-gateway"),
+        otel.BatchConfig { max_queue_size: MOST_WAITING, max_export_batch_size: BATCH },
+    )
+}

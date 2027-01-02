@@ -1,0 +1,49 @@
+namespace core
+
+test "clean_url keeps only what names the page" {
+    let cases: Vec<(str, str)> = [
+        ("HTTPS://Example.COM:443/A/b/?b=2&utm_source=x&a=1#top", "https://example.com/A/b/?b=2&a=1"),
+        ("http://a.com:8080/?UTM_Medium=x&GCLID=1", "http://a.com:8080/"),
+        ("https://a.com/p?fbclid=1&msclkid=2&dclid=3&igshid=4&mc_cid=5&mc_eid=6", "https://a.com/p"),
+        ("https://a.com/p?", "https://a.com/p"),
+        ("https://a.com/p#x?utm_source=1", "https://a.com/p"),
+        ("https://a.com/p?q=a%20b+c&x=%E2%82%AC&flag&myutm_a=1", "https://a.com/p?q=a%20b+c&x=%E2%82%AC&flag&myutm_a=1"),
+        ("https://a.com/50%/x%zz?q=100%&utm_id=%&r=%g1", "https://a.com/50%/x%zz?q=100%&r=%g1"),
+        ("https://a.com/a%2Fb", "https://a.com/a%2Fb"),
+        ("not a url", "not a url"),
+        ("", ""),
+    ]
+    for c in cases {
+        assert clean_url(c.0) == c.1
+        assert clean_url(clean_url(c.0)) == c.1
+    }
+}
+
+test "www, http and a last slash do not make another page, and everything else does" {
+    for same in ["https://www.a.com/p/", "http://a.com/p", "HTTPS://WWW.A.com/p?utm_source=x#top"] { assert page_id(same) == page_id("https://a.com/p") }
+    for other in ["https://a.com/P", "https://docs.a.com/p", "https://www3.a.com/p", "https://a.com/p?v=2", "https://a.com:8443/p"] { assert page_id(other) != page_id("https://a.com/p") }
+    assert page_id("https://a.com/p/?v=2") == page_id("https://a.com/p?v=2")
+    assert page_id("https://a.com/p?dir=/") != page_id("https://a.com/p?dir=")
+    assert page_id("not a url") == "not a url"
+}
+
+test "url_host is lowercase, or empty" {
+    assert url_host("https://WWW.Example.com:8443/a") == "www.example.com"
+    assert url_host("nope") == ""
+}
+
+test "cost rounds up and never overflows" {
+    assert cost_micro_usd(1, 50) == 1
+    assert cost_micro_usd(1_000, 50) == 50
+    assert cost_micro_usd(1_001, 50) == 51
+    assert cost_micro_usd(3, 7_000_000) == 21_000
+    assert cost_micro_usd(0, 50) == 0
+    assert cost_micro_usd(std.u64.MAX, std.u64.MAX) == std.u64.MAX
+}
+
+test "the open guard allows every URL" {
+    provide { UrlGuard.AllowAll } {
+        assert UrlGuard.input("http://127.0.0.1", false) == .None
+        assert UrlGuard.final_url("http://127.0.0.1") == .None
+    }
+}

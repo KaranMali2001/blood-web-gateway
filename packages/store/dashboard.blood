@@ -19,6 +19,7 @@ priv struct DayUsageRow {
 @derive(sql.Row)
 priv struct CallRow {
     id: u64,
+    account: str,
     provider: str,
     operation: str,
     job_id: Option<str>,
@@ -63,7 +64,7 @@ priv struct OpenJobsRow {
 
 @derive(sql.Row)
 priv struct StateLineRow {
-    provider: str,
+    account: str,
     operation: str,
     failures: u32,
     off_until_ms: i64,
@@ -81,6 +82,30 @@ priv struct LookupRow {
     operation: str,
     hits: u64,
     misses: u64,
+}
+
+@derive(sql.Row)
+priv struct AccountRow {
+    id: str,
+    provider: str,
+}
+
+/// Every account with a call, also one that the settings no longer have. Steps through the index, because DISTINCT would read every row.
+priv fn used_accounts(tx: sql.Tx) -> Vec<core.Account> needs { sql.Db } fails { sql.Error } {
+    let rows: Vec<AccountRow> = []
+    let last = ""
+    while tx.query_opt<AccountRow>(sql"SELECT account_id AS id, provider FROM attempts WHERE account_id > $last ORDER BY account_id LIMIT 1")? is .Some(row) {
+        last = row.id.clone()
+        rows.push(row)
+    }
+    let out: Vec<core.Account> = []
+    for provider in core.ProviderId.all() {
+        let name = provider.name()
+        for row in rows {
+            if row.provider == name { out.push(core.Account { id: row.id.clone(), provider }) }
+        }
+    }
+    out
 }
 
 priv fn charged_now() -> sql.Query {
@@ -112,14 +137,14 @@ priv fn read_usage(tx: sql.Tx, q: core.DashboardQuery, limits: Vec<core.Limit>, 
     let day = day_number(q.day_starts)
     let first = q.day_starts[0]
     let (amount, exact, sent) = (charged_now(), all_exact(), was_sent())
-    for provider in core.ProviderId.all() {
-        let p = provider.name()
-        for row in tx.query_as<DayCallsRow>(sql"SELECT $day AS day, COUNT(*) AS calls, SUM(a.error IS NOT NULL OR a.status = 'unknown') AS failed FROM attempts a WHERE a.provider = $p AND a.created_at_ms >= $first AND $sent GROUP BY day")? {
-            d.add_calls(q, row.day, provider, row.calls, row.failed)
+    for a in used_accounts(tx)? {
+        let account = a.id.clone()
+        for row in tx.query_as<DayCallsRow>(sql"SELECT $day AS day, COUNT(*) AS calls, SUM(a.error IS NOT NULL OR a.status = 'unknown') AS failed FROM attempts a WHERE a.account_id = $account AND a.created_at_ms >= $first AND $sent GROUP BY day")? {
+            d.add_calls(q, row.day, a, row.calls, row.failed)
         }
-        for row in tx.query_as<DayUsageRow>(sql"SELECT $day AS day, a.status = 'opening' AS imported, u.unit AS unit, SUM($amount) AS amount, $exact AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND a.created_at_ms >= $first AND (a.status = 'opening' OR $sent) GROUP BY day, imported, unit")? {
+        for row in tx.query_as<DayUsageRow>(sql"SELECT $day AS day, a.status = 'opening' AS imported, u.unit AS unit, SUM($amount) AS amount, $exact AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.account_id = $account AND a.created_at_ms >= $first AND (a.status = 'opening' OR $sent) GROUP BY day, imported, unit")? {
             let .Some(unit) = parse_unit(row.unit) else { continue }
-            d.add_cost(q, limits, row.day, provider, row.imported, core.Usage { unit, amount: row.amount, exact: row.exact })
+            d.add_cost(q, limits, row.day, a, row.imported, core.Usage { unit, amount: row.amount, exact: row.exact })
         }
     }
 }
@@ -135,12 +160,12 @@ priv fn read_recent(tx: sql.Tx, limits: Vec<core.Limit>, mut d: core.Dashboard) 
     let amount = charged_now()
     let most = core.DASHBOARD_CALLS
     let ids: Vec<u64> = []
-    for row in tx.query_as<CallRow>(sql"SELECT a.id, a.provider, a.operation, a.job_id, a.fallback_reason, a.latency_ms, a.error, a.status, a.created_at_ms FROM attempts a WHERE $sent ORDER BY a.id DESC LIMIT $most")? {
+    for row in tx.query_as<CallRow>(sql"SELECT a.id, a.account_id AS account, a.provider, a.operation, a.job_id, a.fallback_reason, a.latency_ms, a.error, a.status, a.created_at_ms FROM attempts a WHERE $sent ORDER BY a.id DESC LIMIT $most")? {
         let .Some(provider) = core.ProviderId.parse(row.provider) else { continue }
         let .Some(operation) = parse_operation(row.operation) else { continue }
         ids.push(row.id)
         d.recent.push(core.RecentCall {
-            at_ms: row.created_at_ms, provider, operation, latency_ms: row.latency_ms, result: call_result(row),
+            at_ms: row.created_at_ms, account: row.account.clone(), provider, operation, latency_ms: row.latency_ms, result: call_result(row),
             fallback_reason: row.fallback_reason.clone(), in_job: row.job_id.is_some(),
         })
     }
@@ -150,8 +175,8 @@ priv fn read_recent(tx: sql.Tx, limits: Vec<core.Limit>, mut d: core.Dashboard) 
         let .Some(unit) = parse_unit(row.unit) else { continue }
         for i in 0..ids.len() {
             if ids[i] == row.attempt_id {
-                let provider = d.recent[i].provider
-                d.recent[i].cost.add(limits, provider, core.Usage { unit, amount: row.amount, exact: row.exact })
+                let account = d.recent[i].account.clone()
+                d.recent[i].cost.add(limits, account, core.Usage { unit, amount: row.amount, exact: row.exact })
             }
         }
     }
@@ -173,14 +198,14 @@ priv fn read_jobs(tx: sql.Tx, limits: Vec<core.Limit>, mut d: core.Dashboard) ne
     if ids.is_empty() { return }
     let list = sql.list(ids)
     let (amount, exact) = (charged_now(), all_exact())
-    // There is no index on job_id, so the search goes by provider and starts at the oldest job.
-    for provider in core.ProviderId.all() {
-        let p = provider.name()
-        for row in tx.query_as<JobCostRow>(sql"SELECT a.job_id AS job_id, u.unit AS unit, SUM($amount) AS amount, $exact AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.provider = $p AND a.created_at_ms >= $oldest AND a.job_id IN $list GROUP BY a.job_id, u.unit")? {
+    // There is no index on job_id, so the search goes by account and starts at the oldest job.
+    for a in used_accounts(tx)? {
+        let account = a.id.clone()
+        for row in tx.query_as<JobCostRow>(sql"SELECT a.job_id AS job_id, u.unit AS unit, SUM($amount) AS amount, $exact AS exact FROM attempts a JOIN attempt_usage u ON u.attempt_id = a.id WHERE a.account_id = $account AND a.created_at_ms >= $oldest AND a.job_id IN $list GROUP BY a.job_id, u.unit")? {
             let .Some(unit) = parse_unit(row.unit) else { continue }
             for i in 0..ids.len() {
                 if ids[i] == row.job_id {
-                    d.jobs[i].cost.add(limits, provider, core.Usage { unit, amount: row.amount, exact: row.exact })
+                    d.jobs[i].cost.add(limits, account, core.Usage { unit, amount: row.amount, exact: row.exact })
                 }
             }
         }
@@ -204,11 +229,10 @@ priv fn db_dashboard(q: core.DashboardQuery, max_cache_bytes: u64) -> core.Dashb
     sql.tx({ mut tx =>
         let limits = load_limits(tx)?
         let d = core.Dashboard { quota: quota_views(tx, limits, q.now_ms)? }
-        for row in tx.query_as<StateLineRow>(sql"SELECT provider, operation, failures, off_until_ms, reason FROM provider_state")? {
-            let .Some(provider) = core.ProviderId.parse(row.provider) else { continue }
+        for row in tx.query_as<StateLineRow>(sql"SELECT account, operation, failures, off_until_ms, reason FROM account_state")? {
             let .Some(operation) = parse_operation(row.operation) else { continue }
             let reason: Option<core.ErrorKind> = if row.reason is .Some(text) { parse_error(text) } else { .None }
-            d.states.push((provider, operation, core.ProviderState { failures: row.failures, off_until_ms: row.off_until_ms, reason }))
+            d.states.push((row.account.clone(), operation, core.ProviderState { failures: row.failures, off_until_ms: row.off_until_ms, reason }))
         }
         read_usage(tx, q, limits, mut d)?
         read_recent(tx, limits, mut d)?

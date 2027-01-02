@@ -90,7 +90,7 @@ priv fn push_new(mut out: Vec<str>, text: str) {
 }
 
 /// The agent's queries, or up to three made from the question.
-priv fn make_queries(req: core.ResearchRequest, year: i64) -> Vec<str> {
+priv fn make_queries(req: ResearchInput, year: i64) -> Vec<str> {
     let out: Vec<str> = []
     for q in req.queries {
         push_new(mut out, q)

@@ -1,21 +1,23 @@
 namespace core
 
-/// One call to one provider. No retry, fallback, cache or ledger: the router owns those.
+/// One call to one provider, with the key of one account. Capabilities and estimates don't depend on the key. No retry, fallback, cache or ledger: the router owns those.
 pub shareable service Providers {
     fn capabilities(p: ProviderId) -> Capabilities
     /// The most this call can cost.
     fn estimate_search(p: ProviderId, req: SearchRequest) -> Vec<Usage>
     fn estimate_fetch(p: ProviderId, req: FetchRequest) -> Vec<Usage>
     fn estimate_crawl(p: ProviderId, op: Operation, req: CrawlRequest) -> Vec<Usage>
-    fn search(p: ProviderId, req: SearchRequest) -> Reply<Vec<SearchHit>> fails { ProviderError }
-    fn fetch(p: ProviderId, req: FetchRequest) -> Reply<FetchedPage> fails { ProviderError }
-    fn map(p: ProviderId, req: CrawlRequest) -> Reply<Vec<str>> fails { ProviderError }
-    fn start_crawl(p: ProviderId, req: CrawlRequest) -> Reply<CrawlHandle> fails { ProviderError }
+    fn search(a: Account, req: SearchRequest) -> Reply<Vec<SearchHit>> fails { ProviderError }
+    fn fetch(a: Account, req: FetchRequest) -> Reply<FetchedPage> fails { ProviderError }
+    fn map(a: Account, req: CrawlRequest) -> Reply<Vec<str>> fails { ProviderError }
+    fn start_crawl(a: Account, req: CrawlRequest) -> Reply<CrawlHandle> fails { ProviderError }
+    /// Uses the key of `handle.account`.
     fn poll_crawl(handle: CrawlHandle, cursor: Option<str>) -> Reply<CrawlBatch> fails { ProviderError }
+    /// Uses the key of `handle.account`.
     fn cancel_crawl(handle: CrawlHandle) fails { ProviderError }
     /// Blocking crawl for a provider whose crawl is not resumable.
-    fn crawl_once(p: ProviderId, req: CrawlRequest) -> Reply<CrawlBatch> fails { ProviderError }
-    fn official_quota(p: ProviderId) -> OfficialQuota fails { ProviderError }
+    fn crawl_once(a: Account, req: CrawlRequest) -> Reply<CrawlBatch> fails { ProviderError }
+    fn official_quota(a: Account) -> OfficialQuota fails { ProviderError }
 }
 
 @derive(std.Eq, std.Show)
@@ -34,6 +36,7 @@ pub enum StoreError {
 
 @derive(std.Eq, std.Show)
 pub struct Reservation {
+    pub account: str,
     pub provider: ProviderId,
     pub operation: Operation,
     pub estimate: Vec<Usage>,
@@ -72,13 +75,13 @@ pub struct JobCost {
     pub used: bool = false,
 }
 
-pub fn JobCost.add(mut c: JobCost, limits: Vec<Limit>, p: ProviderId, u: Usage) {
+pub fn JobCost.add(mut c: JobCost, limits: Vec<Limit>, account: str, u: Usage) {
     if u.amount == 0 {
         return
     }
     let price: u64 = if u.unit == .MicroUsd { 1_000 } else { 0 }
     for l in limits {
-        if l.provider == p && l.unit == u.unit {
+        if l.account == account && l.unit == u.unit {
             price = l.nano_usd_per_unit
         }
     }
@@ -86,18 +89,6 @@ pub fn JobCost.add(mut c: JobCost, limits: Vec<Limit>, p: ProviderId, u: Usage) 
     c.used = true
     c.exact = c.exact && (u.exact || cost == 0)
     c.micro_usd = c.micro_usd.saturating_add(cost)
-}
-
-@derive(std.Eq, std.Show, std.Json, Copy)
-pub struct QuotaView {
-    pub provider: ProviderId,
-    pub unit: Unit,
-    pub cap: u64,
-    pub used: u64,
-    pub available: u64,
-    pub official_remaining: Option<u64> = .None,
-    pub official_read_at_ms: Option<i64> = .None,
-    pub estimated: bool = false,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -114,7 +105,7 @@ pub struct CacheEntry {
     pub operation: Operation,
     /// The provider that really answered.
     pub provider: ProviderId,
-    /// Other providers whose results are merged into this entry.
+    /// Other providers with a part in this entry. Nothing fills it now.
     pub also: Vec<ProviderId> = [],
     pub url: str = "",
     pub domain: str = "",
@@ -122,6 +113,8 @@ pub struct CacheEntry {
     pub body_json: str,
     pub stored_at_ms: i64,
     pub expires_at_ms: i64,
+    /// Page text that came with a search, not from reading the page.
+    pub from_search: bool = false,
 }
 
 @derive(std.Eq, std.Show)
@@ -160,22 +153,29 @@ pub struct JobStep {
 /// All times are passed in, so tests never wait for a clock.
 pub shareable service Store {
     fn set_limits(limits: Vec<Limit>) fails { StoreError }
-    /// Loads earlier spending once. Calling it again with the same `source` changes nothing.
-    fn import_opening(source: str, provider: ProviderId, usage: Vec<Usage>, now_ms: i64) fails { StoreError }
+    /// Loads earlier spending once per account. Calling it again with the same `source` changes nothing.
+    fn import_opening(source: str, a: Account, usage: Vec<Usage>, now_ms: i64) fails { StoreError }
     fn repair_on_start(now_ms: i64) fails { StoreError }
 
     fn reserve(r: Reservation, now_ms: i64) -> u64 fails { StoreError }
     fn settle(attempt: u64, end: AttemptEnd, usage: Vec<Usage>, note: AttemptNote, now_ms: i64) fails { StoreError }
     /// A reading from before the current period, or whose `resets_at_ms` has passed, no longer counts.
-    fn record_official(p: ProviderId, q: OfficialQuota, now_ms: i64) fails { StoreError }
+    fn record_official(account: str, q: OfficialQuota, now_ms: i64) fails { StoreError }
     fn quota(now_ms: i64) -> Vec<QuotaView> fails { StoreError }
 
-    fn provider_state(p: ProviderId, op: Operation) -> ProviderState fails { StoreError }
-    fn set_provider_state(p: ProviderId, op: Operation, s: ProviderState) fails { StoreError }
+    /// One account's state for one operation.
+    fn provider_state(account: str, op: Operation) -> ProviderState fails { StoreError }
+    fn set_provider_state(account: str, op: Operation, s: ProviderState) fails { StoreError }
+
+    /// A setting changed while the daemon runs. It survives a restart and wins over the file.
+    fn setting(key: str) -> Option<str> fails { StoreError }
+    fn set_setting(key: str, value: str, now_ms: i64) fails { StoreError }
 
     /// Never returns an expired entry, or one older than `max_age_s`.
     fn cache_get(key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<CacheEntry> fails { StoreError }
     fn cache_put(e: CacheEntry) fails { StoreError }
+    /// Saves the page texts of one search. Never waits; texts that find no room are lost, and none replaces a page that was really read.
+    fn cache_put_from_search(pages: Vec<CacheEntry>)
     fn cache_clear(filter: CacheFilter) -> u64 fails { StoreError }
     /// Notes one lookup under the local day that starts at `day_ms`. Never waits; a lookup that cannot be noted is lost.
     fn cache_count(op: Operation, hit: bool, day_ms: i64)
@@ -199,25 +199,30 @@ pub shareable service Store {
     fn dashboard(q: DashboardQuery) -> Dashboard fails { StoreError }
 }
 
+/// Which line a call waits in. Free places go to the quick one first.
 @derive(std.Eq, std.Show, std.Json, Copy)
-pub enum Mode { Auto, Prefer, Only }
+pub enum Line { Quick, Slow }
 
-@derive(std.Eq, std.Show, std.Json, Copy)
-pub enum FallbackPolicy { None, OnError, OnLowQuality, AlwaysCompare }
-
-/// Who may answer, in what order, and for how much.
-@derive(std.Eq, std.Show, std.Json)
+/// How a call is made: for whom, at which level and for how much.
 pub struct Choice {
-    pub mode: Mode = .Auto,
-    pub provider: Option<ProviderId> = .None,
-    pub policy: FallbackPolicy = .OnError,
-    pub fallback: Vec<ProviderId> = [],
+    pub level: str = "normal",
+    /// Decides whose turn it is, and nothing else. Callers that can't be told apart share `""`.
+    pub caller: str = "",
+    pub line: Line = .Quick,
+    /// The answer may come after the caller stopped waiting for it, so the call may wait longer for its place.
+    pub late: bool = false,
+    /// For the command line and tests: this account answers, or none does. The tools never set it.
+    pub only_account: Option<str> = .None,
     pub max_cost_micro_usd: Option<u64> = .None,
     pub job_id: Option<str> = .None,
+    /// Ties the records of one tool call together: 32 hex digits, or `""` for none.
+    pub trace_id: str = "",
+    pub cancel: Option<view Cancel> = .None,
 }
 
 @derive(std.Eq, std.Show, std.Json)
 pub struct Attempt {
+    pub account: str,
     pub provider: ProviderId,
     pub error: Option<ErrorKind> = .None,
     pub message: str = "",
@@ -226,16 +231,35 @@ pub struct Attempt {
     pub cost_exact: bool = false,
 }
 
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum CacheResult {
+    Hit,
+    Miss,
+    /// Nobody looked: a fresh answer was asked for, the cache is off, or the operation is never saved.
+    Skipped,
+    /// There was an entry, but too old for this call.
+    Expired,
+    /// A page whose text came with an earlier search.
+    FromSearch,
+}
+
 @derive(std.Eq, std.Show)
 pub struct Answer<T> {
     pub value: T,
     pub provider: ProviderId,
+    pub account: str,
+    /// The level that answered, which is not the one asked for when that one had nothing left.
+    pub level: str = "normal",
     pub fallback_used: bool = false,
     pub attempts: Vec<Attempt> = [],
     pub skipped: Vec<str> = [],
     pub from_cache: bool = false,
+    pub cache: CacheResult = .Skipped,
+    /// How long the call waited for its place.
+    pub wait_ms: u64 = 0,
     pub fetched_at_ms: i64,
     pub maybe_provider_cached: bool = false,
+    pub age: PageAge = .Unknown,
     pub post_filtered: Vec<str> = [],
     pub not_applied: Vec<str> = [],
     pub dropped: u32 = 0,
@@ -246,10 +270,12 @@ pub enum GatewayError {
     /// The caller's input is wrong; no provider was called.
     Invalid { field: str, message: str },
     /// Every allowed provider failed or was skipped.
-    AllFailed { attempts: Vec<Attempt>, skipped: Vec<str> },
+    AllFailed { attempts: Vec<Attempt>, skipped: Vec<str>, wait_ms: u64 = 0 },
     NotFound { what: str },
-    Busy,
-    Internal { message: str },
+    /// No place came free in time.
+    Busy { retry_after_s: u32 },
+    Cancelled { wait_ms: u64 = 0 },
+    Internal { message: str, wait_ms: u64 = 0 },
 }
 
 @derive(std.Eq, std.Show)
@@ -267,7 +293,6 @@ pub shareable service Router {
     fn crawl_cancel(handle: CrawlHandle) fails { GatewayError }
 }
 
-@derive(std.Eq, std.Show, std.Json)
 pub struct ResearchRequest {
     pub question: str,
     pub queries: Vec<str> = [],
@@ -288,4 +313,103 @@ pub shareable service Jobs {
 pub shareable service UrlGuard {
     fn input(url: str, allow_sensitive: bool) -> Option<str>
     fn final_url(url: str) -> Option<str>
+}
+
+/// The right to run one call. It must be given back with `Places.leave`, and the compiler sees to it.
+pub linear struct Ticket {
+    pub number: u64,
+    /// When the call was let in, by the clock of the layer that made the ticket.
+    pub since_ns: u64 = 0,
+}
+
+pub fn Ticket.new(number: u64, since_ns: u64) -> Ticket {
+    Ticket { number, since_ns }
+}
+
+/// For the layer that made it. Returns `since_ns`.
+pub fn Ticket.end(move t: Ticket) -> u64 {
+    let Ticket { number: _, since_ns } = move t
+    since_ns
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PlacesError {
+    TimedOut { retry_after_s: u32 },
+    Cancelled,
+    Stopped,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct PlacesView {
+    pub running: u32 = 0,
+    pub waiting_quick: u32 = 0,
+    pub waiting_slow: u32 = 0,
+    pub limit: u32 = 0,
+}
+
+/// How many calls run at once, and whose turn it is.
+pub shareable service Places {
+    /// Waits at most `wait_ms` for a free place.
+    fn enter(caller: str, line: Line, wait_ms: u64, cancel: Option<view Cancel>) -> Ticket fails { PlacesError }
+    fn leave(move t: Ticket)
+    /// A lower number stops nobody: new calls start once fewer are running.
+    fn set_running(n: u32)
+    /// Every waiting call fails `Stopped`, and so does every later one.
+    fn stop()
+    fn retry_after_s() -> u32
+    fn view() -> PlacesView
+}
+
+/// One tool call, from the daemon. No text of the caller or from the web belongs in any field.
+@derive(std.Eq, std.Show)
+pub struct CallRecord {
+    pub trace_id: str,
+    pub tool: str,
+    pub caller: str = "",
+    /// The level that answered, or the one asked for when none did.
+    pub level: str = "",
+    pub line: Line = .Quick,
+    pub started_ms: i64,
+    pub wait_ms: u64 = 0,
+    pub total_ms: u64 = 0,
+    /// Both as they were when the call came in.
+    pub running: u32 = 0,
+    pub waiting: u32 = 0,
+    /// `ok`, or the error code of the reply, such as `busy`. Never its message.
+    pub result: str,
+    pub providers_tried: u32 = 0,
+    pub reply_bytes: u64 = 0,
+    pub cache: CacheResult = .Skipped,
+    pub late: bool = false,
+}
+
+/// One try with one account, from the router. No text of the caller or from the web belongs in any field.
+@derive(std.Eq, std.Show)
+pub struct AttemptRecord {
+    pub trace_id: str,
+    /// 16 hex digits.
+    pub span_id: str,
+    pub account: str,
+    pub provider: ProviderId,
+    pub operation: Operation,
+    pub mode: Option<str> = .None,
+    pub started_ms: i64,
+    pub ms: u64 = 0,
+    /// Why this account was tried, from a fixed set of words.
+    pub why: str = "",
+    pub error: Option<ErrorKind> = .None,
+    pub http_status: Option<u16> = .None,
+    pub cost_micro_usd: u64 = 0,
+    pub age: PageAge = .Unknown,
+    /// Why the account got no call after all, from a fixed set of words. Never a provider's message.
+    pub skipped: Option<str> = .None,
+    /// Only on the attempt whose reply became the answer: the mode its level names, or empty. `mode` is what was sent.
+    pub answered_as: Option<str> = .None,
+}
+
+/// Never waits and never fails: a record that finds no room is dropped and counted.
+pub shareable service Telemetry {
+    fn call(c: CallRecord)
+    fn attempt(a: AttemptRecord)
+    fn gauge(name: str, label: str, value: u64)
 }

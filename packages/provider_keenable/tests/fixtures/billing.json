@@ -1,0 +1,8 @@
+{
+  "object": "billing",
+  "prices": [
+    { "sku": "search.extra_result", "unit": "result", "unit_price": { "amount": 0, "amount_decimal": "0", "currency": "usd" } },
+    { "sku": "search.pro", "unit": "search", "unit_price": { "amount": 0.004, "amount_decimal": "0.004", "currency": "usd" } }
+  ],
+  "account": { "balance": { "available": { "amount": 399.96, "amount_decimal": "399.96", "currency": "usd" } } }
+}

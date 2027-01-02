@@ -76,6 +76,13 @@ pub fn unsupported(what: str) -> core.ProviderError {
     core.ProviderError { kind: .Unsupported, message: "$what is not supported" }
 }
 
+/// Fails for a mode the provider does not have. No mode is always fine.
+pub fn check_mode(p: core.ProviderId, asked: Option<str>, known: Vec<str>) fails { core.ProviderError } {
+    if asked is .Some(mode) && !known.contains(mode) {
+        fail core.ProviderError { kind: .BadRequest, message: "${p.name()} does not have this mode" }
+    }
+}
+
 priv fn build(cfg: core.ProviderConfig, call: Call) -> http.ClientRequest fails { core.ProviderError } {
     let key = cfg.key.expose()
     try {

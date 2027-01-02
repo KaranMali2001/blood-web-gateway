@@ -28,8 +28,8 @@ priv fn crawl_limit(req: core.CrawlRequest) -> u32 {
 /// A map is 1 credit. A crawled page is 1 credit, plus 1 when it is a PDF.
 pub fn estimate_crawl(op: core.Operation, req: core.CrawlRequest) -> Vec<core.Usage> {
     match op {
-        .Map => [core.Usage { unit: .Credit, amount: 1, exact: false }],
-        .Crawl => [core.Usage { unit: .Credit, amount: 2 * crawl_limit(req).to_u64(), exact: false }],
+        .Map => [core.Usage.credits(1, false)],
+        .Crawl => [core.Usage.credits(2 * crawl_limit(req).to_u64(), false)],
         _ => [],
     }
 }
@@ -70,13 +70,14 @@ pub fn start_crawl(cfg: core.ProviderConfig, req: core.CrawlRequest) -> core.Rep
     ask.push("crawlEntireDomain", provider_kit.json_value(false))
     ask.push("allowExternalLinks", provider_kit.json_value(false))
     ask.push("allowSubdomains", provider_kit.json_value(false))
+    ask.push("ignoreQueryParameters", provider_kit.json_value(true))
     ask.push("scrapeOptions", scrape.finish())
     let res = provider_kit.send(cfg, provider_kit.Call {
         url: CRAWL_URL, body_json: .Some(ask.finish().encode()), timeout_ms: req.timeout_ms,
     }, special)?
     let started = provider_kit.decode<Started>(res)?
     if !started.success || started.id.is_empty() { fail provider_kit.bad_reply(res.status, "reply has no crawl id") }
-    core.Reply { value: core.CrawlHandle { provider: .Firecrawl, provider_job_id: started.id.clone() } }
+    core.Reply { value: core.CrawlHandle { account: core.Account.main(.Firecrawl).id, provider: .Firecrawl, provider_job_id: started.id.clone() } }
 }
 
 priv fn job_url(job_id: str) -> str fails { core.ProviderError } {

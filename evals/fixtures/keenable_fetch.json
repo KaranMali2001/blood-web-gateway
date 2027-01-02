@@ -1,0 +1,18 @@
+{
+ "body": {
+  "results": [
+   {
+    "url": "https://example.com/a",
+    "title": "Example page",
+    "content": "An example page with enough text to be read as a real page by the parser test.",
+    "stale": false,
+    "usage": {
+     "sku": "fetch",
+     "amount": 1,
+     "credits": 1,
+     "paid": false
+    }
+   }
+  ]
+ }
+}

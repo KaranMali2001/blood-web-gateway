@@ -1,10 +1,10 @@
-# Adapter example: `lib.blood`, then `lib_tests.blood`. Copy `package.blood` from your stub; use your own `ProviderId`.
+# Adapter example: `lib.blood`, then `tests/lib_tests.blood`. Copy `package.blood` from your stub; use your own `ProviderId`.
 
-Build a request body with `std.json.object()` and push a field only when it has a value. A derived struct writes `None` as `null` unless the field has `@std.Json(omit_empty)` (tested in `provider_kit_tests.blood`), and a `bool` or number cannot have it. Derive structs for replies only.
+Build a request body with `std.json.object()` and push a field only when it has a value. A derived struct writes `None` as `null` unless the field has `@std.Json(omit_empty)` (tested in `tests/provider_kit_tests.blood`), and a `bool` or number cannot have it. Derive structs for replies only.
 
 `not_applied` and `post_filtered` take only the names in `provider_kit.hint_names()`.
 
-Shared helpers: `clean_domains` (before sending a domain list), `country_code`, `language_code`, `base_language`, `max_age_hours`, `page_timeout_s`, `rfc3339_ms`, `non_empty`; for hits, in this order: `Link` with `web_hits`, `guard_domains` (gives `post_filtered` and `not_applied`; `sent: false` for a list the provider has no field for), `top_hits`.
+Shared helpers: `check_mode` (first line of `search` and `fetch`), `clean_domains` (before sending a domain list), `country_code`, `language_code`, `base_language`, `max_age_hours`, `page_timeout_s`, `rfc3339_ms`, `non_empty`; for hits, in this order: `Link` with `web_hits`, `guard_domains` (gives `post_filtered` and `not_applied`; `sent: false` for a list the provider has no field for), `top_hits`.
 
 ```blood
 namespace provider_sample
@@ -27,6 +27,7 @@ priv fn special(_status: u16, body: str) -> Option<core.ErrorKind> {
 }
 
 pub fn search(cfg: core.ProviderConfig, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> needs { http.Client, std.sys.Clock } fails { core.ProviderError } {
+    provider_kit.check_mode(.Exa, req.mode, [])?
     let not_applied: Vec<str> = []
     if req.language is .Some(_) { not_applied.push("language") }
     let ask = std.json.object()

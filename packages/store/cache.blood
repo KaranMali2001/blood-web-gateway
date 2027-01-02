@@ -17,6 +17,7 @@ priv struct CacheRow {
     size_bytes: u64,
     stored_at_ms: i64,
     expires_at_ms: i64,
+    from_search: bool,
 }
 
 @derive(sql.Row)
@@ -30,6 +31,24 @@ priv struct OldRow {
     key: str,
     size_bytes: u64,
     body_file: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct HeldRow {
+    size_bytes: u64,
+    body_file: Option<str>,
+    from_search: bool,
+    expires_at_ms: i64,
+}
+
+/// An entry on its way into the table, with its file already written.
+priv struct NewRow {
+    e: core.CacheEntry,
+    hash: str,
+    file: Option<str>,
+    size: u64,
+    old_size: u64,
+    old_file: Option<str>,
 }
 
 /// Each name sits between commas, such as `,exa,octen,`, so one name never matches part of another.
@@ -64,7 +83,7 @@ priv fn drop_key(dir: str, mut total: u64, key: str) needs { sql.Db, std.sys.Fs 
 }
 
 priv fn db_cache_get(dir: str, mut total: u64, key: str, max_age_s: Option<u64>, now_ms: i64) -> Option<core.CacheEntry> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
-    let found = sql"SELECT operation, provider, also, url, domain, query, body, body_file, body_sha256, size_bytes, stored_at_ms, expires_at_ms FROM cache WHERE key = $key".query_opt<CacheRow>()?
+    let found = sql"SELECT operation, provider, also, url, domain, query, body, body_file, body_sha256, size_bytes, stored_at_ms, expires_at_ms, from_search FROM cache WHERE key = $key".query_opt<CacheRow>()?
     let .Some(row) = found else { return .None }
     let max_age = max_age_s.map { move s => std.num.min(s, 4_000_000_000).to_i64() * 1_000 } ?? std.i64.MAX
     if row.expires_at_ms <= now_ms || now_ms.saturating_sub(row.stored_at_ms) > max_age {
@@ -83,42 +102,72 @@ priv fn db_cache_get(dir: str, mut total: u64, key: str, max_age_s: Option<u64>,
     .Some(core.CacheEntry {
         key: key.clone(), operation, provider, also: parse_names(row.also), url: row.url.clone(), domain: row.domain.clone(), query: row.query.clone(),
         body_json, stored_at_ms: row.stored_at_ms, expires_at_ms: row.expires_at_ms,
+        from_search: row.from_search,
     })
 }
 
-priv fn db_cache_put(opts: StoreOptions, mut total: u64, e: core.CacheEntry) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
-    let size = e.body_json.len() + ROW_BYTES
-    let key = e.key.clone()
-    if size > opts.max_cache_bytes {
-        drop_key(opts.dir, mut total, key)?
-        return
-    }
-    let old = sql"SELECT size_bytes, body_file FROM cache WHERE key = $key".query_opt<GoneRow>()?
-    let old_size = if old is .Some(row) { row.size_bytes } else { 0 }
-    let old_file: Option<str> = if old is .Some(row) { row.body_file.clone() } else { .None }
-    let hash = sha256_hex(e.body_json)
-    let in_file = e.body_json.len() > INLINE_MAX
-    let body: Option<str> = if in_file { .None } else { .Some(e.body_json.clone()) }
-    let file: Option<str> = if in_file { .Some(page_name(key, hash)) } else { .None }
-    if file is .Some(name) { write_page(opts.dir, name, e.body_json)? }
-
-    let replaced = file != old_file
-    let operation = operation_name(e.operation)
-    let provider = e.provider.name()
-    let also = joined_names(e.also)
-    let url = e.url.clone()
-    let domain = e.domain.clone()
-    let query = e.query.clone()
-    let stored = e.stored_at_ms
-    let expires = e.expires_at_ms
-    let saved = try sql"INSERT INTO cache(key, operation, provider, also, url, domain, query, body, body_file, body_sha256, size_bytes, stored_at_ms, expires_at_ms) VALUES($key, $operation, $provider, $also, $url, $domain, $query, $body, $file, $hash, $size, $stored, $expires) ON CONFLICT(key) DO UPDATE SET operation = excluded.operation, provider = excluded.provider, also = excluded.also, url = excluded.url, domain = excluded.domain, query = excluded.query, body = excluded.body, body_file = excluded.body_file, body_sha256 = excluded.body_sha256, size_bytes = excluded.size_bytes, stored_at_ms = excluded.stored_at_ms, expires_at_ms = excluded.expires_at_ms".exec()
-    if saved is .Err(cause) {
-        if replaced && file is .Some(name) { remove_quiet(page_path(opts.dir, name)) }
+/// All of them in one transaction.
+priv fn db_cache_put(opts: StoreOptions, mut total: u64, entries: Vec<core.CacheEntry>) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let rows: Vec<NewRow> = []
+    try {
+        prepare_rows(opts, mut total, entries, mut rows)?
+        sql.tx_write({ mut tx => for r in rows { insert_row(mut tx, r)? } })?
+    } catch { cause => {
+        for r in rows {
+            if r.file != r.old_file && r.file is .Some(name) { remove_quiet(page_path(opts.dir, name)) }
+        }
         fail cause
+    } }
+    for r in rows {
+        total = total.saturating_sub(r.old_size).saturating_add(r.size)
+        if r.file != r.old_file && r.old_file is .Some(name) { remove_quiet(page_path(opts.dir, name)) }
     }
-    total = total.saturating_sub(old_size).saturating_add(size)
-    if replaced && old_file is .Some(name) { remove_quiet(page_path(opts.dir, name)) }
-    trim(opts, mut total, stored)?
+    let now_ms: i64 = 0
+    for e in entries { now_ms = std.num.max(now_ms, e.stored_at_ms) }
+    trim(opts, mut total, now_ms)?
+}
+
+/// Writes the files and leaves out what may not be saved.
+priv fn prepare_rows(opts: StoreOptions, mut total: u64, entries: Vec<core.CacheEntry>, mut rows: Vec<NewRow>) needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    for e in entries {
+        if rows.any({ r => r.e.key == e.key }) { continue }
+        let size = e.body_json.len() + ROW_BYTES
+        let key = e.key.clone()
+        let held = sql"SELECT size_bytes, body_file, from_search, expires_at_ms FROM cache WHERE key = $key".query_opt<HeldRow>()?
+        if e.from_search && held is .Some(h) {
+            if !h.from_search && h.expires_at_ms > e.stored_at_ms { continue }
+        }
+        if size > opts.max_cache_bytes {
+            drop_key(opts.dir, mut total, key)?
+            continue
+        }
+        let hash = sha256_hex(e.body_json)
+        let file: Option<str> = if e.body_json.len() > INLINE_MAX { .Some(page_name(key, hash)) } else { .None }
+        if file is .Some(name) { write_page(opts.dir, name, e.body_json)? }
+        rows.push(NewRow {
+            e: e.clone(), hash, file, size,
+            old_size: if held is .Some(h) { h.size_bytes } else { 0 },
+            old_file: if held is .Some(h) { h.body_file.clone() } else { .None },
+        })
+    }
+}
+
+priv fn insert_row(mut tx: sql.Tx, r: NewRow) needs { sql.Db } fails { sql.Error } {
+    let key = r.e.key.clone()
+    let body: Option<str> = if r.file is .Some(_) { .None } else { .Some(r.e.body_json.clone()) }
+    let file = r.file.clone()
+    let hash = r.hash.clone()
+    let size = r.size
+    let operation = operation_name(r.e.operation)
+    let provider = r.e.provider.name()
+    let also = joined_names(r.e.also)
+    let url = r.e.url.clone()
+    let domain = r.e.domain.clone()
+    let query = r.e.query.clone()
+    let stored = r.e.stored_at_ms
+    let expires = r.e.expires_at_ms
+    let from_search = r.e.from_search
+    let _ = tx.exec(sql"INSERT INTO cache(key, operation, provider, also, url, domain, query, body, body_file, body_sha256, size_bytes, stored_at_ms, expires_at_ms, from_search) VALUES($key, $operation, $provider, $also, $url, $domain, $query, $body, $file, $hash, $size, $stored, $expires, $from_search) ON CONFLICT(key) DO UPDATE SET operation = excluded.operation, provider = excluded.provider, also = excluded.also, url = excluded.url, domain = excluded.domain, query = excluded.query, body = excluded.body, body_file = excluded.body_file, body_sha256 = excluded.body_sha256, size_bytes = excluded.size_bytes, stored_at_ms = excluded.stored_at_ms, expires_at_ms = excluded.expires_at_ms, from_search = excluded.from_search")?
 }
 
 priv fn trim(opts: StoreOptions, mut total: u64, now_ms: i64) needs { sql.Db, std.sys.Fs } fails { sql.Error } {
@@ -130,7 +179,7 @@ priv fn trim(opts: StoreOptions, mut total: u64, now_ms: i64) needs { sql.Db, st
         let gone = sql.tx_write({ mut tx =>
             let picked: Vec<GoneRow> = []
             let freed: u64 = 0
-            for row in tx.query_as<OldRow>(sql"SELECT key, size_bytes, body_file FROM cache ORDER BY stored_at_ms, key LIMIT 50")? {
+            for row in tx.query_as<OldRow>(sql"SELECT key, size_bytes, body_file FROM cache ORDER BY from_search DESC, stored_at_ms, key LIMIT 50")? {
                 if freed < over {
                     let key = row.key.clone()
                     let _ = tx.exec(sql"DELETE FROM cache WHERE key = $key")?

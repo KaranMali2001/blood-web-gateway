@@ -1,0 +1,782 @@
+namespace router
+
+priv const JAN_1_2027_MS: i64 = 1_798_761_600_000
+
+/// Scripted providers that take a moment to answer, for calls that overlap.
+pub layer core.Providers.Slow: core.Providers needs { core.Providers, std.sys.Clock } {
+    fn search(a: core.Account, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        std.sys.Clock.sleep(std.time.millis(200))
+        core.Providers.search(a, req)?
+    }
+    ..
+}
+
+/// Writes down how long each search may take, and whether it is patient.
+pub layer core.Providers.Timed(log: std.sync.Shared<std.sync.Mutex<Vec<(bool, u64)>>>): core.Providers needs { core.Providers } {
+    fn search(a: core.Account, req: core.SearchRequest) -> core.Reply<Vec<core.SearchHit>> fails { core.ProviderError } {
+        std.sync.Shared.with_mutex(log) { mut l => l.push((req.patient, req.timeout_ms)) }
+        core.Providers.search(a, req)?
+    }
+    ..
+}
+
+/// A ledger that never answers.
+pub layer core.Store.Stuck: core.Store needs { core.Store } {
+    fn reserve(_r: core.Reservation, _now_ms: i64) -> u64 fails { core.StoreError } {
+        fail core.StoreError.Timeout
+    }
+    ..
+}
+
+pub layer core.UrlGuard.NoEvil: core.UrlGuard {
+    fn input(_url: str, _allow_sensitive: bool) -> Option<str> { .None }
+    fn final_url(url: str) -> Option<str> {
+        if url.contains("evil") { .Some("private address") } else { .None }
+    }
+}
+
+pub layer core.UrlGuard.PublicOnly: core.UrlGuard {
+    fn input(url: str, allow_sensitive: bool) -> Option<str> {
+        if url.contains("private") || (!allow_sensitive && url.contains("signature")) { .Some("refused") } else { .None }
+    }
+    fn final_url(_url: str) -> Option<str> { .None }
+}
+
+/// What `Places.Watched` does, and how many calls are inside.
+@derive(Copy)
+priv struct Door {
+    inside: i64 = 0,
+    delay_ms: i64 = 0,
+    full: bool = false,
+}
+
+pub layer core.Places.Watched(door: std.sync.Shared<std.sync.Mutex<Door>>): core.Places needs { std.sys.Clock } {
+    fn enter(_caller: str, _line: core.Line, wait_ms: u64, _cancel: Option<view core.Cancel>) -> core.Ticket fails { core.PlacesError } {
+        let (full, delay_ms) = std.sync.Shared.with_mutex(door) { mut d => (d.full, d.delay_ms) }
+        if full || delay_ms.to_u64() > wait_ms {
+            fail core.PlacesError.TimedOut { retry_after_s: 7 }
+        }
+        std.sys.Clock.sleep(std.time.millis(delay_ms))
+        std.sync.Shared.with_mutex(door) { mut d => d.inside += 1 }
+        core.Ticket.new(1, 0)
+    }
+    fn leave(move t: core.Ticket) {
+        let _ = core.Ticket.end(move t)
+        std.sync.Shared.with_mutex(door) { mut d => d.inside -= 1 }
+    }
+    fn set_running(_n: u32) {}
+    fn stop() {}
+    fn retry_after_s() -> u32 { 7 }
+    fn view() -> core.PlacesView { core.PlacesView {} }
+}
+
+priv linear struct Rig {
+    cfg: Config,
+    fake: std.sync.Shared<std.sync.Mutex<core.FakeProviders>>,
+    mem: std.sync.Shared<std.sync.Mutex<core.MemoryState>>,
+    state: std.sync.Shared<std.sync.Mutex<State>>,
+    searches: Flights<Vec<core.SearchHit>>,
+    fetches: Flights<core.FetchedPage>,
+    door: std.sync.Shared<std.sync.Mutex<Door>>,
+    kept: std.sync.Shared<std.sync.Mutex<core.KeptRecords>>,
+}
+
+/// A fixed order: the first is the only member, and the others are its backups.
+priv fn level(operation: core.Operation, name: str, list: Vec<core.ProviderId>) -> core.Level {
+    let backup: Vec<core.Backup> = []
+    for p in list[1..list.len()] {
+        backup.push(.Account(core.Member { account: core.Account.main(p).id, share: 1 }))
+    }
+    core.Level { name: name.clone(), operation, members: [core.Member { account: core.Account.main(list[0]).id, share: 1 }], backup }
+}
+
+priv fn shared(name: str, members: Vec<(str, u32)>, backup: Vec<core.Backup>) -> core.Level {
+    core.Level { name: name.clone(), operation: .Search, members: [core.Member { account: m.0.clone(), share: m.1 } for m in members], backup: backup.clone() }
+}
+
+priv fn rig() -> Rig {
+    let prices: Vec<Price> = []
+    let accounts: Vec<core.Account> = []
+    for p in core.ProviderId.all() {
+        accounts.push(core.Account.main(p))
+        prices.push(Price { account: core.Account.main(p).id, unit: .Request, nano_usd_per_unit: 5_000_000 })
+    }
+    Rig {
+        cfg: Config {
+            prices, accounts,
+            levels: [
+                level(.Search, "normal", [.Exa, .Octen, .Brave, .You, .Tavily, .Firecrawl, .SerpApi, .BrightData, .Jina]),
+                level(.Fetch, "normal", [.Tavily, .Exa, .You, .Firecrawl, .Jina]),
+                level(.Fetch, "browser", [.Firecrawl]),
+                level(.Crawl, "normal", [.Firecrawl, .Tavily]),
+            ],
+        },
+        fake: std.sync.Shared.new_mutex<core.FakeProviders>(core.FakeProviders {}),
+        mem: std.sync.Shared.new_mutex<core.MemoryState>(core.MemoryState.new()),
+        state: std.sync.Shared.new_mutex<State>(State.new()),
+        searches: Flights.new<Vec<core.SearchHit>>(),
+        fetches: Flights.new<core.FetchedPage>(),
+        door: std.sync.Shared.new_mutex<Door>(Door {}),
+        kept: std.sync.Shared.new_mutex<core.KeptRecords>(core.KeptRecords {}),
+    }
+}
+
+/// Every test also proves that each place, slot and turn to test was given back.
+priv fn drop_rig(move r: Rig) {
+    let Rig { cfg, fake, mem, state, searches, fetches, door, kept } = move r
+    let _ = cfg
+    std.sync.Shared.with_mutex(state) { mut s =>
+        assert s.running.values().all({ n => n == 0 })
+        assert s.testing.is_empty()
+    }
+    assert std.sync.Shared.with_mutex(door) { mut d => d.inside } == 0
+    std.sync.Shared.release_mutex(move door)
+    std.sync.Shared.release_mutex(move kept)
+    std.sync.Shared.release_mutex(move fake)
+    std.sync.Shared.release_mutex(move mem)
+    std.sync.Shared.release_mutex(move state)
+    Flights.release(move searches)
+    Flights.release(move fetches)
+}
+
+priv fn set_cap(cap: u64) needs { core.Store } fails { core.StoreError } {
+    let limits: Vec<core.Limit> = []
+    for p in core.ProviderId.all() {
+        limits.push(core.Limit { account: core.Account.main(p).id, provider: p, unit: .Request, cap, reset: .MonthStart, nano_usd_per_unit: 5_000_000 })
+    }
+    core.Store.set_limits(limits)?
+}
+
+priv fn begin() needs { core.Store, std.sys.Clock.TestControl } fails { core.StoreError } {
+    std.sys.Clock.Test.advance(std.time.millis(JAN_1_2027_MS))
+    set_cap(1_000)?
+}
+
+/// Requests charged to this provider so far.
+priv fn charged(p: core.ProviderId) -> u64 needs { core.Store, std.sys.Clock } fails { core.StoreError } {
+    for q in core.Store.quota(std.sys.Clock.wall().ns / 1_000_000)? {
+        if q.provider == p {
+            return q.used
+        }
+    }
+    0
+}
+
+priv fn hit(p: core.ProviderId) -> std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError> {
+    .Ok(core.Reply { value: [core.fake_hit(p, "https://${p.name()}.com/1", 1)] })
+}
+
+priv fn no<T: std.Storable>(e: core.ProviderError) -> std.Result<core.Reply<T>, core.ProviderError> {
+    .Err(e.clone())
+}
+
+priv fn page(text: str, final_url: str) -> std.Result<core.Reply<core.FetchedPage>, core.ProviderError> {
+    .Ok(core.Reply { value: core.FetchedPage { text: text.clone(), url: "https://a.com", final_url: .Some(final_url.clone()) } })
+}
+
+priv fn aged_page(text: str, age: core.PageAge) -> std.Result<core.Reply<core.FetchedPage>, core.ProviderError> {
+    .Ok(core.Reply { value: core.FetchedPage { text: text.clone(), url: "https://a.com" }, age })
+}
+
+/// These providers, in this order, each promising pages as young as asked.
+priv fn read_live_with(mut r: Rig, list: Vec<core.ProviderId>) {
+    r.cfg.levels = [level(.Fetch, "normal", list)]
+    for p in list {
+        set_caps(r, p) { mut c => c.fetch.min_age_s = .Some(0) }
+    }
+}
+
+priv fn on_search(r: Rig, p: core.ProviderId, answers: Vec<std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError>>) {
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.search.insert(p, answers.clone()) }
+}
+
+priv fn on_fetch(r: Rig, p: core.ProviderId, answers: Vec<std.Result<core.Reply<core.FetchedPage>, core.ProviderError>>) {
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.fetch.insert(p, answers.clone()) }
+}
+
+priv fn set_caps(r: Rig, p: core.ProviderId, change: |mut core.Capabilities| -> ()) {
+    let caps = core.FakeProviders {}.caps
+    change(mut caps)
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.caps_for.insert(p, caps.clone()) }
+}
+
+/// Every provider call so far, in order.
+priv fn calls(r: Rig) -> str {
+    std.sync.Shared.with_mutex(r.fake) { mut f => std.text.join(f.calls, ", ") }
+}
+
+priv fn ask(query: str) -> core.SearchRequest {
+    core.SearchRequest { query: query.clone() }
+}
+
+priv fn only(p: core.ProviderId) -> core.Choice {
+    core.Choice { only_account: .Some(core.Account.main(p).id) }
+}
+
+test "a_preferred_provider_that_works_is_the_only_one_called" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("q"), core.Choice {})?
+        assert a.provider == .Exa
+        assert !a.fallback_used
+        assert calls(r) == "search exa"
+    }
+}
+
+test "a_rate_limited_provider_is_replaced_rested_and_the_reason_shown" {
+    let r = rig()
+    defer drop_rig(move r)
+    let busy = core.ProviderError { kind: .RateLimited, http_status: .Some(429), retry_after_ms: .Some(30_000), message: "slow down" }
+    on_search(r, .Exa, [.Err(busy), hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen), hit(.Octen), hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("one"), core.Choice {})?
+        assert a.provider == .Octen
+        assert a.fallback_used
+        assert a.attempts[0].error == .Some(.RateLimited)
+        assert core.Router.search(ask("two"), core.Choice {})?.skipped.len() == 1
+        assert charged(.Exa)? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(29))
+        assert core.Router.search(ask("three"), core.Choice {})?.provider == .Octen
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert core.Router.search(ask("four"), core.Choice {})?.provider == .Exa
+    }
+}
+
+test "a_rejected_key_turns_the_provider_off_for_every_operation" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.AuthInvalid))])
+    on_search(r, .Octen, [hit(.Octen)])
+    on_fetch(r, .Exa, [page("text", "https://a.com")])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("q"), core.Choice {})?.provider == .Octen
+        std.sys.Clock.Test.advance(std.time.seconds(90 * 86_400))
+        assert (try core.Router.fetch(core.FetchRequest { url: "https://a.com" }, only(.Exa))) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa, search octen"
+    }
+}
+
+test "a_timeout_is_charged_and_never_sent_to_the_same_provider_again" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.ProviderError { kind: .Timeout, message: "timed out", may_have_billed: true })])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(ask("q"), core.Choice {})?
+        assert calls(r) == "search exa, search octen"
+        assert charged(.Exa)? == 1
+        assert a.attempts[0].cost_micro_usd == 5_000
+    }
+}
+
+test "only_never_falls_back" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.ServerError))])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice { only_account: .Some("exa-9") })) is .Err(.Invalid { .. })
+        assert (try core.Router.search(ask("q"), core.Choice { level: "gold" })) is .Err(.Invalid { .. })
+        assert calls(r) == ""
+        assert (try core.Router.search(ask("q"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa"
+    }
+}
+
+test "a_provider_without_quota_or_without_a_limit_is_passed_over" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Octen, [hit(.Octen), hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        core.Store.set_limits([
+            core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 0, reset: .MonthStart, nano_usd_per_unit: 0 },
+            core.Limit { account: "octen-main", provider: .Octen, unit: .Request, cap: 1, reset: .MonthStart, nano_usd_per_unit: 0 },
+        ])?
+        assert core.Router.search(ask("one"), core.Choice {})?.provider == .Octen
+        assert (try core.Router.search(ask("two"), core.Choice {})) is .Err(.AllFailed { .. })
+        assert calls(r) == "search octen"
+    }
+}
+
+test "a_second_account_answers_once_the_first_is_empty_then_the_backups_level_does" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.accounts.push(core.Account { id: "exa-2", provider: .Exa })
+    r.cfg.levels = [
+        core.Level {
+            name: "normal", operation: .Search,
+            members: [core.Member { account: "exa-main", share: 1 }], backup: [.Account(core.Member { account: "exa-2", share: 1 }), .Level("premium")],
+        },
+        level(.Search, "premium", [.Octen]),
+    ]
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa), hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let limits: Vec<core.Limit> = []
+        for (id, p) in [("exa-main", core.ProviderId.Exa), ("exa-2", .Exa), ("octen-main", .Octen)] {
+            limits.push(core.Limit { account: id.clone(), provider: p, unit: .Request, cap: 1, reset: .MonthStart, nano_usd_per_unit: 0 })
+        }
+        core.Store.set_limits(limits)?
+        let _ = core.Router.search(ask("one"), core.Choice {})?
+        let second = core.Router.search(ask("two"), core.Choice {})?
+        assert second.account == "exa-2" && second.level == "normal" && second.skipped == ["exa: no quota left"]
+        let third = core.Router.search(ask("three"), core.Choice {})?
+        assert third.level == "premium" && third.skipped == ["exa: no quota left", "exa-2: no quota left"]
+        assert calls(r) == "search exa, search exa-2, search octen"
+    }
+}
+
+test "no_fetch_quota_leaves_search_on" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_fetch(r, .Octen, [.Err(core.ProviderError { kind: .QuotaExhausted, http_status: .Some(403), message: "payment required" })])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let wanted = core.FetchRequest { url: "https://a.com" }
+        assert (try core.Router.fetch(wanted, only(.Octen))) is .Err(.AllFailed { .. })
+        assert (try core.Router.fetch(wanted, only(.Octen))) is .Err(.AllFailed { .. })
+        assert core.Router.search(ask("q"), only(.Octen))?.provider == .Octen
+        assert calls(r) == "fetch octen, search octen"
+    }
+}
+
+test "a_provider_that_cannot_filter_by_domain_is_skipped_with_a_reason" {
+    let r = rig()
+    defer drop_rig(move r)
+    let caps = core.FakeProviders {}.caps
+    caps.search.include_domains = false
+    std.sync.Shared.with_mutex(r.fake) { mut f => f.caps_for.insert(.Exa, caps.clone()) }
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.search(core.SearchRequest { include_domains: ["a.com"], ..ask("q") }, core.Choice {})?
+        assert a.provider == .Octen
+        assert a.skipped.len() == 1
+        assert a.attempts.len() == 1
+        assert calls(r) == "search octen"
+    }
+}
+
+test "a_saved_answer_is_used_only_for_the_same_request_until_it_expires" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa), hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let choice = only(.Exa)
+        assert core.Router.search(ask("q"), choice)?.cache == .Miss
+        let again = core.Router.search(ask("q"), choice)?
+        assert again.from_cache && again.cache == .Hit && again.account == "exa-main"
+        assert again.attempts.is_empty()
+        assert !core.Router.search(core.SearchRequest { country: .Some("IN"), ..ask("q") }, choice)?.from_cache
+        assert core.Router.search(core.SearchRequest { force_refresh: true, ..ask("q") }, choice)?.cache == .Skipped
+        assert charged(.Exa)? == 3
+        std.sys.Clock.Test.advance(std.time.seconds(3_601))
+        assert (try core.Router.search(ask("q"), choice)) is .Err(.AllFailed { .. })
+    }
+}
+
+test "a_saved_answer_for_one_mode_is_not_used_for_another" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa)])
+    on_fetch(r, .Exa, [page("text", "https://a.com"), page("text", "https://a.com")])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let lite = core.SearchRequest { mode: .Some("lite"), ..ask("q") }
+        assert !core.Router.search(lite, only(.Exa))?.from_cache
+        assert !core.Router.search(ask("q"), only(.Exa))?.from_cache
+        assert core.Router.search(lite, only(.Exa))?.from_cache
+        let plain = core.FetchRequest { url: "https://a.com" }
+        assert !core.Router.fetch(core.FetchRequest { mode: .Some("lite"), ..plain.clone() }, only(.Exa))?.from_cache
+        assert !core.Router.fetch(plain, only(.Exa))?.from_cache
+    }
+}
+
+test "a_saved_copy_gets_older" {
+    let r = rig()
+    defer drop_rig(move r)
+    for (p, age) in [(core.ProviderId.Exa, core.PageAge.Live), (.Octen, .UpTo { seconds: 600 }), (.Brave, .Unknown)] {
+        on_search(r, p, [.Ok(core.Reply { value: [core.fake_hit(p, "https://a.com", 1)], age })])
+    }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for p in [core.ProviderId.Exa, .Octen, .Brave] {
+            let _ = core.Router.search(ask("q"), only(p))?
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(90))
+        assert core.Router.search(ask("q"), only(.Exa))?.age == .UpTo { seconds: 90 }
+        assert core.Router.search(ask("q"), only(.Octen))?.age == .UpTo { seconds: 690 }
+        assert core.Router.search(ask("q"), only(.Brave))?.age == .Unknown
+    }
+}
+
+test "a_saved_fallback_answer_is_not_used_for_only" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.Refused)), hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("q"), core.Choice {})?.provider == .Octen
+        assert core.Router.search(ask("q"), only(.Exa))?.provider == .Exa
+    }
+}
+
+test "a_private_final_url_drops_the_page_and_stops_the_call" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_fetch(r, .Tavily, [page("secret", "http://evil.internal/token")])
+    on_fetch(r, .Exa, [page("text", "https://a.com")])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.NoEvil, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let result = try core.Router.fetch(core.FetchRequest { url: "https://a.com" }, core.Choice {})
+        assert result is .Err(.AllFailed { .. })
+        assert !"$result".contains("evil")
+        assert calls(r) == "fetch tavily"
+        assert charged(.Tavily)? == 1
+    }
+}
+
+test "a_crawl_is_charged_its_total_once_it_is_done_or_its_estimate_when_cancelled" {
+    let r = rig()
+    defer drop_rig(move r)
+    std.sync.Shared.with_mutex(r.fake) { mut f =>
+        f.batches = [
+            .Ok(core.Reply { value: core.CrawlBatch { done: false } }),
+            .Err(core.fail_with(.ServerError)),
+            .Ok(core.Reply { value: core.CrawlBatch { done: true }, usage: [core.Usage { unit: .Request, amount: 3, exact: true }] }),
+        ]
+    }
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let wanted = core.CrawlRequest { url: "https://a.com", max_pages: 10 }
+        let .Running { handle } = core.Router.crawl_start(wanted, core.Choice {})?.value else { fail core.GatewayError.Cancelled }
+        assert !core.Router.crawl_poll(handle, .None)?.done
+        assert (try core.Router.crawl_poll(handle, .None)) is .Err(.AllFailed { .. })
+        assert charged(.Firecrawl)? == 10
+        assert core.Router.crawl_poll(handle, .None)?.done
+        assert core.Router.crawl_poll(handle, .None)?.done
+        assert charged(.Firecrawl)? == 3
+        let _ = core.Router.crawl_start(wanted, core.Choice {})?
+        core.Router.crawl_cancel(handle)?
+        assert core.Router.crawl_poll(handle, .None)?.done
+        assert charged(.Firecrawl)? == 13
+    }
+}
+
+test "a_stopping_router_sends_and_reserves_nothing_new_but_still_cancels_a_crawl" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        begin_stop(r.state)
+        let refused = try core.Router.search(ask("q"), core.Choice {})
+        assert refused == .Err(core.GatewayError.AllFailed { attempts: [], skipped: ["exa: the gateway is stopping"] })
+        assert charged(.Exa)? == 0
+        core.Router.crawl_cancel(core.CrawlHandle { account: "firecrawl-main", provider: .Firecrawl, provider_job_id: "fake-job" })?
+        assert calls(r) == "cancel_crawl firecrawl"
+    }
+}
+
+test "max_cost_counts_earlier_attempts_of_the_same_call" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [.Err(core.fail_with(.ServerError))])
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice { max_cost_micro_usd: .Some(9_999) })) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa"
+    }
+}
+
+test "nothing_is_sent_when_the_ledger_does_not_answer" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Store.Stuck, core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice {})) is .Err(.Internal { .. })
+        assert calls(r) == ""
+    }
+}
+
+test "five_dead_pages_do_not_rest_a_provider_or_cost_anything" {
+    let r = rig()
+    defer drop_rig(move r)
+    let dead = core.ProviderError { kind: .Other, http_status: .Some(200), message: "could not read the page" }
+    on_fetch(r, .Tavily, [no(dead), no(dead), no(dead), no(dead), no(dead), page("text", "https://a.com")])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for i in 1..=5 {
+            assert (try core.Router.fetch(core.FetchRequest { url: "https://a.com/$i" }, only(.Tavily))) is .Err(.AllFailed { .. })
+        }
+        assert charged(.Tavily)? == 0
+        assert core.Router.fetch(core.FetchRequest { url: "https://a.com/6" }, only(.Tavily))?.value.text == "text"
+    }
+}
+
+test "five_failures_rest_a_provider_for_a_minute_then_one_call_tests_it" {
+    let r = rig()
+    defer drop_rig(move r)
+    let down = core.fail_with(.ServerError)
+    on_search(r, .Exa, [no(down), no(down), no(down), no(down), no(down), no(down), hit(.Exa)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for i in 1..=8 {
+            assert (try core.Router.search(ask("$i"), only(.Exa))) is .Err(.AllFailed { .. })
+        }
+        assert charged(.Exa)? == 5
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert (try core.Router.search(ask("test fails"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert (try core.Router.search(ask("resting again"), only(.Exa))) is .Err(.AllFailed { .. })
+        assert charged(.Exa)? == 6
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert core.Router.search(ask("back"), only(.Exa))?.provider == .Exa
+    }
+}
+
+test "a_live_page_comes_only_from_a_provider_that_promises_one" {
+    let r = rig()
+    defer drop_rig(move r)
+    set_caps(r, .Tavily) { mut c => c.fetch.min_age_s = .None }
+    set_caps(r, .Exa) { mut c => c.fetch.min_age_s = .Some(600) }
+    set_caps(r, .You) { mut c => c.fetch.min_age_s = .Some(0) }
+    on_fetch(r, .Exa, [aged_page("text", .UpTo { seconds: 600 })])
+    on_fetch(r, .You, [aged_page("text", .Live)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let live = core.Router.fetch(core.FetchRequest { url: "https://a.com/1", force_refresh: true }, core.Choice {})?
+        assert live.provider == .You
+        assert live.skipped == ["tavily: cannot promise a page this young", "exa: cannot promise a page this young"]
+        let recent = core.FetchRequest { url: "https://a.com/2", max_age_s: .Some(600) }
+        assert core.Router.fetch(recent, core.Choice {})?.provider == .Exa
+        assert calls(r) == "fetch you, fetch exa"
+    }
+}
+
+test "a_page_of_unknown_age_is_passed_over_when_an_age_is_asked_for" {
+    let r = rig()
+    defer drop_rig(move r)
+    read_live_with(mut r, [.Exa, .You])
+    on_fetch(r, .Exa, [aged_page("a much longer old text", .Unknown)])
+    on_fetch(r, .You, [aged_page("new", .Live)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let a = core.Router.fetch(core.FetchRequest { url: "https://a.com", max_age_s: .Some(600) }, core.Choice {})?
+        assert a.provider == .You && a.age == .Live && a.not_applied.is_empty()
+        assert charged(.Exa)? == 1 && charged(.You)? == 1
+    }
+}
+
+test "when_every_page_is_too_old_the_best_is_given_unless_a_live_one_was_asked_for" {
+    let r = rig()
+    defer drop_rig(move r)
+    read_live_with(mut r, [.Exa, .You])
+    on_fetch(r, .Exa, Vec.filled(3, aged_page("short", .Unknown)))
+    on_fetch(r, .You, Vec.filled(3, aged_page("the longer text", .UpTo { seconds: 700 })))
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let wanted = core.FetchRequest { url: "https://a.com" }
+        let a = core.Router.fetch(core.FetchRequest { max_age_s: .Some(600), ..wanted.clone() }, core.Choice {})?
+        assert a.provider == .You && a.age == .UpTo { seconds: 700 } && a.not_applied == ["max_age_s"]
+        for live in [core.FetchRequest { force_refresh: true, ..wanted.clone() }, core.FetchRequest { max_age_s: .Some(0), ..wanted.clone() }] {
+            let got = try core.Router.fetch(live, core.Choice {})
+            let .Err(.AllFailed { attempts, .. }) = got else { fail core.GatewayError.Cancelled }
+            assert attempts.len() == 2
+            assert attempts.all({ x => x.error == .Some(.Refused) && x.message == "only an older copy is available" })
+        }
+        assert charged(.Exa)? == 3 && charged(.You)? == 3
+    }
+}
+
+test "a_saved_page_counts_for_a_wanted_age_only_when_its_own_age_is_known_and_low_enough" {
+    let r = rig()
+    defer drop_rig(move r)
+    read_live_with(mut r, [.Exa])
+    on_fetch(r, .Exa, [aged_page("old", .Unknown), aged_page("new", .Live), aged_page("newer", .Live)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let plain = core.FetchRequest { url: "https://a.com" }
+        let recent = core.FetchRequest { max_age_s: .Some(600), ..plain.clone() }
+        let _ = core.Router.fetch(plain, core.Choice {})?
+        assert core.Router.fetch(plain, core.Choice {})?.from_cache
+        assert core.Router.fetch(recent, core.Choice {})?.value.text == "new"
+        std.sys.Clock.Test.advance(std.time.seconds(600))
+        assert core.Router.fetch(recent, core.Choice {})?.from_cache
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert core.Router.fetch(recent, core.Choice {})?.value.text == "newer"
+    }
+}
+
+test "the_call_after_the_hourly_limit_goes_to_the_next_provider_until_the_hour_has_passed" {
+    let r = rig()
+    defer drop_rig(move r)
+    set_caps(r, .Exa) { mut c =>
+        c.search.per_minute = .Some(100)
+        c.search.per_hour = .Some(50)
+    }
+    on_search(r, .Exa, Vec.filled(51, hit(.Exa)))
+    on_search(r, .Octen, [hit(.Octen)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        for i in 1..=50 {
+            assert core.Router.search(ask("$i"), core.Choice {})?.provider == .Exa
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(120))
+        assert core.Router.search(ask("51"), core.Choice {})?.provider == .Octen
+        std.sys.Clock.Test.advance(std.time.seconds(3_600))
+        assert core.Router.search(ask("52"), core.Choice {})?.provider == .Exa
+    }
+}
+
+test "four_failing_providers_do_not_fail_the_call" {
+    let r = rig()
+    defer drop_rig(move r)
+    for p in [core.ProviderId.Exa, .Octen, .Brave, .You] {
+        on_search(r, p, [.Err(core.fail_with(.ServerError))])
+    }
+    on_search(r, .Tavily, [hit(.Tavily)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("q"), core.Choice {})?.provider == .Tavily
+    }
+}
+
+test "a_paid_reply_is_given_and_turns_the_provider_off_for_every_operation_until_the_month_turns" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.limits = [core.Limit { account: "exa-main", provider: .Exa, unit: .Request, cap: 1_000, reset: .MonthStart, nano_usd_per_unit: 0 }]
+    on_search(r, .Exa, [.Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com", 1)], paid: true }), hit(.Exa)])
+    on_search(r, .Octen, [hit(.Octen), hit(.Octen)])
+    on_fetch(r, .Exa, [page("text", "https://a.com")])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert core.Router.search(ask("one"), core.Choice {})?.provider == .Exa
+        assert core.Router.search(ask("two"), core.Choice {})?.provider == .Octen
+        let refused = try core.Router.fetch(core.FetchRequest { url: "https://a.com" }, only(.Exa))
+        assert refused == .Err(core.GatewayError.AllFailed { attempts: [], skipped: ["exa: stopped after a charged call"] })
+        assert calls(r) == "search exa, search octen"
+        std.sys.Clock.Test.advance(std.time.seconds(31 * 86_400 - 1))
+        assert core.Router.search(ask("three"), core.Choice {})?.provider == .Octen
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert core.Router.search(ask("four"), core.Choice {})?.provider == .Exa
+    }
+}
+
+test "a_connect_failure_is_retried_once_and_a_call_stops_at_the_attempt_limit" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.max_attempts = 3
+    let unreachable = core.fail_with(.ConnectFailed)
+    on_search(r, .Exa, [no(unreachable), no(unreachable), hit(.Exa)])
+    on_search(r, .Octen, [no(unreachable), hit(.Octen)])
+    on_search(r, .Brave, [hit(.Brave)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        assert (try core.Router.search(ask("q"), core.Choice {})) is .Err(.AllFailed { .. })
+        assert calls(r) == "search exa, search exa, search octen"
+        assert charged(.Exa)? == 0
+    }
+}
+
+test "identical_calls_at_the_same_moment_share_one_provider_call_and_one_cost" {
+    let r = rig()
+    defer drop_rig(move r)
+    on_search(r, .Exa, [hit(.Exa), hit(.Exa)])
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    let mine = core.Choice { caller: "a", trace_id: "1", cancel: .Some(cancel) }
+    let theirs = core.Choice { caller: "b", trace_id: "2" }
+    provide { std.Log.Null, std.sys.Clock.Live, std.tasks.PoolTasks, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Slow, core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        set_cap(1_000)?
+        scope {
+            let one = fork { try core.Router.search(ask("q"), mine) }
+            let two = fork { try core.Router.search(ask("q"), theirs) }
+            let first = one.join_ok()
+            let second = two.join_ok()
+            let (a, b) = (first?, second?)
+            assert a.attempts[0].cost_micro_usd + b.attempts[0].cost_micro_usd == 5_000
+        }
+        assert calls(r) == "search exa"
+    }
+}
+
+test "bright_data_gets_its_45_seconds_when_named_or_in_a_job_even_though_time_passes_first" {
+    let r = rig()
+    defer drop_rig(move r)
+    r.cfg.levels = [level(.Search, "normal", [.BrightData])]
+    on_search(r, .BrightData, [hit(.BrightData), hit(.BrightData), hit(.BrightData)])
+    let log = std.sync.Shared.new_mutex<Vec<(bool, u64)>>([])
+    defer std.sync.Shared.release_mutex(move log)
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.Providers.Timed(log), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        std.sys.Clock.Test.set_step(std.time.millis(10))
+        let _ = core.Router.search(ask("named"), only(.BrightData))?
+        let _ = core.Router.search(ask("job"), core.Choice { job_id: .Some("j") })?
+        let _ = core.Router.search(ask("automatic"), core.Choice {})?
+        assert std.sync.Shared.with_mutex(log) { mut l => l.clone() } == [(true, 45_000), (true, 45_000), (false, 15_000)]
+    }
+}
+
+priv fn hit_with(pages: Vec<core.SearchPage>) -> std.Result<core.Reply<Vec<core.SearchHit>>, core.ProviderError> {
+    .Ok(core.Reply { value: [core.fake_hit(.Exa, "https://a.com/1", 1)], pages: pages.clone() })
+}
+
+priv fn text_of(url: str, complete: bool) -> core.SearchPage {
+    core.SearchPage { url: url.clone(), text: "text from the search", complete }
+}
+
+test "a_page_whose_text_came_with_a_search_needs_no_call_until_it_is_really_read" {
+    let r = rig()
+    defer drop_rig(move r)
+    read_live_with(mut r, [.Exa])
+    r.cfg.levels.push(level(.Search, "normal", [.Exa]))
+    on_search(r, .Exa, [hit_with([text_of("https://a.com/1?utm_source=x", true)]), hit_with([text_of("https://a.com/1", true)])])
+    on_fetch(r, .Exa, [aged_page("young", .Live), aged_page("live", .Live)])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.AllowAll, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let _ = core.Router.search(ask("one"), core.Choice {})?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        let plain = core.FetchRequest { url: "https://a.com/1" }
+        let saved = core.Router.fetch(plain, core.Choice {})?
+        assert saved.value.text == "text from the search" && saved.cache == .FromSearch && saved.from_cache
+        assert saved.age == .Unknown && saved.attempts.is_empty() && saved.provider == .Exa
+        assert calls(r) == "search exa"
+        let young = core.Router.fetch(core.FetchRequest { max_age_s: .Some(3_600), ..plain.clone() }, core.Choice {})?
+        assert young.value.text == "young" && young.cache == .Expired
+        assert core.Router.fetch(core.FetchRequest { force_refresh: true, ..plain.clone() }, core.Choice {})?.value.text == "live"
+        let _ = core.Router.search(ask("two"), core.Choice {})?
+        let read = core.Router.fetch(plain, core.Choice {})?
+        assert read.value.text == "live" && read.cache == .Hit
+        assert calls(r) == "search exa, fetch exa, fetch exa, search exa"
+    }
+}
+
+test "a_cut_text_and_a_private_or_signed_link_from_a_search_are_not_saved" {
+    let r = rig()
+    defer drop_rig(move r)
+    let urls: Vec<str> = ["https://a.com/cut", "http://private.lan/a", "https://a.com/f?signature=abc", "https://a.com/3"]
+    on_search(r, .Exa, [hit_with([text_of(url, url != "https://a.com/cut") for url in urls])])
+    provide { std.Log.Null, std.sys.Clock.Test, core.Store.Memory(r.mem), core.Providers.Fake(r.fake), core.UrlGuard.PublicOnly, core.Places.Watched(r.door), core.Telemetry.Kept(r.kept), core.Router.Live(r.cfg, r.state, r.searches, r.fetches) } {
+        begin()?
+        let _ = core.Router.search(ask("q"), core.Choice {})?
+        for url in urls[0..3] {
+            assert (try core.Router.fetch(core.FetchRequest { url: url.clone() }, core.Choice {})) is .Err(.AllFailed { .. })
+        }
+        assert core.Router.fetch(core.FetchRequest { url: "https://a.com/3" }, core.Choice {})?.cache == .FromSearch
+    }
+}

@@ -18,11 +18,13 @@ rm live_check.bin
 ./live_check.bin firecrawl crawl https://example.com --pages 3 --depth 1 --cancel
 ./live_check.bin tavily crawl-once https://example.com --pages 3 --depth 1
 ./live_check.bin tavily quota
+./live_check.bin exa quota --account exa-2
 ```
 
 - Bright Data needs a SERP zone named `gateway_serp` in your account.
-- Providers: exa, octen, tavily, brave, you, jina, serpapi, brightdata, firecrawl.
-- `--force-refresh` and `--max-age SECONDS` work for search and fetch. Repeat `--include` or `--exclude` for more domains.
+- Providers: exa, octen, tavily, brave, you, jina, serpapi, brightdata, firecrawl, parallel, keenable.
+- `--force-refresh` and `--max-age SECONDS` work for search and fetch, and so does `--mode NAME`, the provider's own variant. Repeat `--include` or `--exclude` for more domains.
+- `--account ID` uses another key of the provider: `exa-2` is `EXA_2_API_KEY` in `.env`. Left out, it is `<provider>-main`, which is `EXA_API_KEY`.
 - Defaults: 3 results, 3 pages, depth 2. More than 10 results, 3 pages or depth 2 is refused.
 - A search is sent with `patient: false`; `--patient` allows the slower options.
 - `crawl --cancel` starts the crawl and cancels it at once. Without a reported cost, the estimate is logged.

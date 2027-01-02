@@ -1,10 +1,10 @@
 namespace core
 
 @derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
-pub enum ProviderId { Exa, Octen, Tavily, Brave, You, Jina, SerpApi, BrightData, Firecrawl }
+pub enum ProviderId { Exa, Octen, Tavily, Brave, You, Jina, SerpApi, BrightData, Firecrawl, Parallel, Keenable }
 
 pub fn ProviderId.all() -> Vec<ProviderId> {
-    [.Exa, .Octen, .Tavily, .Brave, .You, .Jina, .SerpApi, .BrightData, .Firecrawl]
+    [.Exa, .Octen, .Tavily, .Brave, .You, .Jina, .SerpApi, .BrightData, .Firecrawl, .Parallel, .Keenable]
 }
 
 pub fn ProviderId.name(p: ProviderId) -> str {
@@ -18,6 +18,8 @@ pub fn ProviderId.name(p: ProviderId) -> str {
         .SerpApi => "serpapi",
         .BrightData => "brightdata",
         .Firecrawl => "firecrawl",
+        .Parallel => "parallel",
+        .Keenable => "keenable",
     }
 }
 
@@ -30,11 +32,37 @@ pub fn ProviderId.parse(text: str) -> Option<ProviderId> {
     .None
 }
 
+/// One key of a provider, with its own limits, balance and state. Several accounts may share a provider.
+@derive(std.Eq, std.Hash, std.Show, std.Json)
+pub struct Account {
+    /// 1 to 40 of `a-z`, `0-9` and `-`, unique.
+    pub id: str,
+    pub provider: ProviderId,
+}
+
+/// `<provider>-main`: what every row, settings file and saved crawl from before accounts belongs to.
+pub fn Account.main(p: ProviderId) -> Account {
+    Account { id: "${p.name()}-main", provider: p }
+}
+
+pub fn Account.is_main(a: Account) -> bool {
+    a.id == Account.main(a.provider).id
+}
+
+pub fn Account.parse_id(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let known = bytes.all({ b => (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 })
+    if text.is_empty() || text.len() > 40 || !known { .None } else { .Some(text.clone()) }
+}
+
 @derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
 pub enum Operation { Search, Fetch, Map, Crawl }
 
+/// Credits are counted in thousandths, because some calls cost a part of one.
 @derive(std.Eq, std.Hash, std.Show, std.Json, Copy)
-pub enum Unit { MicroUsd, Credit, Request, Token }
+pub enum Unit { MicroUsd, MilliCredit, Request, Token }
+
+pub const MILLI_PER_CREDIT: u64 = 1_000
 
 @derive(std.Eq, std.Show, std.Json, Copy)
 pub struct Usage {
@@ -55,15 +83,14 @@ pub struct SearchRequest {
     pub max_age_s: Option<u64> = .None,
     pub force_refresh: bool = false,
     pub timeout_ms: u64 = 15_000,
-    /// The caller named this provider, or a background job is waiting: slower options are allowed.
+    /// The caller named this account, or a background job is waiting: slower options are allowed.
     pub patient: bool = false,
+    /// The provider's own variant, such as `lite`. An adapter fails `BadRequest` for one it does not know.
+    pub mode: Option<str> = .None,
 }
 
-/// Another provider that returned the same page, and where it ranked it.
-@derive(std.Eq, std.Show, std.Json, Copy)
-pub struct SeenBy {
-    pub provider: ProviderId,
-    pub rank: u32,
+pub fn Usage.credits(whole: u64, exact: bool) -> Usage {
+    Usage { unit: .MilliCredit, amount: whole.saturating_mul(MILLI_PER_CREDIT), exact }
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -74,7 +101,6 @@ pub struct SearchHit {
     pub published_at: Option<str> = .None,
     pub rank: u32,
     pub provider: ProviderId,
-    pub also: Vec<SeenBy> = [],
 }
 
 @derive(std.Eq, std.Show, std.Json, Copy)
@@ -88,6 +114,7 @@ pub struct FetchRequest {
     pub max_age_s: Option<u64> = .None,
     pub force_refresh: bool = false,
     pub timeout_ms: u64 = 15_000,
+    pub mode: Option<str> = .None,
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -109,10 +136,41 @@ pub struct CrawlRequest {
     pub timeout_ms: u64 = 15_000,
 }
 
-@derive(std.Eq, std.Show, std.Json)
+/// A crawl is polled and cancelled with the key of the account that started it.
+@derive(std.Eq, std.Show)
 pub struct CrawlHandle {
+    pub account: str,
     pub provider: ProviderId,
     pub provider_job_id: str,
+}
+
+/// Handles saved before accounts existed have no `account`.
+@derive(std.Json)
+priv struct SavedHandle {
+    account: str = "",
+    provider: ProviderId,
+    provider_job_id: str,
+}
+
+priv fn SavedHandle.handle(s: SavedHandle) -> CrawlHandle {
+    let account = if s.account.is_empty() { Account.main(s.provider).id } else { s.account.clone() }
+    CrawlHandle { account, provider: s.provider, provider_job_id: s.provider_job_id.clone() }
+}
+
+impl std.Json for CrawlHandle {
+    fn to_json(x: CrawlHandle, mut out: [u8], mut at: u64) {
+        let saved = SavedHandle { account: x.account.clone(), provider: x.provider, provider_job_id: x.provider_job_id.clone() }
+        std.Json.to_json(saved, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> CrawlHandle fails { std.json.Bad } {
+        CrawlHandle.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> CrawlHandle fails { std.json.Bad } {
+        SavedHandle.from_json_at(bytes, mut at, depth)?.handle()
+    }
+    fn absent() -> CrawlHandle fails { std.json.Bad } {
+        SavedHandle.absent()?.handle()
+    }
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -120,6 +178,26 @@ pub struct CrawlBatch {
     pub pages: Vec<FetchedPage> = [],
     pub done: bool,
     pub cursor: Option<str> = .None,
+}
+
+/// How old the returned copy can be.
+@derive(std.Eq, std.Show, std.Json, Copy)
+pub enum PageAge {
+    Live,
+    UpTo { seconds: u64 },
+    Unknown,
+}
+
+/// Page text that came with a search.
+@derive(std.Eq, std.Show)
+pub struct SearchPage {
+    pub url: str,
+    pub text: str,
+    pub title: Option<str> = .None,
+    pub published_at: Option<str> = .None,
+    pub age: PageAge = .Unknown,
+    /// True only when the provider's reply proves that nothing was cut off.
+    pub complete: bool = false,
 }
 
 /// What one provider call returned. `usage` is empty when the provider reported no cost.
@@ -134,6 +212,11 @@ pub struct Reply<T> {
     pub not_applied: Vec<str> = [],
     pub dropped: u32 = 0,
     pub maybe_provider_cached: bool = false,
+    pub age: PageAge = .Unknown,
+    /// The provider says this call was not covered by the free part.
+    pub paid: bool = false,
+    /// Only from a search, and only when the text cost nothing extra.
+    pub pages: Vec<SearchPage> = [],
 }
 
 @derive(std.Eq, std.Show, std.Json, Copy)
@@ -159,6 +242,8 @@ pub struct ProviderError {
     /// Never contains a key or a URL with a key in it.
     pub message: str,
     pub may_have_billed: bool = false,
+    /// What the provider says the failed call cost. Empty when it says nothing.
+    pub usage: Vec<Usage> = [],
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -172,7 +257,11 @@ pub struct OpCaps {
     pub language: bool = false,
     pub max_results: u32 = 10,
     pub max_parallel: u32 = 4,
+    pub per_second: Option<u32> = .None,
     pub per_minute: Option<u32> = .None,
+    pub per_hour: Option<u32> = .None,
+    /// The youngest copy it can promise: 0 is live, `.None` is no promise.
+    pub min_age_s: Option<u64> = .None,
     /// The provider's crawl can be polled, resumed and cancelled.
     pub resumable: bool = false,
 }
@@ -204,14 +293,17 @@ pub enum Reset {
     Once { at_ms: i64 },
 }
 
-@derive(std.Eq, std.Show, std.Json, Copy)
+@derive(std.Eq, std.Show, std.Json)
 pub struct Limit {
+    pub account: str,
     pub provider: ProviderId,
     pub unit: Unit,
     pub cap: u64,
     pub reset: Reset,
     /// 1 USD is 1,000,000,000, because one token can cost less than a micro-dollar.
     pub nano_usd_per_unit: u64,
+    /// What searches and page reads must leave for crawls.
+    pub keep_for_crawl: u64 = 0,
 }
 
 /// Rounded up, and capped instead of overflowing.
@@ -229,6 +321,30 @@ pub struct OfficialQuota {
     pub remaining: u64,
     pub used: Option<u64> = .None,
     pub resets_at_ms: Option<i64> = .None,
+}
+
+/// One member of a level. `share` is its weight among the members that can be used now.
+@derive(std.Eq, std.Show)
+pub struct Member {
+    pub account: str,
+    pub mode: Option<str> = .None,
+    pub share: u32,
+}
+
+/// Used in order, only when no member can be.
+@derive(std.Eq, std.Show)
+pub enum Backup {
+    Account(Member),
+    /// Every member and backup of another level of the same operation.
+    Level(str),
+}
+
+@derive(std.Eq, std.Show)
+pub struct Level {
+    pub name: str,
+    pub operation: Operation,
+    pub members: Vec<Member>,
+    pub backup: Vec<Backup> = [],
 }
 
 /// Everything an adapter needs besides the request.

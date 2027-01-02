@@ -1,0 +1,339 @@
+namespace gatewayd
+
+/// A run of ordinary lines longer than this is split, so a page without empty lines still has passages.
+priv const PROSE_BYTES: u64 = 1_000
+priv const MAX_HEADINGS: u64 = 30
+priv const HEADING_CHARS: u64 = 100
+priv const LEAST_CUT: u64 = 300
+
+priv struct Heading { at: u64, text: str }
+
+/// `from` and `to` are bytes, `at` is the same place as `from` in characters.
+@derive(std.Copy)
+priv struct Block { from: u64, to: u64, at: u64, heading: Option<u64> }
+
+priv struct Layout { blocks: Vec<Block>, headings: Vec<Heading> }
+
+priv struct Word { text: str, from: u64, to: u64 }
+
+/// The best place for the wanted words in one block.
+@derive(std.Copy)
+priv struct Match { block: u64, phrase: bool, words: u64, spread: u64, from: u64, to: u64 }
+
+priv struct Passage { at: u64, text: str }
+
+pub struct Findings {
+    pub text: str,
+    pub matches: u64,
+    pub shown: u64,
+}
+
+priv fn is_lone(c: std.text.Char) -> bool {
+    (c >= 0x3040 && c <= 0x30FF) || (c >= 0x3400 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0x20000 && c <= 0x3FFFF)
+}
+
+priv fn is_joiner(c: std.text.Char) -> bool { c == 0xAD || c == 0x200C || c == 0x200D }
+
+priv fn push_folded(mut out: str, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Pair(a, b)) => {
+            push_folded(mut out, a)
+            push_folded(mut out, b)
+        },
+        .Some(.Single(a)) => push_folded(mut out, a),
+        .None => if !is_joiner(c) && (c < 0x300 || c > 0x36F) { out.push_char(std.text.fold_char(c)) },
+    }
+}
+
+/// Letter case and accents are gone. Chinese and Japanese have no spaces, so each of their characters is a word.
+priv fn words_in(s: str, from: u64, to: u64) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let word = ""
+    let begin = from
+    let i = from
+    while i < to {
+        let d = std.text.decode_char_bounded(s, i, to)
+        let lone = is_lone(d.c)
+        let inside = !lone && (std.text.is_alphanumeric(d.c) || std.text.mark_kind(d.c) is .Some(_) || (is_joiner(d.c) && !word.is_empty()))
+        if !inside && !word.is_empty() {
+            out.push(Word { text: word.clone(), from: begin, to: i })
+            word.clear()
+        }
+        if lone {
+            let text = ""
+            push_folded(mut text, d.c)
+            out.push(Word { text: move text, from: i, to: i + d.len })
+        } else if inside {
+            if word.is_empty() { begin = i }
+            push_folded(mut word, d.c)
+        }
+        i += std.num.max(d.len, 1)
+    }
+    if !word.is_empty() { out.push(Word { text: move word, from: begin, to }) }
+    out
+}
+
+pub fn has_words(find: str) -> bool { !words_in(find, 0, find.len()).is_empty() }
+
+/// `timeout` also finds `timeouts`.
+priv fn fits(found: str, wanted: str) -> bool {
+    found == wanted || (wanted.len() >= 4 && found.starts_with(wanted))
+}
+
+priv fn is_heading(line: str) -> bool {
+    let n = line.skip_bytes(0, { b => b == '#' })
+    n >= 1 && n <= 6 && n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t')
+}
+
+/// The sign and length of a code fence, or a length of 0. `rest` is what follows it.
+priv struct Fence { sign: u8, size: u64, rest: str }
+
+priv fn fence_of(line: str) -> Fence {
+    if !line.starts_with("```") && !line.starts_with("~~~") { return Fence { sign: 0, size: 0, rest: "" } }
+    let sign = line.byte(0)
+    let size = line.skip_bytes(0, { b => b == sign })
+    Fence { sign, size, rest: line[size..line.len()].trim() }
+}
+
+priv fn line_end(s: str, from: u64) -> u64 { std.text.find_byte_in(s, from, s.len(), '\n') }
+
+priv fn fence_end(page: str, from: u64, open: Fence) -> Option<u64> {
+    let at = from
+    while at < page.len() {
+        let end = line_end(page, at)
+        let f = fence_of(page[at..end].trim())
+        if f.size >= open.size && f.sign == open.sign && f.rest.is_empty() { return .Some(end) }
+        at = end + 1
+    }
+    .None
+}
+
+/// Lists, tables and indented lines stay with the line before them.
+priv fn is_prose(line: str) -> bool {
+    let first = line.byte(0)
+    !(first == ' ' || first == '\t' || first == '|' || first == '-' || first == '*' || first == '+' || first == '>' || std.text.is_ascii_digit(first))
+}
+
+priv fn layout_of(page: str) -> Layout {
+    let blocks: Vec<Block> = []
+    let headings: Vec<Heading> = []
+    let open: Option<Block> = .None
+    let only_heading = false
+    // Shortest fence of each sign that is never closed, so the rest of the page is not read again for every one.
+    let unclosed_tick = std.u64.MAX
+    let unclosed_tilde = std.u64.MAX
+    let at = 0u64
+    let chars = 0u64
+    while at < page.len() {
+        let end = line_end(page, at)
+        let line = page[at..end].trim()
+        let fence = fence_of(line)
+        let closed: Option<u64> = .None
+        if fence.size > 0 && !(fence.sign == '`' && fence.rest.contains("`")) {
+            if fence.size < (if fence.sign == '`' { unclosed_tick } else { unclosed_tilde }) {
+                closed = fence_end(page, end + 1, fence)
+                if closed is .None {
+                    if fence.sign == '`' { unclosed_tick = fence.size } else { unclosed_tilde = fence.size }
+                }
+            }
+        }
+        let heading = is_heading(line)
+        let too_long = false
+        if open is .Some(b) { too_long = end - b.from > PROSE_BYTES && !line.is_empty() && is_prose(page[at..end]) }
+        let ends = heading || (!only_heading && (line.is_empty() || closed is .Some(_) || too_long))
+        if ends {
+            if open is .Some(b) { blocks.push(b) }
+            open = .None
+            only_heading = false
+        }
+        if heading {
+            headings.push(Heading { at: chars, text: line.clone() })
+            only_heading = true
+        }
+        let stop = closed ?? end
+        if !line.is_empty() {
+            let begun = open ?? Block {
+                from: at, to: stop, at: chars, heading: if headings.is_empty() { .None } else { .Some(headings.len() - 1) },
+            }
+            open = .Some(Block { to: stop, ..begun })
+            if !heading { only_heading = false }
+        }
+        if closed is .Some(_) {
+            if open is .Some(b) { blocks.push(b) }
+            open = .None
+        }
+        let next = std.num.min(stop + 1, page.len())
+        chars += char_count(page[at..next])
+        at = next
+    }
+    if open is .Some(b) { blocks.push(b) }
+    Layout { blocks: move blocks, headings: move headings }
+}
+
+priv fn match_in(page: str, number: u64, block: Block, phrase: Vec<Word>, wanted: Vec<str>) -> Option<Match> {
+    let words = words_in(page, block.from, block.to)
+    let hits: Vec<(u64, u64)> = []
+    for w in 0..words.len() {
+        for k in 0..wanted.len() {
+            if fits(words[w].text, wanted[k]) { hits.push((k, w)) }
+        }
+    }
+    if hits.is_empty() { return .None }
+    let seen: Vec<u64> = Vec.filled(wanted.len(), 0)
+    for h in hits { seen[h.0] += 1 }
+    let distinct = 0u64
+    for n in seen { if n > 0 { distinct += 1 } }
+    for h in hits {
+        if h.0 == 0 && follows(words, h.1, phrase) {
+            return .Some(Match { block: number, phrase: true, words: distinct, spread: 0, from: words[h.1].from, to: words[h.1 + phrase.len() - 1].to })
+        }
+    }
+    let inside: Vec<u64> = Vec.filled(wanted.len(), 0)
+    let have = 0u64
+    let left = 0u64
+    let best = (0u64, hits.len() - 1)
+    let spread = std.u64.MAX
+    for right in 0..hits.len() {
+        if inside[hits[right].0] == 0 { have += 1 }
+        inside[hits[right].0] += 1
+        while have == distinct {
+            let wide = hits[right].1 - hits[left].1
+            if wide < spread {
+                spread = wide
+                best = (left, right)
+            }
+            inside[hits[left].0] -= 1
+            if inside[hits[left].0] == 0 { have -= 1 }
+            left += 1
+        }
+    }
+    .Some(Match { block: number, phrase: false, words: distinct, spread, from: words[hits[best.0].1].from, to: words[hits[best.1].1].to })
+}
+
+priv fn follows(words: Vec<Word>, at: u64, phrase: Vec<Word>) -> bool {
+    if phrase.len() > words.len() - at { return false }
+    for i in 0..phrase.len() {
+        if !fits(words[at + i].text, phrase[i].text) { return false }
+    }
+    true
+}
+
+priv fn better(a: Match, b: Match) -> std.Ordering {
+    if a.phrase != b.phrase { return if a.phrase { .Less } else { .Greater } }
+    if a.words != b.words { return b.words.cmp(a.words) }
+    if a.spread != b.spread { return a.spread.cmp(b.spread) }
+    a.block.cmp(b.block)
+}
+
+priv fn step_back(s: str, from: u64, floor: u64, chars: u64) -> u64 {
+    let at = from
+    let n = 0u64
+    while at > floor && n < chars {
+        at = std.text.char_start_before(s, at)
+        n += 1
+    }
+    at
+}
+
+priv fn step_on(s: str, from: u64, limit: u64, chars: u64) -> u64 {
+    let at = from
+    let n = 0u64
+    while at < limit && n < chars {
+        at += std.num.max(std.text.decode_char_bounded(s, at, limit).len, 1)
+        n += 1
+    }
+    at
+}
+
+priv fn last_of(s: str, from: u64, to: u64, sign: u8) -> Option<u64> {
+    let i = to
+    while i > from {
+        i -= 1
+        if s.byte(i) == sign { return .Some(i) }
+    }
+    .None
+}
+
+/// The part of a block around its match, at most `chars` long. Cut between lines, else between words, else between characters.
+priv fn cut(page: str, block: Block, m: Match, chars: u64) -> Passage {
+    let room = std.num.max(chars, 3) - 2
+    let core_chars = std.num.min(char_count(page[m.from..m.to]), room)
+    let from = step_back(page, m.from, block.from, (room - core_chars) / 3)
+    let to = step_on(page, from, block.to, room)
+    if from > block.from {
+        let line = std.text.find_byte_in(page, from, m.from, '\n')
+        let gap = if line < m.from { line } else { std.text.find_byte_in(page, from, m.from, ' ') }
+        if gap < m.from { from = gap + 1 }
+    }
+    if to < block.to {
+        let least = std.num.min(m.to, to)
+        to = last_of(page, least, to, '\n') ?? last_of(page, least, to, ' ') ?? to
+    }
+    Passage {
+        at: block.at + char_count(page[block.from..from]),
+        text: "${if from > block.from { "…" } else { "" }}${page[from..to]}${if to < block.to { "…" } else { "" }}",
+    }
+}
+
+priv fn short_heading(text: str) -> str {
+    let end = step_on(text, 0, text.len(), HEADING_CHARS)
+    if end < text.len() { "${text[0..end]}…" } else { text.clone() }
+}
+
+/// The passages that fit `find` best, in page order and together at most `range.max_chars` long. Without any, the headings of the page.
+pub fn find_passages(page: str, find: str, range: PageRange) -> Findings {
+    let layout = layout_of(page)
+    let phrase = words_in(find, 0, find.len())
+    let wanted: Vec<str> = []
+    for w in phrase {
+        if !wanted.contains(w.text) { wanted.push(w.text.clone()) }
+    }
+    let found: Vec<Match> = []
+    for i in 0..layout.blocks.len() {
+        if layout.blocks[i].at < range.offset { continue }
+        if match_in(page, i, layout.blocks[i], phrase, wanted) is .Some(m) { found.push(m) }
+    }
+    if found.is_empty() { return Findings { text: heading_list(layout.headings, range.max_chars), matches: 0, shown: 0 } }
+    found.sort_by({ a, b => better(a, b) })
+    // One common word out of many says nothing, so a passage needs half as many as the best one.
+    let most = 0u64
+    for m in found { most = std.num.max(most, m.words) }
+    let good = found.filter { m => m.words * 2 >= most }
+    let left = range.max_chars
+    let chosen: Vec<Passage> = []
+    for m in good {
+        let b = layout.blocks[m.block]
+        let heading = if b.heading is .Some(h) { " ${short_heading(layout.headings[h].text)}" } else { "" }
+        if b.heading is .Some(h) && layout.headings[h].at == b.at { heading = "" }
+        // `[offset 1234567]`, the line ends and the empty line between two passages.
+        let extra = char_count(heading) + 20
+        let size = char_count(page[b.from..b.to])
+        let passage = if size + extra <= left {
+            Passage { at: b.at, text: page[b.from..b.to].clone() }
+        } else if size + extra > range.max_chars && left >= extra + LEAST_CUT {
+            cut(page, b, m, std.num.min(left - extra, std.num.max(range.max_chars / 2, LEAST_CUT)))
+        } else {
+            continue
+        }
+        left = left.saturating_sub(char_count(passage.text) + extra)
+        chosen.push(Passage { at: passage.at, text: "[offset ${passage.at}]$heading\n${passage.text}" })
+    }
+    chosen.sort_by({ a, b => a.at.cmp(b.at) })
+    let texts: Vec<str> = []
+    for p in chosen { texts.push(p.text.clone()) }
+    Findings { text: std.text.join(texts, "\n\n"), matches: good.len(), shown: chosen.len() }
+}
+
+priv fn heading_list(headings: Vec<Heading>, max_chars: u64) -> str {
+    let lines: Vec<str> = []
+    let left = max_chars
+    for h in headings {
+        let line = "[offset ${h.at}] ${short_heading(h.text)}"
+        let size = char_count(line) + 1
+        if lines.len() == MAX_HEADINGS || size > left { break }
+        left -= size
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}

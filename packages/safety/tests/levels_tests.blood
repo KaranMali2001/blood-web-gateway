@@ -1,0 +1,101 @@
+namespace safety
+
+priv const SECOND_EXA: str = """
+[accounts.exa-main]
+provider = "exa"
+limits = [{ unit = "usd", period = "month", cap = 10.0, usd_per_unit = 1.0 }]
+[accounts.exa-2]
+provider = "exa"
+limits = [{ unit = "usd", period = "month", cap = 2.5, usd_per_unit = 1.0 }]
+"""
+
+test "a second account of a provider needs only settings" {
+    let secrets = all_keys()
+    secrets.keys.push(("exa-2", "made-up-second"))
+    let s = parse_settings("""
+$SECOND_EXA
+[levels.search.premium]
+members = [{ account = "exa-main", mode = "lite", share = 60 }, { account = "exa-2", mode = "lite", share = 40 }]
+backup = ["parallel-main", "level:normal"]
+""", secrets)?
+    assert s.warnings.is_empty()
+    assert s.accounts.len() == 12
+    let second = s.accounts[1]
+    assert second.account == core.Account { id: "exa-2", provider: .Exa }
+    assert second.off_reason == .None
+    assert second.limits == [core.Limit { account: "exa-2", provider: .Exa, unit: .MicroUsd, cap: 2_500_000, reset: .MonthStart, nano_usd_per_unit: 1_000 }]
+    let .Some(c) = second.config else { fail SetupError.Missing { path: "exa-2" } }
+    assert c.key.expose().to_owned() == "made-up-second"
+    assert s.levels[1] == core.Level {
+        name: "premium", operation: .Search,
+        members: [
+            core.Member { account: "exa-main", mode: .Some("lite"), share: 60 },
+            core.Member { account: "exa-2", mode: .Some("lite"), share: 40 },
+        ],
+        backup: [.Account(core.Member { account: "parallel-main", share: BACKUP_SHARE }), .Level("normal")],
+    }
+}
+
+test "the levels are the ones of the plan" {
+    let found: Vec<str> = []
+    for l in parse_settings("", Secrets.empty())?.levels {
+        let members: Vec<str> = []
+        for m in l.members { members.push("${m.account} ${m.mode.clone() ?? "-"} ${m.share}") }
+        for b in l.backup {
+            members.push(match b { .Account(m) => "then ${m.account}", .Level(n) => "then level $n" })
+        }
+        let work = match l.operation { .Search => "search", .Fetch => "fetch", .Crawl => "crawl", .Map => "map" }
+        found.push("$work ${l.name}: ${std.text.join(members, ", ")}")
+    }
+    assert found == [
+        "search normal: you-main - 55, octen-main - 25, keenable-main - 10, brave-main - 5, tavily-main - 5, then firecrawl-main, then brightdata-main, then jina-main, then serpapi-main",
+        "search premium: parallel-main fast 65, exa-main lite 35, then level normal",
+        "fetch normal: you-main - 50, jina-main - 30, keenable-main - 20, then firecrawl-main, then exa-main, then parallel-main, then tavily-main",
+        "fetch browser: firecrawl-main - 100",
+        "crawl normal: firecrawl-main - 100, then tavily-main",
+    ]
+}
+
+test "wrong accounts and levels stop with the name of the key" {
+    let one = "{ account = \"exa-main\", share = 1 }"
+    let cases: Vec<(str, str)> = [
+        ("[providers.exa]\nenabled = true\n$SECOND_EXA", "providers.exa and accounts.exa-main are both set"),
+        ("[accounts.Exa_2]\nprovider = \"exa\"", "[accounts] must be"),
+        ("[accounts.exa-2]\nlimits = [{ $CREDITS }]", "accounts.exa-2.provider must be one of exa, octen"),
+        ("[accounts.exa-2]\nprovider = \"bing\"", "accounts.exa-2.provider must be one of exa, octen"),
+        ("[accounts.tavily-main]\nprovider = \"exa\"", "accounts.tavily-main has the name of another provider"),
+        ("[levels.search.premium]\nmembers = [{ account = \"exa-main\", share = 0 }]", "levels.search.premium.members.0.share must be"),
+        ("[levels.search.premium]\nmembers = [$one, { account = \"you-main\", share = 1001 }]", "levels.search.premium.members.1.share must be"),
+        ("[levels.search.premium]\nmembers = [{ account = \"exa-main\" }]", "levels.search.premium.members.0.share must be"),
+        ("[levels.fetch.normal]\nmembers = [$one, $one]", "levels.fetch.normal.members.1 repeats"),
+        ("[levels.fetch.normal]\nmembers = [$one]\nbackup = [\"exa-main\"]", "levels.fetch.normal.backup.0 repeats"),
+        ("[levels.search.normal]\nmembers = [{ account = \"exa-9\", share = 1 }]", "levels.search.normal has no usable member"),
+        ("[levels.search.normal]\nmembers = [$one]\nbackup = [\"level:premium\"]", "levels.search.normal.backup leads back"),
+        ("[levels.fetch.browser]\nmembers = [$one]\nbackup = [\"level:browser\"]", "levels.fetch.browser.backup leads back"),
+        ("[levels.search.normal]\nmembers = [\"exa-main\"]", "levels.search.normal.members.0 must be"),
+    ]
+    for c in cases {
+        assert refusal(c.0).starts_with("gateway.toml: ${c.1}")
+    }
+}
+
+test "unknown names are left out and accounts that are off stay" {
+    let s = parse_settings("""
+[accounts.exa-2]
+provider = "exa"
+enabled = false
+[levels.search.normal]
+members = [{ account = "exa-9", share = 5 }, { account = "exa-2", share = 5 }]
+backup = ["nobody", "level:cheap", "jina-main"]
+""", all_keys())?
+    assert s.levels[0].members == [core.Member { account: "exa-2", share: 5 }]
+    assert s.levels[0].backup == [.Account(core.Member { account: "jina-main", share: BACKUP_SHARE })]
+    assert s.accounts[0].off_reason == .Some("turned off in gateway.toml")
+    assert s.warnings == [
+        "unknown account left out: levels.search.normal.members.0",
+        "unknown account left out: levels.search.normal.backup.0",
+        "unknown level left out: levels.search.normal.backup.1",
+        "levels.search.premium is not set and its default names exa-main, which does not exist",
+        "levels.fetch.normal is not set and its default names exa-main, which does not exist",
+    ]
+}

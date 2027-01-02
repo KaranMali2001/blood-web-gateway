@@ -1,0 +1,369 @@
+namespace router
+
+/// How long a call waits for the members of a full level before it goes on to the backups.
+priv const SLOT_WAIT_NS: u64 = 5_000_000_000
+/// An account that failed this recently is used only when no other member is free.
+priv const TROUBLE_NS: u64 = 30_000_000_000
+
+/// A way to make one call: an account, and the provider's variant to ask it for.
+priv struct Seat {
+    account: core.Account,
+    mode: Option<str> = .None,
+    /// The mode in the level, also after a try without it.
+    level_mode: Option<str> = .None,
+    level: str,
+    /// The members of a level have one stage together, and each backup has its own. Stages are used in order.
+    stage: u32,
+    member: bool,
+    /// 0 for a backup.
+    share: u32,
+    why: str,
+    caps: core.OpCaps = core.OpCaps {},
+    expected: Vec<core.Usage> = [],
+    /// Why this request can't use it at all.
+    out: Option<str> = .None,
+}
+
+/// The right to call one account: its slot, its start in the rate windows and its turn to test. Given back with `give_back`.
+priv linear struct Claim {
+    at: u64,
+    account: str,
+    op: core.Operation,
+    since_ns: u64,
+    tests: bool,
+}
+
+priv linear enum Pick {
+    Take { claim: Claim },
+    /// Every account that is left is full, and one can come free in time.
+    Wait,
+    Nothing,
+}
+
+priv enum Standing {
+    Free,
+    /// `free_ns` is how long it stays full at least.
+    Full { why: str, free_ns: u64 },
+    Out { why: str },
+}
+
+priv struct Found {
+    at: Option<u64> = .None,
+    tests: bool = false,
+    wait: bool = false,
+    out: Vec<(u64, str)> = [],
+    full: Vec<(u64, str)> = [],
+}
+
+priv fn next_stage(out: Vec<Seat>) -> u32 {
+    if out.is_empty() { 0 } else { out[out.len() - 1].stage + 1 }
+}
+
+priv fn add_seat(cfg: Config, mut out: Vec<Seat>, level: str, m: core.Member, stage: u32, member: bool, why: str) {
+    if cfg.accounts.find({ a => a.id == m.account }) is .Some(account) {
+        out.push(Seat {
+            account: account.clone(), mode: m.mode.clone(), level_mode: m.mode.clone(), level: level.clone(), stage, member,
+            share: if member { m.share } else { 0 }, why: why.clone(),
+        })
+    }
+}
+
+priv fn add_level(cfg: Config, mut out: Vec<Seat>, mut seen: Vec<str>, op: core.Operation, name: str) {
+    if seen.contains(name) {
+        return
+    }
+    let why = if seen.is_empty() { "share" } else { "next level" }
+    seen.push(name.clone())
+    for l in cfg.levels {
+        if l.operation != op || l.name != name {
+            continue
+        }
+        let stage = next_stage(out)
+        for m in l.members {
+            add_seat(cfg, mut out, name, m, stage, true, why)
+        }
+        for b in l.backup {
+            match b {
+                .Account(m) => add_seat(cfg, mut out, name, m, next_stage(out), false, "backup"),
+                .Level(other) => add_level(cfg, mut out, mut seen, op, other),
+            }
+        }
+    }
+}
+
+priv fn seats_for(cfg: Config, op: core.Operation, browser: bool, c: core.Choice) -> Vec<Seat> {
+    let listed: Vec<Seat> = []
+    let seen: Vec<str> = []
+    add_level(cfg, mut listed, mut seen, level_operation(op), asked_level(browser, c))
+    let .Some(id) = c.only_account else { return listed }
+    let out: Vec<Seat> = []
+    if listed.find({ s => s.account.id == id }) is .Some(s) {
+        out.push(Seat { stage: 0, member: false, why: "named", ..s.clone() })
+    } else {
+        add_seat(cfg, mut out, asked_level(browser, c), core.Member { account: id.clone(), share: 1 }, 0, false, "named")
+    }
+    out
+}
+
+priv fn asked_level(browser: bool, c: core.Choice) -> str {
+    if browser { "browser" } else { c.level.clone() }
+}
+
+/// Takes the next account for this call. The checks and the claim are one step under the lock, so two calls never get the
+/// same last slot.
+priv fn choose(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, mut w: Walk) -> Pick needs { core.Telemetry, std.sys.Clock } {
+    let now_ns = std.sys.Clock.now()
+    let now_ms = wall_ms()
+    let found = std.sync.Shared.with_mutex(state) { mut s => find_seat(cfg, mut s, w, now_ns, now_ms) }
+    for (at, why) in found.out {
+        skip(mut w, at, why)
+    }
+    for (at, why) in found.full {
+        w.full.insert(w.seats[at].account.id.clone(), why.clone())
+    }
+    if found.at is .Some(at) {
+        return .Take { claim: Claim { at, account: w.seats[at].account.id.clone(), op: w.op, since_ns: now_ns, tests: found.tests } }
+    }
+    if w.overflow_ns is .None && !found.full.is_empty() {
+        w.overflow_ns = .Some(overflow_at(w, now_ns))
+    }
+    if found.wait { .Wait } else { .Nothing }
+}
+
+/// A wait takes at most half of the time that is left, so that a backup can still be called.
+priv fn overflow_at(w: Walk, now_ns: u64) -> u64 {
+    let spare_ns = w.deadline_ns.saturating_sub(now_ns).saturating_sub(MIN_LEFT_MS * MS) / 2
+    now_ns.saturating_add(std.num.min(SLOT_WAIT_NS, spare_ns))
+}
+
+priv fn find_seat(cfg: Config, mut s: State, w: Walk, now_ns: u64, now_ms: i64) -> Found {
+    let found = Found {}
+    let overflow_ns = w.overflow_ns ?? overflow_at(w, now_ns)
+    let soonest: Option<u64> = .None
+    let i: u64 = 0
+    while i < w.seats.len() {
+        let stage = w.seats[i].stage
+        let free: Vec<u64> = []
+        let soon = false
+        while i < w.seats.len() && w.seats[i].stage == stage {
+            let at = i
+            i += 1
+            if (w.again ?? at) != at || w.tried.contains(w.seats[at].account.id) {
+                continue
+            }
+            match standing(cfg, s, w, w.seats[at], now_ns, now_ms) {
+                .Free => free.push(at),
+                .Out { why } => found.out.push((at, why.clone())),
+                .Full { why, free_ns } => {
+                    found.full.push((at, why.clone()))
+                    let free_at = now_ns.saturating_add(free_ns)
+                    soonest = .Some(std.num.min(soonest ?? free_at, free_at))
+                    soon = soon || free_at < overflow_ns
+                },
+            }
+        }
+        if !free.is_empty() {
+            let at = pick_one(mut s, w, free, now_ns, now_ms)
+            found.tests = s.claim(w.seats[at], w.op, now_ns)
+            found.at = .Some(at)
+            return found
+        }
+        if soon && now_ns < overflow_ns {
+            found.wait = true
+            return found
+        }
+    }
+    if soonest is .Some(free_at) {
+        found.wait = w.again.is_none() && free_at.saturating_add(MIN_LEFT_MS * MS) <= w.deadline_ns
+    }
+    found
+}
+
+priv fn pick_one(mut s: State, w: Walk, free: Vec<u64>, now_ns: u64, now_ms: i64) -> u64 {
+    let calm = free.filter { at => !s.is_troubled(w.seats[at].account.id, w.op, now_ns) }
+    let list = if calm.is_empty() { free } else { calm }
+    let first = list[0]
+    if !w.seats[first].member || w.again.is_some() {
+        return first
+    }
+    let weighted: Vec<picker.Weighted> = []
+    for at in list {
+        weighted.push(s.weighted(level_operation(w.op), w.seats[at], now_ms))
+    }
+    let key = (level_operation(w.op), w.seats[first].level.clone())
+    let turn = s.turns.remove(key) ?? picker.Turn.new()
+    let picked = turn.pick(weighted, { _m => true })
+    s.turns.insert(key, move turn)
+    list[picked ?? 0]
+}
+
+priv fn weight_key(op: core.Operation, level: str, account: str, mode: Option<str>) -> (core.Operation, str, str, str) {
+    (op, level.clone(), account.clone(), mode.clone() ?? "")
+}
+
+/// An account that got this far has quota, so a saved weight of 0 is from before its renewal. So is any weight once every
+/// record that renews is past its date.
+priv fn State.weighted(s: State, op: core.Operation, seat: Seat, now_ms: i64) -> picker.Weighted {
+    let full = picker.Weighted.full(core.Member { account: seat.account.id.clone(), mode: seat.mode.clone(), share: seat.share })
+    let saved = s.weights.get_cloned(weight_key(op, seat.level, seat.account.id, seat.mode)) ?? 0
+    let renewing = (s.records.get_cloned(seat.account.id) ?? []).filter { r => r.renews_at_ms.is_some() }
+    let renewed = !renewing.is_empty() && renewing.all({ r => (r.renews_at_ms ?? std.i64.MAX) <= now_ms })
+    if saved == 0 || renewed { full } else { picker.Weighted { weight: saved, ..full } }
+}
+
+priv fn State.is_troubled(s: State, account: str, op: core.Operation, now_ns: u64) -> bool {
+    if s.trouble.get_cloned((account.clone(), op)) is .Some(at_ns) { now_ns.saturating_sub(at_ns) < TROUBLE_NS } else { false }
+}
+
+/// True when the call tests an account that rested after repeated failures.
+priv fn State.claim(mut s: State, seat: Seat, op: core.Operation, now_ns: u64) -> bool {
+    let id = seat.account.id.clone()
+    s.running.insert(id.clone(), (s.running.get_cloned(id) ?? 0) + 1)
+    let windows = windows_of(seat.caps)
+    if !windows.is_empty() {
+        let longest = windows[windows.len() - 1].0
+        let recent = s.starts.remove((id.clone(), op)) ?? []
+        recent.retain { t => now_ns.saturating_sub(t) < longest }
+        recent.push(now_ns)
+        s.starts.insert((id.clone(), op), move recent)
+    }
+    let tests = rest_of(s, id, op).failures >= REST_AFTER
+    if tests {
+        s.testing.push((id, op))
+    }
+    tests
+}
+
+priv fn give_back(state: std.sync.Shared<std.sync.Mutex<State>>, move c: Claim) {
+    let Claim { at: _, account, op, since_ns: _, tests } = move c
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.running.insert(account.clone(), (s.running.get_cloned(account) ?? 1).saturating_sub(1))
+        if tests {
+            s.testing.retain { x => x != (account.clone(), op) }
+        }
+    }
+}
+
+priv fn standing(cfg: Config, s: State, w: Walk, seat: Seat, now_ns: u64, now_ms: i64) -> Standing {
+    if seat.out is .Some(why) {
+        return .Out { why: why.clone() }
+    }
+    let id = seat.account.id.clone()
+    let rest = rest_of(s, id, w.op)
+    if rest.off_until_ms > now_ms {
+        let charged = rest.reason == .Some(.QuotaExhausted) && (s.paid.get_cloned(id) ?? 0) > now_ms
+        return .Out { why: if charged { CHARGED.clone() } else { rest_reason(rest.reason) } }
+    }
+    if rest.failures >= REST_AFTER && s.testing.contains((id.clone(), w.op)) {
+        return .Out { why: RESTING.clone() }
+    }
+    if !has_quota(cfg, s, seat, w.op, now_ms) {
+        return .Out { why: NO_QUOTA.clone() }
+    }
+    if w.choice.max_cost_micro_usd is .Some(max) {
+        if too_dear(cfg, id, seat.expected, spent(w), max) is .Some(why) {
+            return .Out { why: why.clone() }
+        }
+    }
+    let recent = s.starts.get_cloned((id.clone(), w.op)) ?? []
+    recent.sort()
+    let full: Option<(u64, str)> = .None
+    for (length, max, name) in windows_of(seat.caps) {
+        let inside = recent.filter { t => now_ns.saturating_sub(t) < length }
+        if inside.len() >= max.to_u64() {
+            let free_ns = if max == 0 { std.u64.MAX } else { inside[inside.len() - max.to_u64()].saturating_add(length).saturating_sub(now_ns) }
+            full = .Some((free_ns, "per-$name limit reached"))
+        }
+    }
+    if full is .Some(f) {
+        return .Full { why: f.1.clone(), free_ns: f.0 }
+    }
+    if (s.running.get_cloned(id) ?? 0) >= seat.caps.max_parallel {
+        return .Full { why: "too many calls running", free_ns: 0 }
+    }
+    .Free
+}
+
+/// The windows an account has a limit for, shortest first: length, calls and name.
+priv fn windows_of(caps: core.OpCaps) -> Vec<(u64, u32, str)> {
+    let out: Vec<(u64, u32, str)> = []
+    for (seconds, limit, name) in [(1u64, caps.per_second, "second"), (60u64, caps.per_minute, "minute"), (3_600u64, caps.per_hour, "hour")] {
+        if limit is .Some(max) {
+            out.push((seconds * SECOND_NS, max, name.clone()))
+        }
+    }
+    out
+}
+
+/// By the last reading, which only saves useless tries: the ledger decides. An account without a reading has quota.
+priv fn has_quota(cfg: Config, s: State, seat: Seat, op: core.Operation, now_ms: i64) -> bool {
+    enough_left(cfg.limits, s.records.get_cloned(seat.account.id) ?? [], op, seat.expected, now_ms)
+}
+
+/// Whether `records`, all of one account, leave room for a call that costs `expected`.
+pub fn enough_left(limits: Vec<core.Limit>, records: Vec<core.QuotaRecord>, op: core.Operation, expected: Vec<core.Usage>, now_ms: i64) -> bool {
+    for r in records {
+        if (r.renews_at_ms ?? std.i64.MAX) <= now_ms {
+            continue
+        }
+        let kept: u64 = 0
+        for l in limits {
+            if l.account == r.account && l.unit == r.unit && (op == .Search || op == .Fetch) {
+                kept = l.keep_for_crawl
+            }
+        }
+        let left = if (r.ends_at_ms ?? std.i64.MAX) <= now_ms { 0 } else { r.left.saturating_sub(kept) }
+        if left < amount_of(expected, r.unit) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn amount_of(usage: Vec<core.Usage>, unit: core.Unit) -> u64 {
+    let sum: u64 = 0
+    for u in usage {
+        if u.unit == unit {
+            sum = sum.saturating_add(u.amount)
+        }
+    }
+    sum
+}
+
+/// Replaces what the router knows of every account's quota and works out the shares. For the start and every 15 minutes.
+pub fn refresh(cfg: Config, state: std.sync.Shared<std.sync.Mutex<State>>, records: Vec<core.QuotaRecord>, now_ms: i64) {
+    let by_account: std.Map<str, Vec<core.QuotaRecord>> = std.Map.new()
+    for r in records {
+        by_account.push_entry(r.account.clone(), r.clone())
+    }
+    let levels: Vec<(core.Operation, str, Vec<picker.Weighted>)> = []
+    let weights: std.Map<(core.Operation, str, str, str), u64> = std.Map.new()
+    for l in cfg.levels {
+        let members: Vec<picker.Weighted> = []
+        for m in l.members {
+            let x = picker.Weighted.paced(m, cfg.limits, records, now_ms)
+            weights.insert(weight_key(l.operation, l.name, x.account, x.mode), x.weight)
+            members.push(move x)
+        }
+        levels.push((l.operation, l.name.clone(), move members))
+    }
+    std.sync.Shared.with_mutex(state) { mut s =>
+        s.records = by_account.clone()
+        s.weights = weights.clone()
+        for (op, name, members) in levels {
+            let turn = s.turns.remove((op, name.clone())) ?? picker.Turn.new()
+            turn.reweigh(members)
+            s.turns.insert((op, name.clone()), move turn)
+        }
+    }
+}
+
+/// Lowers what is left until the next `refresh`.
+priv fn lower(state: std.sync.Shared<std.sync.Mutex<State>>, account: str, usage: Vec<core.Usage>) {
+    std.sync.Shared.with_mutex(state) { mut s =>
+        if s.records.get_cloned(account) is .Some(old) {
+            let records = [core.QuotaRecord { left: r.left.saturating_sub(amount_of(usage, r.unit)), ..r.clone() } for r in old]
+            s.records.insert(account.clone(), move records)
+        }
+    }
+}

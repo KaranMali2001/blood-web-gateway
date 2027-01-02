@@ -1,0 +1,172 @@
+namespace provider_kit
+
+priv fn call_with(move auth: Auth) -> Call {
+    Call { method: .Get, url: "https://api.example.com/v1/search?q=a", auth, timeout_ms: 1_000 }
+}
+
+test "every shared error case maps and hides the key" {
+    for c in error_cases() {
+        if c.name == "broken json" {
+            continue
+        }
+        for auth in [Auth.Bearer, Auth.Query { name: "api_key" }] {
+            provide { http.Client.Stub(stub(c.reply.clone())) } {
+                let e = error_of(try send(test_config(), call_with(auth.clone()), no_special_errors))
+                assert error_problem(c, e) == .None
+            }
+        }
+    }
+}
+
+test "a timeout may have been billed, a failure to connect is not" {
+    let want: Vec<(http.RequestError, bool)> = [
+        (.Timeout { phase: .Header }, true), (.Timeout { phase: .Idle }, true), (.Timeout { phase: .Total }, true),
+        (.Timeout { phase: .Connect }, false), (.Connect { detail: "refused" }, false),
+    ]
+    for w in want {
+        provide { http.Client.Stub(stub(.Err { kind: w.0.clone() })) } {
+            assert error_of(try send(test_config(), call_with(.Bearer), no_special_errors)).may_have_billed == w.1
+        }
+    }
+}
+
+test "a special error wins over the status, also with HTTP 200" {
+    provide { http.Client.Stub(stub(reply(200, "{\"error\":\"out of searches\"}"))) } {
+        let e = error_of(try send(test_config(), call_with(.Bearer), { _, body => if body.contains("out of searches") { .Some(.QuotaExhausted) } else { .None } }))
+        assert e.kind == .QuotaExhausted
+    }
+}
+
+test "the key goes where the provider wants it" {
+    provide { http.Client.Stub(stub(reply(200, "{}"))) } {
+        let _ = send(test_config(), call_with(.Header { name: "x-api-key" }), no_special_errors)?
+        let _ = send(test_config(), call_with(.Query { name: "api_key" }), no_special_errors)?
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.get("x-api-key") == .Some(TEST_KEY)
+        assert sent[1].url == "https://api.example.com/v1/search?q=a&api_key=test-key-Zx91%2F%2B%3D"
+    }
+}
+
+test "base_url replaces only the host" {
+    let cfg = core.ProviderConfig { key: std.Redacted.new("k"), base_url: .Some("http://127.0.0.1:9") }
+    provide { http.Client.Stub(stub(reply(200, "{}"))) } {
+        let _ = send(cfg, call_with(.Bearer), no_special_errors)?
+        assert http.ClientStubCtrl.requests()[0].url == "http://127.0.0.1:9/v1/search?q=a"
+    }
+}
+
+test "domains match whole names only" {
+    assert domain("https://WWW.Example.com:8443/a") == "example.com"
+    assert in_domain("https://docs.example.com/a", "example.com")
+    assert !in_domain("https://badexample.com/a", "example.com")
+    assert domain("not a url") == ""
+}
+
+priv fn hit(url: str) -> core.SearchHit {
+    core.SearchHit { title: "t", url: url.clone(), snippet: "", rank: 9, provider: .Exa }
+}
+
+test "filtering renumbers ranks" {
+    let out = filter_domains([hit("https://a.com/1"), hit("https://b.com/1"), hit("https://x.a.com/2")], ["a.com"], [])
+    assert out.len() == 2
+    assert out[1].rank == 2
+}
+
+test "a wanted domain may be written with www or capitals" {
+    assert in_domain("https://docs.a.com/1", "WWW.A.com")
+    assert filter_domains([hit("https://a.com/1"), hit("https://b.com/1")], ["www.A.com"], []).len() == 1
+    assert filter_domains([hit("https://www.a.com/1"), hit("https://b.com/1")], [], ["www.a.com"]).len() == 1
+}
+
+test "money rounds up" {
+    assert micro_usd(0.007) == 7_000
+    assert micro_usd(0.0000001) == 1
+    assert micro_usd(-1.0) == 0
+}
+
+test "credits keep their fraction" {
+    let want: Vec<(f64, Option<u64>)> = [(0.0, .Some(0)), (0.2, .Some(200)), (1.5, .Some(1_500)), (2.0, .Some(2_000)), (0.0001, .Some(1)), (-1.0, .None)]
+    for w in want {
+        assert milli_credits(w.0) == w.1
+    }
+}
+
+test "long text is cut at a character" {
+    assert clip("héllo", 2) == "h…"
+    assert snippet(" a \n\n b ") == "a b"
+}
+
+test "a key cut by the length limit does not leak in part" {
+    for start in [290u64, 299, 300] {
+        let body: str = ""
+        for _ in 0..start { body.push("x") }
+        body.push("$TEST_KEY tail")
+        provide { http.Client.Stub(stub(reply(500, body))) } {
+            let e = error_of(try send(test_config(), call_with(.Bearer), no_special_errors))
+            assert !e.message.contains(TEST_KEY[0..1])
+            assert e.message.len() <= 303
+        }
+    }
+}
+
+test "days ago is a UTC date" {
+    provide { FixedWall(TEST_WALL_NS) } {
+        assert date_days_ago(0) == "2027-01-01"
+        assert date_days_ago(7) == "2026-12-25"
+        assert date_days_ago(std.u32.MAX) == "1927-01-26"
+    }
+}
+
+@derive(std.Json)
+priv struct Ask {
+    plain: Option<str>,
+    @std.Json(omit_empty) country: Option<str>,
+    exact: bool,
+    @std.Json(omit_empty) text: str,
+    @std.Json(omit_empty) domains: Vec<str>,
+    @std.Json(omit_empty) limit: Option<u32>,
+}
+
+test "a derived request writes None as null unless the field has omit_empty" {
+    let ask = Ask { plain: .None, country: .None, exact: false, text: "", domains: [], limit: .Some(0) }
+    assert std.json.encode(ask) == "{\"plain\":null,\"exact\":false,\"limit\":0}"
+}
+
+test "a request body keeps its order and holds only what was pushed" {
+    let o = std.json.object()
+    o.push("query", json_value("a \"b\""))
+    o.push("count", json_value(3u32))
+    let domains: Vec<str> = ["a.com"]
+    o.push("domains", json_value(domains))
+    o.push("exact", json_value(false))
+    assert o.finish().encode() == "{\"query\":\"a \\\"b\\\"\",\"count\":3,\"domains\":[\"a.com\"],\"exact\":false}"
+}
+
+test "max_bytes applies to one call" {
+    let big: str = "x".repeat(MAX_RESPONSE_BYTES + 1)
+    provide { http.Client.Stub(stub(reply(200, big))) } {
+        let e = error_of(try send(test_config(), call_with(.Bearer), no_special_errors))
+        assert e.kind == .BadReply
+        let call = call_with(.Bearer)
+        call.max_bytes = 2 * MAX_RESPONSE_BYTES
+        assert send(test_config(), call, no_special_errors)?.bytes().len == MAX_RESPONSE_BYTES + 1
+    }
+}
+
+test "google query adds the site terms" {
+    assert google_query("rust async", [], []) == "rust async"
+    assert google_query("q", ["a.com"], []) == "q site:a.com"
+    assert google_query("q", ["a.com", "b.com"], ["c.com", "d.com"]) == "q (site:a.com OR site:b.com) -site:c.com -site:d.com"
+}
+
+test "google recent picks the window and says when it is not exact" {
+    let want: Vec<(u32, Option<str>, bool)> = [
+        (0, .None, true), (1, .Some("qdr:d"), true), (2, .Some("qdr:w"), false), (6, .Some("qdr:w"), false),
+        (7, .Some("qdr:w"), true), (8, .Some("qdr:m"), false), (29, .Some("qdr:m"), false), (30, .Some("qdr:m"), true),
+        (31, .Some("qdr:m"), true), (32, .Some("qdr:y"), false), (364, .Some("qdr:y"), false), (365, .Some("qdr:y"), true),
+        (366, .None, false),
+    ]
+    for w in want {
+        assert google_recent(w.0) == GoogleRecent { tbs: w.1.clone(), exact: w.2 }
+    }
+}

@@ -8,14 +8,9 @@ cd "$root" || exit 1
 part() {
     case $1 in
         build) scripts/b build gatewayd.main -o "$logs/gatewayd" ;;
-        gatewayd_smoke) /bin/bash apps/gatewayd/smoke.sh ;;
-        joined) python3 tests/joined.py "$logs/gatewayd" ;;
-        bridge)
-            if [ -f apps/gatewayd/bridge/smoke.sh ]; then
-                /bin/bash apps/gatewayd/bridge/smoke.sh
-            else
-                echo "SKIP bridge: apps/gatewayd/bridge/smoke.sh does not exist yet"
-            fi ;;
+        gatewayd_smoke) /bin/bash tests/gatewayd/daemon.sh ;;
+        joined) python3 tests/gatewayd/joined.py "$logs/gatewayd" ;;
+        bridge) /bin/bash tests/gatewayd/bridge.sh ;;
         tls) scripts/b build tls_check.main -o "$logs/tls_check" && python3 tests/tls/check.py "$logs/tls_check" ;;
         scripts) python3 scripts/import_keys.py --selftest && python3 evals/compare_search.py selftest ;;
         conformance) /bin/bash tests/conformance/run.sh "$logs/gatewayd" ;;

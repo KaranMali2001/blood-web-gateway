@@ -1,10 +1,12 @@
 # Blood Web Gateway
 
-A local MCP server that gives coding agents such as Claude Code and Codex web search, page reading, research and crawling. It spreads the work over the free plans of nine providers and stops at the limit you set for each.
+A local MCP server that gives coding agents such as Claude Code and Codex web search, page reading, research and crawling. It shares the work among the free plans of eleven providers and stops at the limit you set for each. It needs an Apple Silicon Mac, the Blood compiler and a key from at least one provider. To start, [install the compiler](#install-the-blood-compiler) and then [the gateway](#install-the-gateway).
 
 ![The dashboard, with made-up numbers: quota left in total and for each provider, calls and cost](docs/images/dashboard.png)
 
-When a provider fails or runs out of quota, the gateway asks the next one. Results are cached for a short time, so the same search isn't paid for twice. Long research and crawls run in the background and continue after a restart.
+*The picture is from an earlier version, with nine providers.*
+
+When a provider fails, is busy or runs out of quota, the gateway asks another one. Results are cached for a short time, and equal calls at the same moment share one provider call. Research and crawls run in the background. After a restart they go on, but a step that may already have been paid is not repeated.
 
 ## Before you install
 
@@ -36,7 +38,7 @@ cd blood-web-gateway
 cp .env.example .env
 ```
 
-Put your keys in `.env` and leave the other lines empty. Free plans as of 1 Jan 2027:
+Put your keys in `.env` and leave the other lines empty. Free plans as of 2 Jan 2027:
 
 | Provider | Free plan |
 |---|---|
@@ -44,11 +46,13 @@ Put your keys in `.env` and leave the other lines empty. Free plans as of 1 Jan 
 | [Octen](https://octen.ai/platform) | $5 once |
 | [Tavily](https://app.tavily.com) | 1,000 credits a month |
 | [Brave](https://api-dashboard.search.brave.com/app/keys) | $5 a month, needs a credit card |
-| [You.com](https://you.com/platform) | $10 once, for 90 days |
+| [You.com](https://you.com/platform) | $10 once, and $90 more when you verify the account; each ends after 90 days |
 | [Jina](https://jina.ai/reader/) | 10 million tokens once, non-commercial use |
 | [SerpApi](https://serpapi.com/manage-api-key) | 250 searches a month |
 | [Bright Data](https://brightdata.com/cp/start) | 5,000 requests a month, needs a [SERP API zone](https://docs.brightdata.com/products/serp-api/quickstart) named `gateway_serp` |
 | [Firecrawl](https://www.firecrawl.dev/app/api-keys) | 1,000 credits a month |
+| [Parallel](https://platform.parallel.ai) | $5 a month, needs a credit card that pays for use above it |
+| [Keenable](https://keenable.ai/console) | 100,000 requests a month |
 
 Then build it and start it:
 
@@ -86,18 +90,37 @@ Other clients can run `gatewayd stdio` with its full path, or use the address an
 | `web_job` | Gets or cancels a long research or crawl |
 | `gateway_status` | Shows what works and how much quota is left |
 
-Your agent picks the tools itself. You can ask it to use a certain provider, skip the cache or set a cost limit for a call. [catalog.blood](apps/gatewayd/catalog.blood) lists every option.
+Your agent picks the tools and the gateway picks the provider. You can ask for a `premium` search, a fresh result, or a cost limit for a call. To find a passage in a long page, `web_fetch` takes `find`. Replies are short; `details: true` adds the attempts, the cost and cache data. [catalog.blood](apps/gatewayd/catalog.blood) lists every option.
 
-To see quota, cost and recent calls in your browser, run `~/.local/bin/gatewayd dashboard`.
+To see quota, cost and recent calls in your browser, run `~/.local/bin/gatewayd dashboard`. There you can also change how many calls run at once.
+
+## Who answers a call
+
+- An account is one key with its own limits. You can add a second account of a provider in the settings, if that provider allows it.
+- A level is a list of accounts, each with a share of the calls. Searches have a `normal` and a `premium` level. When no premium account can answer, the normal level does, and the reply says so.
+- An account that uses its monthly quota too fast gets a smaller share. Backups are asked only when no account of the level can answer.
+- 20 calls run at once and 80 more can wait. Callers take turns. A call that finds no place within 15 seconds gets the error `busy` and a time to try again.
+
+## Late results
+
+A client that supports MCP tasks gets a task after 5 seconds and fetches the result when it is ready. Other clients wait for the answer. Research and crawl tasks go on after a restart of the gateway; for a search or a page read, ask again.
+
+Claude Code may not offer task support in every setup. Two settings in `~/.claude/settings.json` turned it on in a test with a small MCP server. They belong to Claude Code, can change with any update and may affect its other work, so it is your choice whether to set them:
+
+```json
+{ "env": { "CLAUDE_CODE_ENTRYPOINT": "sdk-ts", "CLAUDE_AUTO_BACKGROUND_TASKS": "1" } }
+```
 
 ## Settings
 
 Edit `~/.config/blood-web-gateway/gateway.toml`. The [example file](config/gateway.example.toml) explains each setting. Check these first, because the gateway relies on them to stay within your free plans:
 
 - For You.com, Jina and Octen, enter the credit you have left, and the date your You.com credit ends.
-- For SerpApi and Firecrawl, set `day` to the day your plan renews.
+- For SerpApi, Firecrawl and Keenable, set `day` to the day your plan renews.
 
-Then restart the gateway, and check the result with `gateway_status`, because misspelled settings are ignored without a warning:
+The caps in the file follow the free plans, and some are lower on purpose. Change them if your plan is different. The gateway stops an account at its cap. Paid use is off, and no setting turns it on. Settings files of version 1 keep working, but they also keep their old limits: `max_attempts` and `workers` still apply, and Parallel, Keenable and the credits kept for crawls are only used after you copy their lines from the example file.
+
+Then restart the gateway, and check the result with `gateway_status`, because a misspelled setting outside `[accounts.*]` is ignored:
 
 ```sh
 launchctl kickstart -k gui/$(id -u)/local.blood-web-gateway
@@ -108,6 +131,10 @@ The gateway can't see every provider's balance. If you also use a key elsewhere,
 ## Your data
 
 Your queries and page addresses go to the providers that are asked, under your own accounts and their terms. Nothing is sent to this project. Keys, settings, history and cache stay on your Mac, in `~/.config/blood-web-gateway/` and `~/.local/share/blood-web-gateway/`. Research and crawl results stay until you delete the second folder.
+
+The gateway also keeps measurements in `telemetry.sqlite` in that second folder, for 90 days: the tool, a made-up id for the calling client, the accounts tried, times, cost, size and kind of error of each call. It stores no queries, page addresses, page text or keys there, and it sends the file nowhere.
+
+Before you update from version 1, copy the second folder if you may want to go back. The new version changes the database, and version 1 can't use it after that.
 
 To empty the cache, run `~/.local/bin/gatewayd cache clear --all`.
 

@@ -58,17 +58,19 @@ pub struct Link {
     pub published_at: Option<str> = .None,
 }
 
-/// Ranked hits, and how many links were dropped for not being http or https.
+/// Ranked hits, each page once, and how many links were dropped for not being http or https.
 pub fn web_hits(links: Vec<Link>, provider: core.ProviderId) -> (Vec<core.SearchHit>, u32) {
     let hits: Vec<core.SearchHit> = []
     let dropped: u32 = 0
     let rank: u32 = 0
+    let seen: std.Set<str> = std.Set.new()
     for l in links {
         let url = l.url.clone() ?? ""
         if !url.starts_with("https://") && !url.starts_with("http://") {
             dropped = dropped.saturating_add(1)
             continue
         }
+        if !seen.insert(core.page_id(url)) { continue }
         rank = rank.saturating_add(1)
         hits.push(core.SearchHit {
             title: non_empty(l.title) ?? url.clone(),

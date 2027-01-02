@@ -1,0 +1,100 @@
+namespace store
+
+/// Firecrawl: 30 credits settled, 10 of them after the reading, 7 cut off, 5 still open, 2 given back, 40 from before the gateway.
+priv const VERSION_2_ROWS: str = r#"INSERT INTO limits(provider, unit, cap, reset_kind, nano_usd_per_unit, position) VALUES('firecrawl','credit',1000,'month_start',0,0);
+INSERT INTO attempts(id, provider, operation, status, opening_source, created_at_ms, closed_at_ms) VALUES
+  (1,'firecrawl',NULL,'opening','usage.jsonl#1',1798761600000,1798761600000),
+  (2,'firecrawl','fetch','settled',NULL,1798761600001,1798761600002),
+  (3,'firecrawl','fetch','settled',NULL,1798761600003,1798761600020),
+  (4,'firecrawl','crawl','unknown',NULL,1798761600004,1798761600005),
+  (5,'firecrawl','fetch','released',NULL,1798761600005,1798761600006),
+  (6,'firecrawl','fetch','reserved',NULL,1798761600006,NULL),
+  (7,'exa','search','settled',NULL,1798761600007,1798761600008);
+INSERT INTO attempt_usage(attempt_id, unit, estimated, charged, exact) VALUES
+  (1,'credit',0,40,1),(2,'credit',20,20,1),(3,'credit',10,10,1),(4,'credit',7,7,0),(5,'credit',2,0,0),(6,'credit',5,0,0),(7,'micro_usd',7000,7000,1);
+INSERT INTO official_readings(provider, unit, remaining, used, resets_at_ms, read_at_ms) VALUES('firecrawl','credit',600,NULL,NULL,1798761600010);
+INSERT INTO provider_state(provider, operation, failures, off_until_ms, reason) VALUES('exa','search',5,1798761700000,'rate_limited')"#
+
+priv fn make_version_2(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { core.StoreError, sql.Error, std.sys.IoError } {
+    let path = prepare_dir(dir)?
+    provide { sql.sqlite.Open(path, .{}) } {
+        let _ = sql.migrate([
+            sql.Migration { version: 1, name: "initial", up: INITIAL },
+            sql.Migration { version: 2, name: "cache_lookups", up: CACHE_LOOKUPS },
+        ])?
+        sql.exec_script(VERSION_2_ROWS)?
+        let (stored, expires) = (T0, T0 + DAY)
+        let _ = sql"INSERT INTO cache(key, operation, provider, also, url, domain, query, body, body_sha256, size_bytes, stored_at_ms, expires_at_ms) VALUES('small', 'fetch', 'exa', ',', 'https://a.test/small', 'a.test', '', 'kept', '', 516, $stored, $expires)".exec()?
+    }
+}
+
+priv fn check_migrated(dir: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { core.StoreError, sql.Error } {
+    with_store(plain(dir)) { ch => provide { core.Store.Queue(ch) } {
+        core.Store.set_limits([
+            core.Limit { account: "firecrawl-main", provider: .Firecrawl, unit: .MilliCredit, cap: 1_000_000, reset: .MonthStart, nano_usd_per_unit: 0 },
+            core.Limit { account: "exa-main", provider: .Exa, unit: .MicroUsd, cap: 10_000, reset: .MonthStart, nano_usd_per_unit: 1_000 },
+        ])?
+        let views = core.Store.quota(T0 + 30)?
+        assert (views[0].used, views[0].available, views[0].official_remaining, views[0].estimated) == (82_000, 585_000, .Some(600_000), true)
+        assert (views[1].used, views[1].available) == (7_000, 3_000)
+        assert core.Store.provider_state("exa-main", .Search)? == core.ProviderState { failures: 5, off_until_ms: 1_798_761_700_000, reason: .Some(.RateLimited) }
+        assert core.Store.cache_get("small", .None, T0 + 1)?.map({ move e => e.body_json }) == .Some("kept")
+        core.Store.import_opening("usage.jsonl#1", core.Account.main(.Firecrawl), [core.Usage.credits(40, true)], T0)?
+        assert core.Store.quota(T0 + 30)? == views
+    } }?
+}
+
+test "a version 2 database keeps every number when it moves to accounts" {
+    provide { Machine } { with_folder() { dir =>
+        make_version_2(dir)?
+        for _ in 0..2 { check_migrated(dir)? }
+    }? }
+}
+
+test "a database of a later version is refused and stays as it was" {
+    provide { Machine } { with_folder() { dir =>
+        make_version_2(dir)?
+        change(dir, sql"INSERT INTO schema_migrations(version, name, checksum) VALUES(5, 'later', 'x')")?
+        let refused = try {
+            with_store(plain(dir)) { _ => {} }?
+            "opened"
+        } catch {
+            core.StoreError.Failed { message } => message,
+            _ => ?,
+        }
+        assert refused.contains("a later version of the gateway wrote it")
+        assert look<u64>(dir, sql"SELECT COUNT(*) FROM provider_state")? == 1
+    }? }
+}
+
+/// Stops for good before a commit, when everything of the migration is written.
+priv layer StopsAtCommit: sql.Db needs { sql.Db, std.sys.Stdio } {
+    fn commit(_tx_id: u64) fails { sql.Error } {
+        let _ = try std.sys.Stdio.write_out("ready\n")
+        let never = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move never)
+        let _ = never.recv_timeout(30_000_000_000)
+    }
+    ..
+}
+
+priv const MIGRATION_MARK: str = "store-migration-child"
+
+@timeout(ms: 60_000)
+test "a migration killed before its end runs again at the next start" {
+    provide { Machine } {
+        if std.sys.Fs.exists(MIGRATION_MARK)? {
+            let dir = std.sys.Fs.read_text(MIGRATION_MARK)?
+            provide { sql.sqlite.Open("$dir/gateway.sqlite", .{}) } {
+                provide { StopsAtCommit } { prepare_db()? }
+            }
+            return
+        }
+        with_folder() { dir =>
+            make_version_2(dir)?
+            assert kill_child(MIGRATION_MARK, dir)?
+            assert look<str>(dir, sql"SELECT MAX(version) || ' ' || (SELECT COUNT(*) FROM provider_state) FROM schema_migrations")? == "2 1"
+            check_migrated(dir)?
+        }?
+    }
+}
