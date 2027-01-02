@@ -89,7 +89,9 @@ A level says which accounts answer. These are the defaults (setting). The number
 
 ### Late results
 
-A client can say in its request that it supports MCP tasks. When its call isn't done after 5 s (setting, 0 turns it off), it gets a task id and asks for the result later. Such a call may wait 60 s for its place (setting). Other clients wait for the answer. Finished results are kept in memory for 60 minutes and are lost at a restart.
+A client can say in its request that it supports MCP tasks. When its call isn't done after 5 s (setting, 0 turns it off), it gets a task id and asks for the result later. Such a call may wait 60 s for its place (setting). Other clients wait for the answer. Finished results are kept in memory for 60 minutes.
+
+A task of `web_research` or `web_crawl` has the id of its job. Its state and result are also in the database, so the same id still works after a restart and after the 60 minutes, and `web_job` takes it too. Searches and page reads have no job. Their tasks are lost at a restart. A task that was asked to cancel stays cancelled, even if its job was just finishing.
 
 ### Failures
 

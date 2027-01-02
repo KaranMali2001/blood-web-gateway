@@ -6,6 +6,7 @@ priv const T0: i64 = 1_798_761_600_000
 priv struct Script {
     hits: std.Map<str, Vec<core.SearchHit>> = std.Map.new(),
     pages: std.Map<str, str> = std.Map.new(),
+    moved: std.Map<str, str> = std.Map.new(),
     starts: Vec<core.CrawlStart> = [],
     polls: Vec<core.CrawlBatch> = [],
     maps: Vec<Vec<str>> = [],
@@ -121,7 +122,7 @@ priv layer Stage(first: Script): core.Router, Scene needs { core.Store, std.sys.
         let row = reserve(.Tavily, first.cost, choice.job_id)
         let s = note_paid(script, flag, "fetch ${req.url}", choice)
         let .Some(text) = s.pages.lookup(req.url) else { fail no_answer(row) }
-        answer(core.FetchedPage { url: req.url.clone(), text }, .Tavily, s.cost, row)
+        answer(core.FetchedPage { url: req.url.clone(), final_url: s.moved.get_cloned(req.url), text }, .Tavily, s.cost, row)
     }
     fn map(req: core.CrawlRequest, choice: core.Choice) -> core.Answer<Vec<str>> fails { core.GatewayError } {
         let row = reserve(.Firecrawl, first.cost, choice.job_id)
@@ -226,11 +227,14 @@ test "research returns merged sources with exact quotes and reads no private lin
         core.SearchHit { title: "Old", url: "https://a.com/old", snippet: "s", rank: 1, provider: .Exa },
         core.SearchHit { title: "Forest", url: "https://b.com/f?utm_source=x", snippet: "s", rank: 2, provider: .Exa },
         core.SearchHit { title: "Key", url: "https://private.com/k", snippet: "s", rank: 3, provider: .Exa },
+        core.SearchHit { title: "Forest", url: "https://c.com/moved", snippet: "s", rank: 4, provider: .Exa },
     ])
     s.hits.insert("forest", [
         core.SearchHit { title: "Forest", url: "http://www.b.com/f/#top", snippet: "s", rank: 1, provider: .Brave, published_at: .Some("2026-05-01") },
     ])
     s.pages.insert("https://b.com/f?utm_source=x", "Été\n\nLa forêt éternelle est très grande et très vieille.\n\nThis paragraph is long enough but is about something else.")
+    s.pages.insert("https://c.com/moved", "La forêt éternelle est très grande et très vieille.")
+    s.moved.insert("https://c.com/moved", "https://www.b.com/f")
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, core.Store.Memory(store), core.UrlGuard.NoPrivate, Stage(s), core.Jobs.Live(Config {}) } {
         std.sys.Clock.sleep(std.time.millis(T0))
         let req = core.ResearchRequest { question: "Où est la forêt ?", queries: ["forêt", "forest"] }
@@ -241,7 +245,7 @@ test "research returns merged sources with exact quotes and reads no private lin
         let want = """
             {"kind": "research", "question": "Où est la forêt ?",
              "queries": [
-                {"id": 1, "query": "forêt", "provider": "exa", "results": 3, "error": null},
+                {"id": 1, "query": "forêt", "provider": "exa", "results": 4, "error": null},
                 {"id": 2, "query": "forest", "provider": "exa", "results": 1, "error": null}],
              "sources": [{
                 "id": 1, "url": "https://b.com/f?utm_source=x", "title": "Forest", "published_at": null,
@@ -251,7 +255,7 @@ test "research returns merged sources with exact quotes and reads no private lin
                 "total_chars": 116}],
              "other_results": [],
              "failed_pages": [{"url": "https://a.com/old", "error": "no provider answered"}],
-             "skipped_urls": 1, "limit_reached": null, "cost_usd": 0.021, "cost_exact": true}
+             "skipped_urls": 1, "limit_reached": null, "cost_usd": 0.028, "cost_exact": true}
             """
         assert (job.result_json ?? "") == compact(want)?
     }

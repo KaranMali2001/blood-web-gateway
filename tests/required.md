@@ -49,6 +49,7 @@
 | Fetch | `find` | Returns the passage and its place |
 | Jobs | Restart during a research search or a map | Not repeated, because it may have been paid |
 | Late results | A slow call, with and without support in the client | Result arrives later, or the call waits |
+| Late results | Restart while research runs as a task | Same id gives its state, its result and a cancel |
 | Dashboard | Another site tries to change the number of calls at once | Refused |
 | Telemetry | Queries, page addresses and keys | Never stored |
 | Telemetry | Its file can't be opened, or its list is full | No call fails or waits |

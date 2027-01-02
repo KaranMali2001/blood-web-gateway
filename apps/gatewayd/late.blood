@@ -20,13 +20,14 @@ priv enum LateEnd {
 
 /// A call of a client that accepts tasks, from its start until its result is forgotten.
 priv struct LateCall {
+    /// For the worker. The client gets `task_id`.
     id: str,
     created_at: str,
     updated_at: str,
     started_ns: u64,
     /// The client got the id instead of the answer.
     told: bool = false,
-    /// The call makes a job, and the client must get the job's id with the task.
+    /// The call makes a job, whose id becomes the task's id.
     makes_job: bool = false,
     job_id: Option<str> = .None,
     end: Option<LateEnd> = .None,
@@ -37,7 +38,8 @@ priv struct LateCall {
 /// The daemon's handle to stop a call that still runs.
 priv struct Stopper { id: str, cancel: core.Cancel }
 
-/// All late calls. The id alone opens a result, since a resumed client comes back with a new caller id.
+/// All late calls. The id alone opens a result, since a resumed client comes back with a new caller id. A task of a job has
+/// the job's id, so `task_answer` still finds it in the store when the desk has forgotten it.
 pub struct LateDesk {
     priv calls: Vec<LateCall>,
     priv stoppers: Vec<Stopper>,
@@ -46,7 +48,7 @@ pub struct LateDesk {
 
 pub fn LateDesk.new() -> LateDesk { LateDesk { calls: [], stoppers: [], stopped: false } }
 
-/// From now on nobody is told to come back, because a stop loses the results.
+/// From now on nobody is told to come back, because a stop loses the results of searches and page reads.
 pub fn LateDesk.stop(mut d: LateDesk) { d.stopped = true }
 
 pub fn LateDesk.end(move d: LateDesk) {
@@ -63,10 +65,13 @@ priv fn now_text() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.
 
 priv fn LateDesk.place(d: LateDesk, id: str) -> Option<u64> { d.calls.find_index() { c => c.id == id } }
 
+/// The same for two calls that share a job.
+priv fn LateCall.task_id(c: LateCall) -> str { c.job_id.clone() ?? c.id.clone() }
+
 /// Like `place`, for what a client may ask about.
 priv fn LateDesk.task_at(d: LateDesk, id: str) -> Option<u64> needs { std.sys.Clock } {
     let now_ns = std.sys.Clock.now()
-    d.calls.find_index() { c => c.id == id && c.told && !c.is_old(now_ns) }
+    d.calls.find_index() { c => c.told && c.task_id() == id && !c.is_old(now_ns) }
 }
 
 priv fn LateCall.is_old(c: LateCall, now_ns: u64) -> bool { c.end is .Some(_) && now_ns.saturating_sub(c.ended_ns) >= KEEP_NS }
@@ -114,7 +119,7 @@ pub fn LateDesk.was_told(d: LateDesk, id: str) -> bool {
 }
 
 /// False if the client has cancelled the call already.
-priv fn LateDesk.set_job(mut d: LateDesk, id: str, job_id: str) -> bool {
+pub fn LateDesk.set_job(mut d: LateDesk, id: str, job_id: str) -> bool {
     let .Some(at) = d.place(id) else { return false }
     d.calls[at].job_id = .Some(job_id.clone())
     d.calls[at].end is .None
@@ -164,32 +169,36 @@ priv fn LateCall.to_task(c: LateCall) -> mcp.tasks.DetailedTask {
         .Some(.Cancelled) => .Cancelled,
         .Some(.Done { result }) => .Completed { result: result.clone() },
     }
-    let job: Option<str> = if c.end is .None { c.job_id.clone() } else { .None }
     mcp.tasks.DetailedTask {
-        task_id: c.id.clone(), state, created_at: c.created_at.clone(), last_updated_at: c.updated_at.clone(),
-        status_message: job.map { move id => "job_id $id. If this task is lost, call web_job with this id." },
+        task_id: c.task_id(), state, created_at: c.created_at.clone(), last_updated_at: c.updated_at.clone(),
+        status_message: if c.end is .None && c.job_id is .Some(job) { .Some(job_hint(job)) } else { .None },
         ttl_ms: if c.end is .None { .None } else { .Some((c.ended_ns.saturating_sub(c.started_ns) + KEEP_NS) / 1_000_000) },
         poll_interval_ms: .Some(CLIENT_POLL_MS),
     }
 }
+
+priv fn job_hint(job_id: str) -> str { "job_id $job_id. If this task is lost, call web_job with this id." }
 
 pub fn LateDesk.find(d: LateDesk, id: str) -> Option<mcp.tasks.DetailedTask> needs { std.sys.Clock } {
     let .Some(at) = d.task_at(id) else { return .None }
     .Some(d.calls[at].to_task())
 }
 
-/// False for an unknown id. `job` gets the id of the job to cancel, if there is one.
-pub fn LateDesk.cancel(mut d: LateDesk, id: str, mut job: Option<str>) -> bool needs { std.sys.Clock } {
-    let .Some(at) = d.task_at(id) else { return false }
-    if d.calls[at].end is .Some(_) { return true }
-    d.close(at, .Cancelled, 0)
-    job = d.calls[at].job_id.clone()
-    for s in d.stoppers { if s.id == id { s.cancel.cancel() } }
+/// False for an unknown id. The job itself has to be cancelled first.
+pub fn LateDesk.cancel(mut d: LateDesk, id: str) -> bool needs { std.sys.Clock } {
+    if d.task_at(id) is .None { return false }
+    for at in 0..d.calls.len() {
+        if !d.calls[at].told || d.calls[at].end is .Some(_) || d.calls[at].task_id() != id { continue }
+        d.close(at, .Cancelled, 0)
+        for s in d.stoppers { if s.id == d.calls[at].id { s.cancel.cancel() } }
+    }
     true
 }
 
+priv fn LateDesk.is_job(d: LateDesk, id: str) -> bool { d.calls.any { c => c.job_id == .Some(id.clone()) } }
+
 /// The unfinished tasks whose job goes on without a worker, with the id of the job.
-priv fn LateDesk.open_jobs(d: LateDesk) -> Vec<(str, str)> {
+pub fn LateDesk.open_jobs(d: LateDesk) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for c in d.calls {
         if c.told && c.end is .None && c.job_id is .Some(job) { out.push((c.id.clone(), job.clone())) }
@@ -251,7 +260,7 @@ priv fn follow_job(move job: core.Job, l: Later) -> core.Job needs { core.Jobs, 
     if !std.sync.Shared.with_mutex(l.desk, { mut d => d.set_job(l.id, now.id) }) {
         cancel_job(now.id)
     }
-    while !is_finished(now.status) && std.sync.Shared.with_mutex(l.desk, { mut d => d.is_open(l.id) }) {
+    while !is_finished(now.status) && !was_cancelled(now) && std.sync.Shared.with_mutex(l.desk, { mut d => d.is_open(l.id) }) {
         std.sys.Clock.sleep(std.time.millis(KEEPER_LOOK_MS))
         let .Ok(seen) = try core.Jobs.get(now.id) else { break }
         now = seen
@@ -277,21 +286,43 @@ priv fn late_keeper(desk: std.sync.Shared<std.sync.Mutex<LateDesk>>, ctx: std.sy
 
 priv fn end_jobs(desk: std.sync.Shared<std.sync.Mutex<LateDesk>>, ctx: ToolContext) needs { core.Jobs, std.sys.Clock } {
     for (id, job_id) in std.sync.Shared.with_mutex(desk, { mut d => d.open_jobs() }) {
-        let answer: Result<str, ToolFailure> = match try core.Jobs.get(job_id) {
-            .Ok(job) => if is_finished(job.status) { try job_json(job, true, Shape { details: false }) } else { continue },
-            .Err(.NotFound { what }) => .Err(ToolFailure.from_gateway(core.GatewayError.NotFound { what })),
+        let result: Option<mcp.Tool.Result> = match try core.Jobs.get(job_id) {
+            .Ok(job) => if was_cancelled(job) { .None } else if is_finished(job.status) { .Some(job_result(job, ctx.redactor)) } else { continue },
+            .Err(.NotFound { what }) => .Some(mcp.Tool.Result.error(ToolFailure.from_gateway(core.GatewayError.NotFound { what }).to_json())),
             .Err(_) => continue,
         }
-        let result = redacted(match answer {
-            .Ok(body) => mcp.Tool.Result.text(body),
-            .Err(f) => mcp.Tool.Result.error(f.to_json()),
-        }, ctx.redactor)
-        std.sync.Shared.with_mutex(desk) { mut d => if d.place(id) is .Some(at) { d.keep(at, result) } }
+        std.sync.Shared.with_mutex(desk) { mut d =>
+            if d.place(id) is .Some(at) {
+                match result {
+                    .Some(r) => d.keep(at, r),
+                    .None => d.close(at, .Cancelled, 0),
+                }
+            }
+        }
+    }
+}
+
+/// From the request on, whatever the job still does: a task that was shown as cancelled must stay so after a restart.
+priv fn was_cancelled(job: core.Job) -> bool { job.cancel_requested || job.status == .Cancelled }
+
+priv fn job_result(job: core.Job, r: safety.Redactor) -> mcp.Tool.Result {
+    redacted(match try job_json(job, true, Shape { details: false }) {
+        .Ok(body) => mcp.Tool.Result.text(body),
+        .Err(f) => mcp.Tool.Result.error(f.to_json()),
+    }, r)
+}
+
+priv fn job_task(job: core.Job, r: safety.Redactor) -> mcp.tasks.DetailedTask fails { mcp.Error } {
+    let state: mcp.tasks.Task.State = if was_cancelled(job) { .Cancelled } else if is_finished(job.status) { .Completed { result: result_object(job_result(job, r))? } } else { .Working }
+    mcp.tasks.DetailedTask {
+        task_id: job.id.clone(), status_message: if state is .Working { .Some(job_hint(job.id)) } else { .None }, state,
+        created_at: time_json(job.created_at_ms).as_str() ?? "", last_updated_at: time_json(job.updated_at_ms).as_str() ?? "",
+        poll_interval_ms: .Some(CLIENT_POLL_MS),
     }
 }
 
 /// `.Forward` hands over every request the session has no handler for, so each one needs an answer here.
-priv fn answer_request(state: std.sync.Shared<std.sync.Mutex<McpState>>, desk: std.sync.Shared<std.sync.Mutex<LateDesk>>, sid: u64, request: mcp.RawRequest)
+priv fn answer_request(state: std.sync.Shared<std.sync.Mutex<McpState>>, desk: std.sync.Shared<std.sync.Mutex<LateDesk>>, sid: u64, request: mcp.RawRequest, ctx: ToolContext)
     needs { core.Jobs, std.Log, std.sys.Clock }
 {
     // Any unknown `tasks/` method gives the "method not found" error, without naming a `jsonrpc` type.
@@ -299,34 +330,79 @@ priv fn answer_request(state: std.sync.Shared<std.sync.Mutex<McpState>>, desk: s
     match try mcp.tasks.parse_request(asked) {
         .Err(e) => std.sync.Shared.with_mutex(state) { mut st => let _ = st.server.reply_error(sid, e) },
         .Ok(parsed) => {
-            let body: Option<mcp.JsonObject> = match parsed {
-                .Some(p) => task_answer(desk, p),
-                .None => .None,
+            let answer: TaskAnswer = match parsed {
+                .Some(p) => task_answer(desk, p, ctx.redactor),
+                .None => .NotFound,
             }
             std.sync.Shared.with_mutex(state) { mut st =>
-                let _ = match body {
-                    .Some(o) => st.server.reply_raw(sid, o),
-                    .None => st.server.reply_error(sid, mcp.tasks.task_not_found_error()),
+                let _ = match answer {
+                    .Body { body } => st.server.reply_raw(sid, body),
+                    .NotFound => st.server.reply_error(sid, mcp.tasks.task_not_found_error()),
+                    .Unreadable => {
+                        let e = mcp.tasks.task_not_found_error()
+                        e.code = INTERNAL_ERROR
+                        e.message = "The task could not be read now. Ask again."
+                        st.server.reply_error(sid, e)
+                    }
                 }
             }
         },
     }
 }
 
-/// `.None` for an id that is wrong, or whose result is no longer kept.
-priv fn task_answer(desk: std.sync.Shared<std.sync.Mutex<LateDesk>>, asked: mcp.tasks.ServerRequest) -> Option<mcp.JsonObject> needs { core.Jobs, std.Log, std.sys.Clock } {
+/// JSON-RPC's code for it.
+priv const INTERNAL_ERROR: i32 = -32603
+
+priv enum TaskAnswer {
+    Body { body: mcp.JsonObject },
+    /// The id is wrong, or its result is no longer kept.
+    NotFound,
+    /// The store gave no answer, so the task may well exist.
+    Unreadable,
+}
+
+priv fn TaskAnswer.of(task: mcp.tasks.DetailedTask) -> TaskAnswer {
+    match try mcp.tasks.encode_detailed_task(task) {
+        .Ok(body) => .Body { body },
+        .Err(_) => .Unreadable,
+    }
+}
+
+priv fn task_answer(desk: std.sync.Shared<std.sync.Mutex<LateDesk>>, asked: mcp.tasks.ServerRequest, r: safety.Redactor) -> TaskAnswer needs { core.Jobs, std.Log, std.sys.Clock } {
+    let id = match asked {
+        .Get { task_id, .. } | .Cancel { task_id, .. } => task_id.clone(),
+        .Update { params, .. } => params.task_id.clone(),
+    }
     let known = match asked {
-        .Get { task_id, .. } => {
-            let .Some(t) = std.sync.Shared.with_mutex(desk, { mut d => d.find(task_id) }) else { return .None }
-            return try mcp.tasks.encode_detailed_task(t)
+        .Get { .. } => {
+            if std.sync.Shared.with_mutex(desk, { mut d => d.find(id) }) is .Some(t) { return TaskAnswer.of(t) }
+            false
         },
-        .Update { params, .. } => std.sync.Shared.with_mutex(desk) { mut d => d.task_at(params.task_id) is .Some(_) },
-        .Cancel { task_id, .. } => {
-            let job: Option<str> = .None
-            let found = std.sync.Shared.with_mutex(desk) { mut d => d.cancel(task_id, mut job) }
-            if job is .Some(job_id) { cancel_job(job_id) }
-            found
+        .Update { .. } => std.sync.Shared.with_mutex(desk) { mut d => d.task_at(id) is .Some(_) },
+        .Cancel { .. } => {
+            // The cancel of a job may fail, or come after its end. So the job decides, below.
+            std.sync.Shared.with_mutex(desk) { mut d => !d.is_job(id) && d.cancel(id) }
         },
     }
-    if known { try mcp.JsonObject.parse("{}") } else { .None }
+    if !known {
+        let found = try core.Jobs.get(id)
+        if asked is .Cancel { .. } && found is .Ok(job) {
+            if !is_finished(job.status) { found = try core.Jobs.cancel(id) }
+            if found is .Ok(now) {
+                if was_cancelled(now) { std.sync.Shared.with_mutex(desk) { mut d => let _ = d.cancel(id) } }
+            }
+        }
+        match found {
+            .Ok(job) => if asked is .Get { .. } {
+                let .Ok(t) = try job_task(job, r) else { return .Unreadable }
+                return TaskAnswer.of(t)
+            },
+            .Err(.NotFound { .. }) => return .NotFound,
+            .Err(_) => return .Unreadable,
+        }
+    }
+    match try mcp.JsonObject.parse("{}") {
+        .Ok(body) => .Body { body },
+        .Err(_) => .Unreadable,
+    }
 }

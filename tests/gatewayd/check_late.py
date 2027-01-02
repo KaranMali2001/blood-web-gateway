@@ -173,13 +173,22 @@ def research_arrives_late_and_can_be_cancelled(new, connect, fake):
     made, seconds = timed(bridge.tool("web_research", question="one", queries=["held one"], max_pages=1))
     task = made["result"]
     assert task["resultType"] == "task" and 4.9 < seconds < 6.5, (seconds, made)
-    job_id = task["statusMessage"].split()[1].rstrip(".")
+    job_id = task["taskId"]
+    assert job_id.startswith("job_") and job_id in task["statusMessage"], task
     assert get(bridge, task["taskId"])["result"]["statusMessage"] == task["statusMessage"]
     unwanted = bridge.tool("web_research", question="two", queries=["held two"], max_pages=1)()["result"]
-    other = unwanted["statusMessage"].split()[1].rstrip(".")
-    bridge.ask("tasks/cancel", taskId=unwanted["taskId"])
+    other = unwanted["taskId"]
+    with closing(sqlite3.connect(d.data / "gateway.sqlite", timeout=10, isolation_level=None)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        refused = bridge.ask("tasks/cancel", taskId=other)
+        db.execute("ROLLBACK")
+    assert refused["error"]["code"] == -32603 and get(bridge, other)["result"]["status"] == "working", refused
+    bridge.ask("tasks/cancel", taskId=other)
     assert content(bridge.tool("web_job", job_id=other, action="status")())["cancel_requested"]
     fake.release.set()
+    wait_for("the end of the job", lambda: content(bridge.tool("web_job", job_id=job_id, action="status")())["status"] == "completed")
+    # Too late, so the task keeps its result.
+    bridge.ask("tasks/cancel", taskId=job_id)
     done = ended(bridge, task["taskId"])
     job = content({"result": done["result"]})
     assert (job["job_id"], job["status"]) == (job_id, "completed") and job["result"], job
@@ -187,6 +196,44 @@ def research_arrives_late_and_can_be_cancelled(new, connect, fake):
     assert same["result"] == job["result"], same
     assert get(bridge, unwanted["taskId"])["result"]["status"] == "cancelled"
     assert queue_of(page)["running"] == 0
+
+
+def a_research_task_outlives_a_restart(new, connect, fake):
+    d = new().start()
+    bridge = connect(d, capabilities=TASKS)
+
+    def research(name, **more):
+        return bridge.tool("web_research", question=name, queries=[f"held {name} one", f"held {name} two"], max_pages=1, **more)
+    asked = [research("kept", idempotency_key="k"), research("kept", idempotency_key="k"), research("early"), research("unwanted")]
+    kept, same, early, unwanted = [ask()["result"]["taskId"] for ask in asked]
+    assert kept == same and len({kept, early, unwanted}) == 3, (kept, same, early, unwanted)
+
+    def over_http(method, task, **more):
+        return post(d, method, task, taskId=task, **more)[1]
+
+    def states(*tasks):
+        found = [(over_http("tasks/get", t)["result"]["status"], get(bridge, t)["result"]["status"]) for t in tasks]
+        assert all(a == b for a, b in found), found
+        return [a for a, _ in found]
+    bridge.ask("tasks/cancel", taskId=early)
+    assert states(kept, early, unwanted) == ["working", "cancelled", "working"]
+    assert d.stop()[0] == 0
+    d.start()
+    assert states(kept, early, unwanted) == ["working", "cancelled", "working"]
+    assert over_http("tasks/update", kept, inputResponses={})["result"]
+    assert over_http("tasks/cancel", unwanted)["result"] and states(unwanted) == ["cancelled"]
+    assert over_http("tasks/cancel", "job_unknown")["error"] == get(bridge, UNKNOWN)["error"]
+    fake.release.set()
+    done = ended(bridge, kept)
+    job = content(done)
+    assert (done["status"], job["job_id"], job["status"]) == ("completed", kept, "completed") and job["result"]["sources"], done
+    assert over_http("tasks/get", kept)["result"]["result"] == done["result"]
+    assert content(bridge.tool("web_job", job_id=kept, action="result")()) == job
+
+    def stopped():
+        return [content(bridge.tool("web_job", job_id=t, action="status")())["status"] for t in (early, unwanted)] == ["cancelled"] * 2
+    wait_for("the end of the cancelled jobs", stopped)
+    assert states(early, unwanted) == ["cancelled"] * 2
 
 
 def a_hundred_late_calls_all_arrive_and_still_count_as_open(new, connect, fake):
@@ -234,6 +281,7 @@ CHECKS = [
     ten_calls_with_four_places_all_complete, a_cancelled_waiting_call_reaches_no_provider,
     a_cancelled_joined_call_gives_its_room_back,
     only_the_id_opens_a_task_and_a_restart_forgets_it, research_arrives_late_and_can_be_cancelled,
+    a_research_task_outlives_a_restart,
     a_hundred_late_calls_all_arrive_and_still_count_as_open, a_stop_promises_nothing_and_ends_in_time,
 ]
 

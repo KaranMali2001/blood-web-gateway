@@ -55,10 +55,9 @@ test "a cancel is final, and a call that ends first is answered normally" {
         defer LateDesk.end(move d)
         let opened = d.open("a")
         let assert .Some(cancel) = move opened
-        let job: Option<str> = .None
-        assert !d.cancel("a", mut job)
+        assert !d.cancel("a")
         assert d.tell("a") is .Some(_)
-        assert d.cancel("a", mut job) && cancel.is_cancelled()
+        assert d.cancel("a") && cancel.is_cancelled()
         core.Cancel.release(move cancel)
         assert d.finish("a", mcp.Tool.Result.text("too late")) && status_of(d, "a") == "cancelled"
 
@@ -67,5 +66,24 @@ test "a cancel is final, and a call that ends first is answered normally" {
         core.Cancel.release(move unused)
         assert !d.finish("b", mcp.Tool.Result.text("in time"))
         assert d.tell("b") is .None
+    }
+}
+
+test "calls that share a job are one task with the job's id, and one cancel ends them" {
+    provide { std.sys.Clock.Test } {
+        let d = LateDesk.new()
+        defer LateDesk.end(move d)
+        for id in ["a", "b"] {
+            let opened = d.open(id, true)
+            let assert .Some(cancel) = move opened
+            core.Cancel.release(move cancel)
+            assert d.tell(id) is .None
+            assert d.set_job(id, "job_1")
+            let assert .Some((body, _)) = d.tell(id)
+            assert body.as_str().contains("\"taskId\":\"job_1\"")
+        }
+        assert status_of(d, "a") == "unknown" && status_of(d, "job_1") == "working"
+        assert d.cancel("job_1")
+        assert status_of(d, "job_1") == "cancelled" && d.open_jobs().is_empty()
     }
 }

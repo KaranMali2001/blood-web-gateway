@@ -186,6 +186,12 @@ priv fn text_or(a: Option<str>, b: Option<str>) -> Option<str> {
     .None
 }
 
+/// Two addresses can lead to one page, which only shows after reading both.
+priv fn is_repeat(pages: Vec<PageStep>, at: u64) -> bool {
+    let id = core.page_id(pages[at].final_url ?? pages[at].url)
+    pages[at].error.is_none() && pages.slice(0, at).any { p => p.error.is_none() && core.page_id(p.final_url ?? p.url) == id }
+}
+
 priv fn evidence(ctx: Ctx, req: ResearchInput, searches: Vec<SearchStep>, pick: PickStep, pages: Vec<PageStep>, limit: Option<Limit>) -> EvidencePack {
     let pack = EvidencePack {
         kind: "research", question: req.question.clone(), queries: [], sources: [], other_results: [], failed_pages: [],
@@ -197,8 +203,10 @@ priv fn evidence(ctx: Ctx, req: ResearchInput, searches: Vec<SearchStep>, pick: 
         pack.cost_exact = pack.cost_exact && attempts_exact(s.attempts)
         pack.queries.push(QueryReport { id: i + 1, query: s.query, provider: s.provider, results: s.hits.len(), error: s.error })
     }
-    for p in pages {
+    for i in 0..pages.len() {
+        let p = pages[i].clone()
         pack.cost_exact = pack.cost_exact && p.cost_exact
+        if is_repeat(pages, i) { continue }
         if p.error is .Some(why) {
             pack.failed_pages.push(FailedPage { url: p.url.clone(), error: why.clone() })
             continue
@@ -304,10 +312,8 @@ priv fn research(mut ctx: Ctx, req: ResearchInput) -> Outcome
             step = .Some(fresh)
         }
         if step is .Some(p) {
-            if p.error.is_none() {
-                read += 1
-            }
             pages.push(p.clone())
+            if p.error.is_none() && !is_repeat(pages, pages.len() - 1) { read += 1 }
         }
     }
 

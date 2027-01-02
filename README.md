@@ -103,7 +103,7 @@ To see quota, cost and recent calls in your browser, run `~/.local/bin/gatewayd 
 
 ## Late results
 
-A client that supports MCP tasks gets a task after 5 seconds and fetches the result when it is ready. Other clients wait for the answer.
+A client that supports MCP tasks gets a task after 5 seconds and fetches the result when it is ready. Other clients wait for the answer. Research and crawl tasks go on after a restart of the gateway; for a search or a page read, ask again.
 
 Claude Code may not offer task support in every setup. Two settings in `~/.claude/settings.json` turned it on in a test with a small MCP server. They belong to Claude Code, can change with any update and may affect its other work, so it is your choice whether to set them:
 

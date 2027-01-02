@@ -4,6 +4,7 @@ pub struct ToolSpec {
     pub name: str,
     pub description: str,
     pub schema: str,
+    /// Clients run read-only tools side by side, and make every other call wait for the rest.
     pub read_only: bool,
 }
 
@@ -37,7 +38,7 @@ priv const WEB_FETCH_SCHEMA: str = r#"{"type":"object","additionalProperties":fa
 priv const WEB_RESEARCH_SCHEMA: str = r#"{"type":"object","additionalProperties":false,"required":["question"],"properties":{
 "question":{"type":"string","minLength":1,"maxLength":2000},
 "queries":{"type":"array","maxItems":5,"items":{"type":"string","minLength":1,"maxLength":1000},"description":"Search queries you wrote. Better than letting the gateway make them."},
-"depth":{"type":"string","enum":["quick","standard","deep"],"default":"standard","description":"Searches and pages: quick 1 and 3, standard 3 and 5, deep 5 and 10."},
+"depth":{"type":"string","enum":["quick","standard","deep"],"default":"standard","description":"At most so many searches and pages: quick 1 and 3, standard 3 and 5, deep 5 and 10. Without queries the gateway makes only 1 to 3 searches."},
 "max_searches":{"type":"integer","minimum":1,"maximum":5},
 "max_pages":{"type":"integer","minimum":1,"maximum":10},
 "max_cost_usd":{"type":"number","minimum":0,"maximum":10},
@@ -82,13 +83,13 @@ pub fn tool_specs() -> Vec<ToolSpec> {
             name: "web_research",
             description: "For a question that needs several sources: search several ways, read the best pages and return quotes with their sources. You write the answer from the quotes. For a single fact use web_search. After 40 seconds it returns a job_id for web_job.",
             schema: WEB_RESEARCH_SCHEMA,
-            read_only: false,
+            read_only: true,
         },
         ToolSpec {
             name: "web_crawl",
             description: "List the URLs of one site (action map) or read several of its pages (action crawl). For a single page use web_fetch. After 40 seconds it returns a job_id for web_job.",
             schema: WEB_CRAWL_SCHEMA,
-            read_only: false,
+            read_only: true,
         },
         ToolSpec {
             name: "web_job",

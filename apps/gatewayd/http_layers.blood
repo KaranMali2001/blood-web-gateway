@@ -97,7 +97,7 @@ priv layer Tools(
                 }
             }
         } else if event is .Some(.Request { request }) && stream_id is .Some(sid) {
-            answer_request(state, late, sid, request)
+            std.sync.Shared.with(ctx) { c => answer_request(state, late, sid, request, c) }
         }
         std.sync.Shared.with_mutex(state) { mut st => .Reply(st.server.finish_http_response(move response)) }
     }
