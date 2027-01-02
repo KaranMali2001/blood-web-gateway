@@ -43,7 +43,8 @@ six tools -> URL checks -> cache -> queue -> router -> ledger
 | `packages/registry` | Connects each provider's name to its adapter |
 | `apps/live_check` | Calls one real provider by hand |
 | `evals` | Compares providers on a set of questions |
-| `tests` | The full test run, the MCP conformance tool and the TLS check |
+| `tests` | Tests of the whole program, the MCP conformance tool and the TLS check |
+| `packages/*/tests`, `apps/*/tests` | Tests of one package, with their sample data |
 
 Only one task talks to the database, and the workers send it requests. No database transaction is open while a provider is called.
 
@@ -151,7 +152,7 @@ queued -> running -> completed | partial | failed | cancelled
 - Each finished search, page or batch of pages is saved as a step. After a restart the job goes on from there. A search or page read that the restart cut off is left out, because it may have been paid. A job that was stopped twice is closed with its saved work.
 - The same `idempotency_key` returns the same job.
 
-**Research** runs 1 to 5 searches and reads 1 to 10 pages. It picks pages that several searches found and prefers different sites. It returns quotes with their sources and never writes an answer.
+**Research** runs 1 to 5 searches and reads 1 to 10 pages. It picks pages that several searches found and prefers different sites. Addresses that differ only in `www.`, `http` or a last slash count as one page, here and in the results of a search. It returns quotes with their sources and never writes an answer.
 
 **Crawl** always has a page limit (100 at most) and stays on the site. Firecrawl is asked first: its crawl ID is saved, so a restart continues the same crawl and a cancel stops it there. Tavily does the whole crawl in one call. If that call or a list of addresses (`map`) was cut off, it is not sent again, because it may have been charged.
 

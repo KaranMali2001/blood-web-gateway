@@ -41,7 +41,7 @@ priv struct Crawled {
 priv fn add_pages(mut c: Crawled, pages: Vec<CrawledPage>) -> Vec<CrawledPage> {
     let fresh: Vec<CrawledPage> = []
     for p in pages {
-        if c.pages.len() < c.max_pages && c.seen.insert(core.clean_url(p.url)) {
+        if c.pages.len() < c.max_pages && c.seen.insert(core.page_id(p.url)) {
             c.pages.push(p.clone())
             fresh.push(p.clone())
         }

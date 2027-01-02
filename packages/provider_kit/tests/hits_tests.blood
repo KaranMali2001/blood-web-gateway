@@ -1,0 +1,48 @@
+namespace provider_kit
+
+test "domain filters are cleaned or refused" {
+    assert clean_domains(["WWW.A.com", "https://www.B.com/x", "a.com"])? == ["a.com", "b.com"]
+    for bad in ["", "a b.com", "a.com/x", "https://", "www.", "*.a.com", "https://*.a.com"] {
+        let e = error_of(try clean_domains([bad.clone()]))
+        assert e.kind == .BadRequest && !e.may_have_billed
+    }
+}
+
+test "a domain filter takes the form that hit addresses have" {
+    for w in [(".pinterest.com", "pinterest.com"), ("pinterest.com.", "pinterest.com"), ("pinterest.com:443", "pinterest.com"),
+        ("https://www.pinterest.com./x", "pinterest.com"), ("bücher.de", "xn--bcher-kva.de")] {
+        assert clean_domains([w.0.clone()])? == [w.1.clone()]
+    }
+    assert error_of(try clean_domains(["a.com:99999"])).kind == .BadRequest
+}
+
+test "country and language codes" {
+    assert country_code("IN") == .Some("in")
+    for bad in ["", "I", "IND", "1N", "é"] { assert country_code(bad) == .None }
+    assert language_code("pt-BR") == .Some("pt-br")
+    for bad in ["", "e", "en_US", "en-GB-ox", "é"] { assert language_code(bad) == .None }
+}
+
+test "a date with a time becomes milliseconds" {
+    assert rfc3339_ms("2027-01-01T00:00:00Z") == .Some(1_798_761_600_000)
+    assert rfc3339_ms("2027-01-01T00:00:00.000Z") == .Some(1_798_761_600_000)
+    assert rfc3339_ms("2027-01-01") == .None
+}
+
+test "only web links become hits, and each page is one hit" {
+    let links: Vec<Link> = [Link { url: .None }, Link { url: .Some("/goto?url=x") }, Link { url: .Some("https://a.com"), text: .Some(" hi ") },
+        Link { url: .Some("http://b.com"), title: .Some(" ") },
+        Link { url: .Some("https://www.a.com/") }, Link { url: .Some("https://c.com"), title: .Some("C") }]
+    let (hits, dropped) = web_hits(links, .SerpApi)
+    assert dropped == 2 && hits.len() == 3
+    assert hits[0].rank == 1 && hits[0].title == "https://a.com" && hits[0].snippet == "hi"
+    assert hits[1].title == "http://b.com" && hits[2].title == "C" && hits[2].rank == 3
+}
+
+test "top hits keeps the first ones and ranks them from 1" {
+    let hits: Vec<core.SearchHit> = [hit("https://a.com"), hit("https://b.com"), hit("https://c.com")]
+    let two = top_hits(hits.clone(), 2)
+    assert two.len() == 2 && two[0].rank == 1 && two[1].rank == 2 && two[1].url == "https://b.com"
+    assert top_hits(hits.clone(), 0).len() == 1
+    assert top_hits(hits.clone(), 9).len() == 3
+}

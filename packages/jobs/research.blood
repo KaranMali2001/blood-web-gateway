@@ -65,7 +65,7 @@ priv fn merge_hits(searches: Vec<SearchStep>) -> Vec<Candidate> {
     for q in 0..searches.len() {
         for h in searches[q].hits {
             let found = FoundBy { query_id: q + 1, provider: h.provider.name(), rank: h.rank }
-            let key = core.clean_url(h.url)
+            let key = core.page_id(h.url)
             if places.lookup(key) is .Some(i) {
                 all[i].found_by.push(found)
             } else {
@@ -95,7 +95,7 @@ priv fn pick_pages(searches: Vec<SearchStep>, max_pages: u64) -> PickStep needs 
             skipped_urls += 1
             continue
         }
-        let host = core.url_host(c.url)
+        let host = core.url_host("https://${core.page_id(c.url)}")
         let seen = per_host.lookup(host) ?? 0
         per_host.insert(host, seen + 1)
         if seen < 2 { first.push(c.clone()) } else { later.push(c.clone()) }

@@ -9,7 +9,7 @@ Checked 1 Jan 2027.
 - https://github.com/jina-ai/reader (`src/api/searcher.ts`, `src/api/crawler.ts`, `src/services/snapshot-formatter.ts`)
 - https://raw.githubusercontent.com/jina-ai/reader/main/README.md
 
-`fixtures/` is built from these documents, not captured from live replies. Two parts come from observed replies instead: the balance text, which Jina does not document, and `finalUrl` in a read, which the schema lists without explaining.
+`tests/fixtures/` is built from these documents, not captured from live replies. Two parts come from observed replies instead: the balance text, which Jina does not document, and `finalUrl` in a read, which the schema lists without explaining.
 
 Read again on 1 Jan 2027, with <https://r.jina.ai/llms-full.txt>: `X-Max-Tokens` truncates a page, `X-Token-Budget` rejects it with 409. `X-Cache-Tolerance` is the acceptable cache age in seconds.
 

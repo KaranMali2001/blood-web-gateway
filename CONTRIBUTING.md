@@ -26,6 +26,11 @@ scripts/b test packages/router/    # one package
 bash tests/run_all.sh --strict     # everything
 ```
 
+Tests are in two places:
+
+- `tests/` checks the finished program from outside. `tests/gatewayd` starts the real gateway with fake providers and calls it as a client would. It is in Python and bash, so that it shares no code with the gateway. `tests/conformance` runs the official MCP tool, and `tests/tls` checks that bad certificates are refused.
+- `packages/<name>/tests/` and `apps/<name>/tests/` check one package. They are in Blood and next to the code, because Blood compiles a test only as part of its package. Sample replies are in `tests/fixtures/` there.
+
 The tests use made-up keys and a fake provider server. Never put a real key, or a provider's real reply, into the repository: write small made-up fixtures with the same fields.
 
 [tests/required.md](tests/required.md) lists what must always be tested, and `tests/rows.tsv` names the tests that prove each line. If you rename one of those tests, change its name there too.
@@ -33,7 +38,7 @@ The tests use made-up keys and a fake provider server. Never put a real key, or 
 To look at the dashboard with made-up data:
 
 ```sh
-python3 apps/gatewayd/dashboard_demo.py /tmp/gatewayd
+python3 scripts/dashboard_demo.py /tmp/gatewayd
 ```
 
 [live_check](apps/live_check/README.md) calls one real provider with your own key. It can use up your quota.
@@ -55,7 +60,7 @@ python3 apps/gatewayd/dashboard_demo.py /tmp/gatewayd
    - the names and colours in `apps/gatewayd/dashboard_page.blood`;
    - `config/gateway.example.toml`, with its price, free allowance and the page that says so;
    - `.env.example` and `scripts/import_keys.py`;
-   - `apps/gatewayd/daemon_client.py` and `apps/gatewayd/fake_providers.py`, for the tests.
+   - `tests/gatewayd/daemon_client.py` and `tests/gatewayd/fake_providers.py`, for the tests.
 5. Run everything with `--strict`.
 
 ## Security problems

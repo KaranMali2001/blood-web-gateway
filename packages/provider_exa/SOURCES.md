@@ -13,7 +13,7 @@ All read on 1 Jan 2027.
 
 Seen live on 1 Jan 2027, not in the docs: a bare domain in `includeDomains` also matches its subdomains, and `excludeDomains` seemed to drop them too. A `lite` search with domain filters, a start date and a country cost $0.004. An `auto` search with both highlights and page text cost $0.007, so the text was free for 3 results.
 
-`fixtures/search_lite.json` is `search.json` with the cost of that live `lite` call: the docs say the reply has the same shape.
+`tests/fixtures/search_lite.json` is `search.json` with the cost of that live `lite` call: the docs say the reply has the same shape.
 
 ## Page text with a search
 

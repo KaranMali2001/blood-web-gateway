@@ -1,0 +1,99 @@
+namespace registry
+
+test "no adapter accepts a mode it does not know, and none sends anything" {
+    let configs: std.Map<str, core.ProviderConfig> = std.Map.new()
+    for p in core.ProviderId.all() {
+        configs.insert(core.Account.main(p).id.clone(), provider_kit.test_config())
+    }
+    provide { std.sys.Clock.Test, http.Client.Stub(provider_kit.stub(provider_kit.reply(200, "{}"))), core.Providers.Live(configs) } {
+        let wrong: Vec<str> = []
+        for p in core.ProviderId.all() {
+            let caps = core.Providers.capabilities(p)
+            let s = provider_kit.error_of(try core.Providers.search(core.Account.main(p), core.SearchRequest { query: "q", mode: .Some("no-such-mode") }))
+            let f = provider_kit.error_of(try core.Providers.fetch(core.Account.main(p), core.FetchRequest { url: "https://x.test/a", mode: .Some("no-such-mode") }))
+            if caps.search.supported && s.kind != .BadRequest { wrong.push("search ${p.name()}") }
+            if caps.fetch.supported && f.kind != .BadRequest { wrong.push("fetch ${p.name()}") }
+        }
+        assert wrong.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "an account without a key fails before anything is sent" {
+    let none: std.Map<str, core.ProviderConfig> = std.Map.new()
+    provide { std.sys.Clock.Test, http.Client.Stub(http.ClientStubConfig {}), core.Providers.Live(none) } {
+        let e = provider_kit.error_of(try core.Providers.search(core.Account.main(.Parallel), core.SearchRequest { query: "q" }))
+        assert e.kind == .AuthInvalid
+        assert e.message == "no key for this account"
+    }
+}
+
+priv fn two_accounts() -> std.Map<str, core.ProviderConfig> {
+    let configs: std.Map<str, core.ProviderConfig> = std.Map.new()
+    configs.insert("first", core.ProviderConfig { key: std.Redacted.new("key-one"), zone: "z" })
+    configs.insert("second", core.ProviderConfig { key: std.Redacted.new("key-two"), zone: "z" })
+    configs
+}
+
+test "each account sends its own key, also for its crawl" {
+    let started = "{\"success\":true,\"id\":\"job-1\",\"status\":\"completed\",\"data\":[]}"
+    provide { std.sys.Clock.Test, http.Client.Stub(provider_kit.stub(provider_kit.reply(200, started))), core.Providers.Live(two_accounts()) } {
+        let site = core.CrawlRequest { url: "https://a.com", max_pages: 1 }
+        let _ = core.Providers.start_crawl(core.Account { id: "first", provider: .Firecrawl }, site)?
+        let second = core.Providers.start_crawl(core.Account { id: "second", provider: .Firecrawl }, site)?.value
+        let _ = core.Providers.poll_crawl(second, .None)?
+        core.Providers.cancel_crawl(second)?
+        let keys: Vec<str> = []
+        for r in http.ClientStubCtrl.requests() { keys.push(r.headers.get("authorization") ?? "") }
+        assert keys == ["Bearer key-one", "Bearer key-two", "Bearer key-two", "Bearer key-two"]
+    }
+}
+
+test "the key of a second SerpApi account is in no error" {
+    let echo = provider_kit.reply(401, "{\"error\":\"Invalid API key: key-two\"}")
+    provide { std.sys.Clock.Test, http.Client.Stub(provider_kit.stub(echo)), core.Providers.Live(two_accounts()) } {
+        let a = core.Account { id: "second", provider: .SerpApi }
+        for e in [provider_kit.error_of(try core.Providers.search(a, core.SearchRequest { query: "q" })), provider_kit.error_of(try core.Providers.official_quota(a))] {
+            assert e.kind == .AuthInvalid && !"$e".contains("key-two")
+        }
+        assert http.ClientStubCtrl.requests()[1].url.ends_with("api_key=key-two")
+    }
+}
+
+priv struct Saved {
+    provider: core.ProviderId,
+    file: str,
+    unit: core.Unit,
+    left: u64,
+    renews_at_ms: Option<i64> = .None,
+}
+
+test "every saved balance becomes the same kind of record" {
+    let feb_1: i64 = 1_801_440_000_000
+    let feb_10: i64 = 1_802_217_600_000
+    let all = [
+        Saved { provider: .Tavily, file: "usage.json", unit: .MilliCredit, left: 500_000, renews_at_ms: .Some(feb_1) },
+        Saved { provider: .You, file: "balance_ok.json", unit: .MicroUsd, left: 9_990_000 },
+        Saved { provider: .Jina, file: "balance_ok.txt", unit: .Token, left: 7_500_000 },
+        Saved { provider: .SerpApi, file: "account.json", unit: .Request, left: 190, renews_at_ms: .Some(feb_10) },
+        Saved { provider: .BrightData, file: "free_tier.json", unit: .Request, left: 4_800, renews_at_ms: .Some(feb_1) },
+        Saved { provider: .Firecrawl, file: "credit_usage.json", unit: .MilliCredit, left: 1_500_000, renews_at_ms: .Some(feb_10) },
+        Saved { provider: .Keenable, file: "billing.json", unit: .Request, left: 99_990, renews_at_ms: .Some(feb_1) },
+    ]
+    let now = provider_kit.TEST_WALL_NS / 1_000_000
+    for s in all {
+        let body = provide { std.sys.SystemFs } { std.sys.Fs.read_text("packages/provider_${s.provider.name()}/tests/fixtures/${s.file}")? }
+        provide { std.sys.Clock.Test, http.Client.Stub(provider_kit.stub(provider_kit.reply(200, body))), core.Providers.Live(two_accounts()) } {
+            let quota = core.Providers.official_quota(core.Account { id: "second", provider: s.provider })?
+            let limit = core.Limit {
+                account: "second", provider: s.provider, unit: s.unit, cap: 10_000_000, nano_usd_per_unit: 1_000,
+                reset: if s.renews_at_ms is .Some(_) { .MonthStart } else { .Once { at_ms: 0 } },
+            }
+            let record = core.QuotaView.of(limit, 0, .Some(core.Reading { quota, read_at_ms: now, spent_since: 0 }), now).record(limit, now)
+            assert record == core.QuotaRecord {
+                account: "second", unit: s.unit, left: s.left, limit: 10_000_000, usd_left_micro: s.left,
+                renews_at_ms: s.renews_at_ms, ends_at_ms: .None, source: .Provider, read_at_ms: .Some(now),
+            }
+        }
+    }
+}

@@ -1,6 +1,6 @@
-# Adapter example: `lib.blood`, then `lib_tests.blood`. Copy `package.blood` from your stub; use your own `ProviderId`.
+# Adapter example: `lib.blood`, then `tests/lib_tests.blood`. Copy `package.blood` from your stub; use your own `ProviderId`.
 
-Build a request body with `std.json.object()` and push a field only when it has a value. A derived struct writes `None` as `null` unless the field has `@std.Json(omit_empty)` (tested in `provider_kit_tests.blood`), and a `bool` or number cannot have it. Derive structs for replies only.
+Build a request body with `std.json.object()` and push a field only when it has a value. A derived struct writes `None` as `null` unless the field has `@std.Json(omit_empty)` (tested in `tests/provider_kit_tests.blood`), and a `bool` or number cannot have it. Derive structs for replies only.
 
 `not_applied` and `post_filtered` take only the names in `provider_kit.hint_names()`.
 
